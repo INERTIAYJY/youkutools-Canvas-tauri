@@ -2,7 +2,8 @@
  * modelProtocolDownload — 回归测试：declarative task result download。
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ModelExecutionProtocolV2 } from '../../src/types/aiTypes';
+import type { ModelExecutionProtocolV2, ResolvedModelProtocolPoll } from '../../src/types/aiTypes';
+import { singleTaskVideoAlternates } from '../../src/services/ai/modelProtocolPoll';
 import {
   executeModelProtocol,
   parseModelExecutionProtocol,
@@ -37,7 +38,114 @@ const options = () => ({
   variables: { model: 'custom-video', prompt: 'private prompt' },
 });
 
-beforeEach(() => vi.unstubAllGlobals());
+const runtime = vi.hoisted(() => ({ desktop: false }));
+vi.mock('../../src/services/fs/core', async (original) => ({
+  ...await original<typeof import('../../src/services/fs/core')>(),
+  isTauriEnv: () => runtime.desktop,
+}));
+
+beforeEach(() => { vi.unstubAllGlobals(); runtime.desktop = false; });
+
+describe('official relay single-result and fallback handling', () => {
+  const taskId = 'original-task';
+  const base = 'https://toapis.com/v1';
+  const toapis = (): ResolvedModelProtocolPoll => ({
+    method: 'GET', url: `${base}/videos/generations/${taskId}`, auth: { type: 'bearer' },
+    statusPath: 'status', successValues: ['completed'], failureValues: ['failed', 'cancelled'],
+    resultUrlPath: 'result.data.*.url', resultMimeType: 'video/mp4', intervalMs: 1, maxAttempts: 1,
+  });
+
+  it('never lends a single queried item alternate to a multi-task delivery', () => {
+    const result = { videoDownloadAlternates: [{ primary: 'https://cdn.example/common.mp4', alternate: 'https://files.toapis.com/first.mp4' }] };
+    expect(singleTaskVideoAlternates(1, result)).toEqual(result.videoDownloadAlternates);
+    expect(singleTaskVideoAlternates(2, result)).toBeUndefined();
+  });
+
+  it('keeps backup and primary paired; ignores poster, foreign and wrong-row backup URLs', async () => {
+    const main = 'https://cdn.example/main.mp4';
+    const secondary = 'https://cdn.example/second.mp4';
+    const backup = 'https://files.toapis.com/backup.mp4?signature=fixture';
+    const network = vi.fn().mockResolvedValueOnce(json({ id: taskId, status: 'completed', result: { type: 'video', data: [
+      { url: main, fallback_url: backup, fallback_last_frame_url: 'https://files.toapis.com/poster.png' },
+      { url: secondary, fallback_url: 'https://files.toapis.com.example/foreign.mp4' },
+      { fallback_url: 'https://files.toapis.com/unpaired.mp4' },
+    ] } }));
+    vi.stubGlobal('fetch', network);
+    await expect(pollResolvedModelProtocol(toapis(), 'fixture-key', undefined, base, undefined, undefined, taskId, 'toapis'))
+      .resolves.toEqual({ urls: [main, secondary], videoDownloadAlternates: [{ primary: main, alternate: backup }] });
+    expect(network).toHaveBeenCalledExactlyOnceWith(toapis().url, expect.objectContaining({ method: 'GET' }));
+  });
+
+  it.each(['completed', 'failed'])('rejects wrong ToAPIs ID before classifying %s', async (status) => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(json({ id: 'foreign-task', status, result: { data: [{ url: 'https://cdn.example/wrong.mp4' }] } })));
+    await expect(pollResolvedModelProtocol(toapis(), 'fixture-key', undefined, base, undefined, undefined, taskId, 'toapis'))
+      .rejects.toThrow('未确认原任务 ID');
+  });
+
+  it('reuses an old official RelayOn URL-only receipt without flattening aliases into extra results', async () => {
+    const relayon = 'https://relayonapi.com/v1';
+    const main = 'https://cdn.example/primary.mp4';
+    const network = vi.fn().mockResolvedValueOnce(json({ status: 'completed', video_url: main, content: { video_url: 'https://cdn.example/alias.mp4' } }));
+    vi.stubGlobal('fetch', network);
+    const poll = { ...toapis(), url: `${relayon}/videos/${taskId}`, resultUrlPath: 'url', failureValues: ['failed'] };
+    await expect(pollResolvedModelProtocol(poll, 'fixture-key', undefined, relayon, undefined, undefined, taskId, 'relayonapi'))
+      .resolves.toEqual({ urls: [main] });
+    expect(network).toHaveBeenCalledExactlyOnceWith(poll.url, expect.objectContaining({ method: 'GET' }));
+  });
+
+  it('fails closed if old RelayOn explicitly echoes another task ID', async () => {
+    const relayon = 'https://relayonapi.com/v1';
+    const poll = { ...toapis(), url: `${relayon}/videos/${taskId}`, resultUrlPath: 'url', failureValues: ['failed'] };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(json({ id: taskId, task_id: 'foreign-task', status: 'completed',
+      video_url: 'https://cdn.example/wrong.mp4' })));
+    await expect(pollResolvedModelProtocol(poll, 'fixture-key', undefined, relayon, undefined, undefined, taskId, 'relayonapi'))
+      .rejects.toThrow('与原任务 ID 不一致');
+  });
+});
+
+describe('desktop protected video streaming handoff', () => {
+  const taskId = 'original-task-2';
+  const buildPoll = (base: string): ResolvedModelProtocolPoll => ({
+    method: 'GET', url: `${base}/videos/${taskId}`, auth: { type: 'bearer' },
+    statusPath: 'status', successValues: ['completed'], failureValues: ['failed'], errorPath: 'error.message',
+    resultMimeType: 'video/mp4', resultDownload: { url: `${base}/videos/${taskId}/content` },
+    intervalMs: 1, maxAttempts: 2,
+  });
+
+  it.each([
+    ['relayonapi', 'https://api.relayonapi.com/v1'],
+    ['relayonapi', 'https://relayonapi.com/v1'],
+    ['aigc-si', 'https://aigc-si.com/v1'],
+    ['tianhe', 'https://hcc-chat.shuzhisuanwang.com/v1'],
+  ])('hands the completed %s task at %s to the native writer without buffering bytes', async (catalog, base) => {
+    runtime.desktop = true;
+    const poll = buildPoll(base);
+    const fetchMock = vi.fn().mockResolvedValueOnce(json({ id: taskId, status: 'completed' }));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(pollResolvedModelProtocol(poll, 'connection-secret', undefined, base, undefined, undefined, taskId, catalog))
+      .resolves.toEqual({ urls: [poll.resultDownload!.url] });
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(poll.url, expect.objectContaining({
+      method: 'GET', headers: { Authorization: 'Bearer connection-secret' },
+    }));
+  });
+
+  it.each(['web', 'no-opt-in', 'wrong-site', 'wrong-task', 'custom-header', 'signed-download'] as const)(
+    'keeps the bounded route for %s', async (scenario) => {
+      runtime.desktop = scenario !== 'web';
+      const base = scenario === 'wrong-site' ? 'https://gateway.example/v1' : 'https://api.relayonapi.com/v1';
+      const poll = buildPoll(base);
+      if (scenario === 'custom-header') poll.resultDownload!.headers = { Accept: 'video/mp4' };
+      if (scenario === 'signed-download') poll.resultDownload!.url += '?signature=sample';
+      const fetchMock = vi.fn().mockResolvedValueOnce(json({ status: 'completed' }))
+        .mockResolvedValueOnce(new Response(new Uint8Array([1]), { headers: { 'Content-Length': String(64 * 1024 * 1024 + 1) } }));
+      vi.stubGlobal('fetch', fetchMock);
+      await expect(pollResolvedModelProtocol(poll, 'connection-secret', undefined, base, undefined, undefined,
+        scenario === 'wrong-task' ? 'another-task' : taskId, scenario === 'no-opt-in' ? undefined : 'relayonapi'))
+        .rejects.toThrow('64 MiB');
+      expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([poll.url, poll.resultDownload!.url]);
+    },
+  );
+});
 
 describe('declarative task result download', () => {
   it.each(['download', 'fetch-url'] as const)('redacts credentials from a failed %s result without re-submitting generation', async (mode) => {

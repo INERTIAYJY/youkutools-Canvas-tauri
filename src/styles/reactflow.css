@@ -58,6 +58,13 @@
   transition: stroke var(--transition-base), stroke-width var(--transition-base);
 }
 
+/* Match CanvasEdgeStrokeLayer without shrinking the transparent interaction path. */
+[data-canvas-zoomed-in] .react-flow__edge-path {
+  vector-effect: non-scaling-stroke;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
 /* Selected Edge Highlight */
 .react-flow__edge.selected .react-flow__edge-path {
   stroke: var(--appearance-edge-selected, var(--brand)) !important;
@@ -67,33 +74,47 @@
   fill: var(--appearance-edge-selected, var(--brand)) !important;
 }
 
-/* 归一化描边保留流动反馈，避免每条高亮边创建巨幅离屏 mask。 */
-.selected-node-edge-flow {
-  fill: none;
-  pointer-events: none;
-  stroke: var(--appearance-edge-flow, var(--brand-pale));
-  stroke-width: 2.25;
-  vector-effect: non-scaling-stroke;
-  stroke-dasharray: 8 92;
-  stroke-linecap: round;
-  animation: canvas-edge-flow 1600ms linear infinite;
+/* 节点关联线始终着色，直接选中连线时仍由上方规则加粗。 */
+.react-flow__edge-selected-node-flow {
+  --appearance-edge-color: var(--appearance-edge-selected, var(--brand));
 }
 
-[data-theme='light'] .selected-node-edge-flow {
-  stroke: color-mix(in srgb, var(--brand) 82%, black);
+/* 一组只驱动一次 dashoffset；各色带共享相位和路径，无需离屏遮罩。 */
+.selected-node-edge-flow-group {
+  --flow-color: var(--appearance-edge-flow, var(--brand-pale));
+  --flow-accent: rgb(var(--tw-cyan-400));
+  --flow-head: color-mix(in oklab, var(--flow-color) 14%, var(--flow-accent));
+  fill: none;
+  stroke: var(--flow-head);
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+  animation: canvas-edge-flow 1900ms linear infinite;
+}
+
+/* 浅色主题的 cyan-400 用于深色文字，cyan-500 才是浅水青。 */
+[data-theme='light'] .selected-node-edge-flow-group {
+  --flow-accent: rgb(var(--tw-cyan-500));
+}
+
+.selected-node-edge-flow {
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+}
+
+.selected-node-edge-flow:nth-child(-n + 3) {
+  stroke: var(--flow-color);
 }
 
 @keyframes canvas-edge-flow {
   to { stroke-dashoffset: -100; }
 }
 
-/* 交互期间暂停装饰；基础线和连接关系始终保留。 */
-.canvas-interacting .selected-node-edge-flow-group {
+/* 关闭装饰时保留关联底线和命中路径。 */
+.canvas-interacting .selected-node-edge-flow-group,
+[data-edge-animation='off'] .selected-node-edge-flow-group,
+[data-appearance-motion='reduced'] .selected-node-edge-flow-group {
   display: none;
-}
-
-.canvas-interacting .selected-node-edge-flow {
-  animation-play-state: paused;
 }
 
 /* 平移/缩放经过长曲线时无需命中透明宽描边，也不应触发悬停剪刀。
@@ -114,7 +135,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .selected-node-edge-flow {
+  .selected-node-edge-flow-group {
     display: none;
   }
 }
@@ -142,41 +163,6 @@
   background-color: var(--brand-alpha-08) !important;
   border: 1px solid var(--brand-alpha-30) !important;
   border-radius: 8px;
-}
-
-/* Controls */
-.react-flow__controls {
-  border-radius: 10px !important;
-  overflow: hidden !important;
-  background:
-    linear-gradient(var(--floating-surface-bg), var(--floating-surface-bg)) padding-box,
-    var(--glass-bevel-border) border-box !important;
-  backdrop-filter: blur(var(--glass-blur-lg)) !important;
-  border: 1px solid transparent !important;
-  box-shadow: var(--glass-shadow-floating) !important;
-}
-
-.react-flow__controls-button {
-  background-color: transparent !important;
-  border-color: var(--border-subtle) !important;
-  color: var(--theme-text-secondary) !important;
-  fill: var(--theme-text-secondary) !important;
-  transition:
-    color var(--transition-base),
-    fill var(--transition-base),
-    background-color var(--transition-base),
-    border-color var(--transition-base) !important;
-}
-
-.react-flow__controls-button:hover {
-  background-color: var(--theme-hover) !important;
-  color: var(--theme-text) !important;
-  fill: var(--theme-text) !important;
-}
-
-.react-flow__controls-button svg {
-  width: 14px !important;
-  height: 14px !important;
 }
 
 /* ============================================
@@ -235,7 +221,7 @@
 /* ============================================
    Gooey Btn — 叠加在 Handle 上的粘液按钮
    ============================================ */
-/* 共享静态规则；每个按钮仅传入自己的滤镜引用，挂载节点不再反复插入全局样式表。 */
+/* 节点端口共享画布的滤镜，按钮保留自身的语义色和悬停位置。 */
 .gooey-btn {
   --x: 50;
   --y: 50;
@@ -432,6 +418,11 @@
 /* 内置聊天助手展开时整体左移，让出助手面板的宽度（数值跟随 .chat-panel） */
 .canvas-history-wrap {
   transition: transform var(--transition-smooth);
+}
+
+/* 拖动助手边缘时，操作记录跟着当前宽度走，松手后恢复开关面板的过渡。 */
+body.chat-panel-resizing .canvas-history-wrap[data-chat-open='true'] {
+  transition: none;
 }
 
 .canvas-history-hint {
@@ -652,8 +643,7 @@
    it. grab/grabbing are left to the vendor - the cursor pack has no hand glyph. */
 .react-flow .react-flow__pane.selection,
 .react-flow .react-flow__edge.selectable,
-.react-flow .react-flow__node.selectable,
-.react-flow .react-flow__controls-button {
+.react-flow .react-flow__node.selectable {
   cursor: var(--cursor-pointer, pointer);
 }
 

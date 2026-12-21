@@ -22,6 +22,7 @@ import type { ComfyRefmodAsset, ComfyRefmodSelection } from './comfyRefmod';
 import type { EpisodeAssetRoster } from './episodeAssets';
 import type { AgentTeamProfile } from './agentTeam';
 import type { CreationProfile, CreationProfileSelection } from './creationProfile';
+import type { WsagentProjectMediaSelections } from './wsagentShared';
 
 export type {
   CanvasDrawingTool,
@@ -221,6 +222,8 @@ export interface VideoFrameAnalysisData {
 
 // 节点数据接口
 export interface BaseNodeData {
+  /** 节点上的取用选择只记录 WSAGENT 素材身份。 */
+  wsagentMediaSelection?: WsagentProjectMediaSelections;
   label: string;
   type: NodeType;
   aiApp?: AiAppReference;
@@ -261,6 +264,8 @@ export interface BaseNodeData {
   assetId?: string;           // 稳定资产身份；filePath 仅表示当前位置
   relativePath?: string;      // 项目目录内相对路径，保存时优先于绝对路径
   artifactId?: string;        // 对话媒体 Artifact ID（聊天与节点共享同一产物）
+  nativeRootVideo?: { bytes: number; sha256: string }; // 与原生生成节点的根目录视频绑定
+  nativeRootImage?: { bytes: number; sha256: string }; // 与原生生成节点的根目录图片绑定
   thumbnailUrl?: string;      // 缩略图（应与 imageUrl 同步；全屏/预览统一读 resolveNodeImageDisplaySrc）
   /** 每次生成成功写入的单调版本号，用于绕过 WebView 图片缓存 */
   mediaVersion?: number;
@@ -285,13 +290,18 @@ export interface BaseNodeData {
     vertical?: { deltaY: number; nodeIds: string[]; expandedNodeIds?: string[] };
   };
   mattingMask?: string;       // 遮罩编辑器蒙版数据（data URL，独立于图片存储）
+  mattingMaskRelativePath?: string; // 遮罩文件在项目素材根内的相对路径
+  mattingMaskStorageRootRef?: string; // 遮罩文件所属素材根（缺省跟随节点/画布根）
   outpaintInput?: import('./media').OutpaintInput; // 扩图垫图独立于结果图片保存，重试仍使用原输入
   annotation?: string;        // 旧版标注数据（data URL，透明 PNG；仅用于兼容读取）
+  annotationRelativePath?: string; // 旧版位图标注在项目素材根内的相对路径
+  annotationStorageRootRef?: string; // 旧版位图标注所属素材根（缺省跟随节点/画布根）
   annotationLayer?: ImageAnnotationLayer; // 可编辑矢量标注层，独立于原图存储
   imageWidth?: number;        // 生成图片实际宽度
   imageHeight?: number;       // 生成图片实际高度
   videoWidth?: number;        // 视频原始宽度（用于节点等比布局）
   videoHeight?: number;       // 视频原始高度（用于节点等比布局）
+  videoDuration?: number;     // 视频时长（秒）
   nodeWidth?: number;         // 画布节点当前宽度
   nodeHeight?: number;        // 画布节点当前高度
   imageSize?: string;         // 分辨率选择：'1K' | '2K' | '4K'
@@ -308,6 +318,8 @@ export interface BaseNodeData {
   generateInPlace?: boolean;
   /** 视频节点：不在此节点生成时的新建数量（1-4），默认 1。 */
   generateCount?: number;
+  /** Back-to-front layer ordinal and total for an image decomposition batch. */
+  imageLayer?: { index: number; count: number };
   cameraSettings?: CameraGenerationSettings; // 生图/生视频摄影参数；字段缺省时由模型自动决定
   videoResolution?: number;   // 视频分辨率：832 | 1024 | 1280 | 1440
   videoFps?: number;          // 视频帧率：16 | 24 | 30
@@ -575,6 +587,12 @@ export interface ProviderModelSelection {
    * 中转站的自定义命名基本都猜不中，声明出来助手才不会过早压缩上下文。
    */
   contextWindow?: number;
+  /** 当前连接目录声明的文本预算，与手动 contextWindow 分开保存。 */
+  catalogTextLimits?: {
+    source: 'magpie';
+    contextWindow?: number;
+    maxOutputTokens?: number;
+  };
   /** 自定义媒体模型的提交、轮询与结果解析规则。 */
   executionProfile?: ModelExecutionProfile;
   /** 图片模型存在参考图时使用的请求协议；缺省保持 generations JSON 兼容方式。 */
@@ -714,6 +732,21 @@ export interface AppearanceCanvasPanels {
   overrides: Partial<Record<AppearanceCanvasPanelId, AppearancePanelBackground>>;
 }
 
+/** 主窗口玻璃外框。opacity 为 0–1 的不透明度，模糊、宽度与圆角以 px 为单位。 */
+export interface AppearanceWindowFrame {
+  /** 未指定时跟随界面的液体玻璃开关。 */
+  material?: 'frosted' | 'liquid';
+  color: string;
+  opacity: number;
+  blur: number;
+  width: number;
+  radius: number;
+  /** 自绘预览与 Windows 主窗共用折射模式，桌面实时采样开关独立于预设。 */
+  refractionMode?: 'direct' | 'refract';
+  /** 百分比。直透时保留上次的强度。 */
+  refractionStrength?: number;
+}
+
 export interface AppearanceUiTokens {
   background: string;
   surface: string;
@@ -737,8 +770,12 @@ export interface AppearanceUiTokens {
   info: string;
   radius: number;
   shadowOpacity: number;
+  /** 控制界面组件，并作为外框未单独设置材质时的默认值。 */
+  liquidGlassEnabled: boolean;
   glassOpacity: number;
   glassBlur: number;
+  /** 只存手动设置的字段，其余沿用当前明暗模式的外框默认值。 */
+  windowFrame?: Partial<AppearanceWindowFrame>;
   scrollbar: string;
   scrollbarHover: string;
   button: AppearanceButtonTokens;
@@ -874,7 +911,7 @@ export type AssetSortOrder = 'asc' | 'desc';
 
 export interface AppConfig {
   providers: Record<string, ApiProviderConfig>;
-  /** 无连接专用上传接口时使用的公共图床；未设置时为 Uguu。仅保存凭据引用。 */
+  /** 无连接专用上传接口时可使用用户已配置的公共图床。仅保存凭据引用。 */
   imageHosting?: import('./imageHosting').GlobalImageHostingConfig;
   /** 当前用于 Agent 联网搜索的厂商；旧配置未设置时优先沿用 Tavily。 */
   webSearchProviderId?: WebSearchProviderId;
@@ -956,6 +993,8 @@ export interface GeneralModelConfig {
   modelId: string;            // 模型 ID
   category: GeneralModelCategory; // 模型种类
   contextWindow?: number;     // 文本模型上下文窗口（token）；未声明时按模型 ID 目录推断
+  /** 配置连接的目录声明的输出上限；没有声明时由原协议决定默认输出。 */
+  catalogMaxOutputTokens?: number;
   description?: string;       // 用户可编辑的模型用途说明，用于 Agent 路由参考
   inputModalities?: Array<'text' | 'image'>;
   /** 对应 config.providers 中的连接 ID，凭据和地址仅从该连接读取。 */
@@ -1172,12 +1211,18 @@ export interface PresetRunRequest {
   sourceNodeId: string;
 }
 
-/** 反推提示词弹窗的输入：图片节点给自身图，视频节点给抽好的关键帧 */
-export interface ReversePromptRequest {
+export interface ReversePromptImageSource {
   sourceNodeId: string;
-  kind: 'image' | 'video';
-  imageUrls: string[];
+  imageUrl: string;
+  label: string;
 }
+
+/** 关键帧属于同一个视频节点，多选图片则各自保留源节点身份。 */
+export type ReversePromptRequest =
+  | { kind: 'image'; sourceNodeId: string; imageUrls: string[] }
+  | { kind: 'video'; sourceNodeId: string; videoUrl: string; imageUrls: string[] }
+  | { kind: 'images'; sources: ReversePromptImageSource[] }
+  | { kind: 'text'; sourceNodeId: string; text: string };
 
 // ── 用户自定义画风 ──
 export interface CustomStyle {

@@ -5,20 +5,28 @@ import { memo, useState, useCallback, useMemo, useRef, useEffect } from 'react';
 import { Handle, Position } from '@xyflow/react';
 import type { BaseNodeData } from '../../types';
 import NodeLabel from './shared/NodeLabel';
+import NodeToolbarShell from './shared/NodeToolbarShell';
+import TextNodeToolbar from './shared/TextNodeToolbar';
 import GooeyBtn from './shared/GooeyBtn';
 import FullscreenOverlay from '../shared/FullscreenOverlay';
 import { useNodeRename } from './shared/useNodeRename';
 import { useSourceFileUpload } from './shared/useSourceFileUpload';
 import { useAppStore } from '../../store/useAppStore';
 import { saveBinaryToProjectData, readAssetTextFile, saveAssetTextFile, isFileMissing, type AssetTextSnapshot } from '../../services/fileService';
+import { encodeAssetTextFile } from '../../services/fs/assetTextFiles';
+import { getNativeProjectOwner } from '../../services/fs/core';
+import { nativeProjectImportOptions } from '../../services/fs/projectFileStaging';
+import { nativeTextFileShared } from '../../services/nodeTextFilePersistence';
 import { completeCanvasDerivation, isCanvasDerivationFresh, registerCanvasDerivation } from '../../services/canvasDerivationGuard';
-import MarkdownEditor from '../shared/MarkdownEditor';
+import MarkdownEditor, { type MarkdownSourceEditor } from '../shared/MarkdownEditor';
 import AnimatedButton from '../shared/AnimatedButton';
-import { renderMarkdown } from '../../utils/renderMarkdown';
 import { useComfyDomImageSources } from '../../hooks/useComfyDomImageSources';
+import { useDeferredCanvasNodeBody } from '../../hooks/useDeferredCanvasNodeBody';
 import { textNodeHeight } from '../../utils/num';
 import ResizeHandle from './shared/ResizeHandle';
 import { useT } from '../../i18n';
+import type { MentionEditorHandle } from './shared/MentionEditor';
+import NodeBodyMentionEditor, { NodeBodyPreview } from './shared/NodeBodyMentionEditor';
 
 function MarkdownNode({ id, data, selected }: { id: string; data: BaseNodeData; selected?: boolean }) {
   const t = useT();
@@ -26,6 +34,7 @@ function MarkdownNode({ id, data, selected }: { id: string; data: BaseNodeData; 
   const updateNodeDataTransient = useAppStore((s) => s.updateNodeDataTransient);
   const commitToHistory = useAppStore((s) => s.commitToHistory);
   const currentProjectId = useAppStore((s) => s.currentProjectId);
+  const isSingleSelection = useAppStore((s) => s.selectedNodeIds.length <= 1);
   const showToast = useAppStore((s) => s.showToast);
 
   // ── Edit / Preview toggle ──
@@ -35,8 +44,12 @@ function MarkdownNode({ id, data, selected }: { id: string; data: BaseNodeData; 
 
   // ── Fullscreen ──
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const { pending: previewPending, reveal: revealPreview } = useDeferredCanvasNodeBody(
+    id, Boolean(selected) || isFullscreen || viewMode === 'edit' || !data.output,
+  );
   const [saveStatus, setSaveStatus] = useState('编辑后自动保存');
   const contentEditActiveRef = useRef(false);
+  const fullscreenEditorRef = useRef<MentionEditorHandle>(null);
   const previewRoot = useRef<HTMLDivElement>(null);
   useComfyDomImageSources(previewRoot);
 
@@ -51,37 +64,15 @@ function MarkdownNode({ id, data, selected }: { id: string; data: BaseNodeData; 
   }, []);
 
   const handleCloseFullscreen = useCallback(() => {
+    if (fullscreenEditorRef.current?.dismissMenu?.()) return;
     finishContentEdit();
     setIsFullscreen(false);
   }, [finishContentEdit]);
 
-  // ── Copy content ──
-  const [copied, setCopied] = useState(false);
-  const copyResetTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const handleCopy = useCallback(async (e: React.MouseEvent) => {
-    e.stopPropagation();
-    const content = (data.output as string) || '';
-    if (!content) {
-      showToast(t('暂无文本可复制'), 'error');
-      return;
-    }
-
-    try {
-      await navigator.clipboard.writeText(content);
-      setCopied(true);
-      showToast(t('文本已复制'));
-      if (copyResetTimer.current) clearTimeout(copyResetTimer.current);
-      copyResetTimer.current = setTimeout(() => setCopied(false), 1500);
-    } catch {
-      showToast(t('复制失败，请手动复制'), 'error');
-    }
-  }, [data.output, showToast, t]);
-
   // ── Upload ──
   const { isUploading, handleUpload } = useSourceFileUpload('.md');
 
-  // ── 固定文件名（仅首次生成，之后始终覆写到同一文件）──
+  // 仅独占的文档允许原地写入。共享文档的首次内容变更会获得自己的文件。
   const savedFileNameRef = useRef<string>((data.fileName as string) || `markdown-${id}.md`);
 
   const savedFilePathRef = useRef<string>((data.filePath as string) || '');
@@ -124,8 +115,17 @@ function MarkdownNode({ id, data, selected }: { id: string; data: BaseNodeData; 
       if (!guard) return;
       setSaveStatus('正在自动保存…');
       let saveStep = '读取原文件';
+      const native = currentProjectId && getNativeProjectOwner(currentProjectId);
+      const assertCurrent = () => {
+        const live = useAppStore.getState();
+        const current = live.nodes.find((entry) => entry.id === id);
+        if (!activeRef.current || !isCanvasDerivationFresh(guard, live)
+          || current?.data.output !== content || current.data.filePath !== node.data.filePath) throw new Error('原画布已变化');
+      };
+      let publication: ReturnType<typeof nativeProjectImportOptions>;
       try {
         let path = savedFilePathRef.current;
+        let detached = false;
         const recoveredMissingFile = !!path && await isFileMissing(path);
         if (recoveredMissingFile) {
           // 仅确认不存在时另建项目文件；权限失败与内容冲突不绕过原文件保护。
@@ -141,18 +141,48 @@ function MarkdownNode({ id, data, selected }: { id: string; data: BaseNodeData; 
           }
           if (!isCanvasDerivationFresh(guard, useAppStore.getState())) return;
           saveStep = '保存文件';
-          const saved = await saveAssetTextFile(path, baseline, content, controller.signal);
-          baselineRef.current = { path, snapshot: saved };
+          if (native && currentProjectId && await nativeTextFileShared(currentProjectId, id, path, useAppStore.getState, controller.signal)) {
+            const original = await readAssetTextFile(path, controller.signal);
+            if (original.digest !== baseline.digest) throw new Error('磁盘文件已被修改，请保留草稿并重新载入后再保存');
+            const { normalized, encoded } = encodeAssetTextFile(baseline, content);
+            assertCurrent();
+            if (normalized !== original.content) {
+              publication = nativeProjectImportOptions(currentProjectId);
+              if (!publication) throw new Error('无法确认文档所属画布');
+              const result = await saveBinaryToProjectData(encoded, currentProjectId, savedFileNameRef.current,
+                { ...publication, throwOnError: true, assertCurrent, signal: controller.signal });
+              if (!result) throw new Error('当前环境无法保存本地文件');
+              const saved = await readAssetTextFile(result.filePath, controller.signal);
+              if (saved.content !== normalized || saved.bom !== baseline.bom) throw new Error('无法确认新文档内容');
+              assertCurrent();
+              detached = true;
+              path = result.filePath;
+              savedFilePathRef.current = path;
+              baselineRef.current = { path, snapshot: saved };
+            }
+          } else {
+            const saved = native
+              ? await saveAssetTextFile(path, baseline, content, controller.signal, assertCurrent)
+              : await saveAssetTextFile(path, baseline, content, controller.signal);
+            baselineRef.current = { path, snapshot: saved };
+          }
         } else {
           if (!currentProjectId || !isCanvasDerivationFresh(guard, useAppStore.getState())) return;
           saveStep = '创建项目文件';
-          const result = await saveBinaryToProjectData(new TextEncoder().encode(content), currentProjectId, savedFileNameRef.current, { throwOnError: true });
+          publication = nativeProjectImportOptions(currentProjectId);
+          const result = await saveBinaryToProjectData(new TextEncoder().encode(content), currentProjectId, savedFileNameRef.current,
+            publication ? { ...publication, throwOnError: true, assertCurrent, signal: controller.signal } : { throwOnError: true });
           if (!result) throw new Error('当前环境无法保存本地文件');
           path = result.filePath;
           // 运行时记住首次创建的文件，即使后续输入令本轮画布 revision 过期也不创建副本。
-          savedFilePathRef.current = path;
+          if (!publication) savedFilePathRef.current = path;
           saveStep = '读取新文件确认';
           const saved = await readAssetTextFile(path);
+          if (publication) {
+            assertCurrent();
+            if (saved.content !== content.replace(/\r\n/g, '\n')) throw new Error('无法确认新文档内容');
+            savedFilePathRef.current = path;
+          }
           baselineRef.current = { path, snapshot: saved };
         }
         const current = useAppStore.getState();
@@ -160,7 +190,8 @@ function MarkdownNode({ id, data, selected }: { id: string; data: BaseNodeData; 
           const name = path.split(/[/\\]/).pop() || savedFileNameRef.current;
           savedFileNameRef.current = name;
           current.updateNodeDataTransient(id, { fileName: name, filePath: path, status: 'success',
-            ...(recoveredMissingFile ? { assetId: undefined } : {}) });
+            ...(detached || recoveredMissingFile ? { assetId: undefined, relativePath: undefined, storageRootRef: undefined } : {}) });
+          publication?.staging.commit();
         }
         if (activeRef.current) setSaveStatus(recoveredMissingFile ? '原文件不存在，已恢复保存到项目目录' : '已自动保存');
       } catch (reason) {
@@ -169,7 +200,10 @@ function MarkdownNode({ id, data, selected }: { id: string; data: BaseNodeData; 
         if (activeRef.current) setSaveStatus(controller.signal.aborted
           ? '自动保存已中止，节点内容已保留'
           : `${saveStep}失败，节点内容已保留${detail ? `：${detail}` : ''}`);
-      } finally { completeCanvasDerivation(guard); }
+      } finally {
+        completeCanvasDerivation(guard);
+        await publication?.staging.discard();
+      }
     };
     const queued = saveQueueRef.current.catch(() => {}).then(task);
     saveQueueRef.current = queued;
@@ -233,7 +267,6 @@ function MarkdownNode({ id, data, selected }: { id: string; data: BaseNodeData; 
 
   useEffect(() => () => {
     if (autoSaveTimer.current) clearTimeout(autoSaveTimer.current);
-    if (copyResetTimer.current) clearTimeout(copyResetTimer.current);
   }, []);
 
   // ── Resize（四角 + 四边，Shift 锁比例；逻辑统一在 ResizeHandle 内）──
@@ -270,8 +303,23 @@ function MarkdownNode({ id, data, selected }: { id: string; data: BaseNodeData; 
     [commitToHistory, doSave, id, updateNodeDataTransient],
   );
 
-  // ── Markdown preview HTML ──（memo：编辑时每次按键都会重渲染，避免全文重复解析）
-  const previewHtml = useMemo(() => renderMarkdown((data.output as string) || ''), [data.output]);
+  const handleToolbarOutputChange = useCallback((value: string) => {
+    handleContentChange(value);
+    finishContentEdit();
+  }, [handleContentChange, finishContentEdit]);
+
+  const output = data.output || '';
+  const fullscreenSource = useMemo<MarkdownSourceEditor>(() => ({
+    getInput: () => fullscreenEditorRef.current?.textInput ?? null,
+    render: ({ value, onChange, onBlur, readOnly, label }) => (
+      <NodeBodyMentionEditor ref={fullscreenEditorRef} nodeId={id} value={value}
+        onChange={onChange} onBlur={onBlur} disabled={readOnly} ariaLabel={label}
+        className="min-h-full" />
+    ),
+  }), [id]);
+  const renderFullscreenPreview = useCallback((value: string, markdown: boolean) => (
+    value ? <NodeBodyPreview value={value} markdown={markdown} /> : <p>{t('暂无内容')}</p>
+  ), [t]);
 
   const { displayLabel, handleRename } = useNodeRename(id, data, t('Markdown 文档'));
   const handleMarkdownRename = useCallback((newName: string) => {
@@ -306,6 +354,9 @@ function MarkdownNode({ id, data, selected }: { id: string; data: BaseNodeData; 
   return (
     <>
     <div className="node-wrapper relative" style={{ width: nodeWidth }}>
+      <NodeToolbarShell visible={selected && isSingleSelection}>
+        <TextNodeToolbar nodeId={id} data={data} onChangeOutput={handleToolbarOutputChange} onFullscreen={handleOpenFullscreen} />
+      </NodeToolbarShell>
       <NodeLabel
         kind="ai-markdown"
         label={displayLabel}
@@ -333,7 +384,7 @@ function MarkdownNode({ id, data, selected }: { id: string; data: BaseNodeData; 
             <AnimatedButton
               type="button"
               className={`markdown-mode-btn${viewMode === 'preview' ? ' active' : ''}`}
-              onClick={(e) => { e.stopPropagation(); setViewMode('preview'); }}
+              onClick={(e) => { e.stopPropagation(); revealPreview(); setViewMode('preview'); }}
             >
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                 <path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z" />
@@ -359,55 +410,31 @@ function MarkdownNode({ id, data, selected }: { id: string; data: BaseNodeData; 
                 </svg>
               )}
             </AnimatedButton>
-            <AnimatedButton
-              type="button"
-              className="markdown-mode-btn"
-              onClick={handleCopy}
-              data-tooltip={copied ? t('已复制') : t('复制文本')}
-              aria-label={copied ? t('已复制') : t('复制文本')}
-            >
-              {copied ? (
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                  <polyline points="20 6 9 17 4 12" />
-                </svg>
-              ) : (
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
-                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                </svg>
-              )}
-            </AnimatedButton>
-            <AnimatedButton
-              type="button"
-              className="markdown-mode-btn"
-              onClick={(e) => { e.stopPropagation(); handleOpenFullscreen(); }}
-              data-tooltip={t('全屏显示')}
-            >
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3" />
-              </svg>
-            </AnimatedButton>
           </div>
         </div>
 
         {/* Content area */}
         <div ref={previewRoot} className="markdown-node-content">
           {viewMode === 'edit' ? (
-            <textarea
-              className="nodrag nowheel markdown-edit-area text-selection-source"
-              value={(data.output as string) || ''}
-              onChange={(event) => handleContentChange(event.target.value)}
+            <NodeBodyMentionEditor
+              nodeId={id}
+              className="nodrag nowheel markdown-edit-area min-h-0 overflow-y-auto text-selection-source"
+              value={output}
+              onChange={handleContentChange}
               onBlur={finishContentEdit}
-              placeholder={t('# Markdown 文档&#10;&#10;点击上方按钮上传 .md 文件，或直接在此编辑…')}
-              spellCheck={false}
+              ariaLabel={t('Markdown 文档')}
+              placeholder={t('# Markdown 文档&#10;&#10;点击上方按钮上传 .md 文件，或直接在此编辑…').replaceAll('&#10;', '\n')}
             />
           ) : (
-            <div className="markdown-preview-area nowheel">
-              {(data.output as string) ? (
-                <div
-                  className="markdown-rendered"
-                  dangerouslySetInnerHTML={{ __html: previewHtml }}
-                />
+            <div
+              className="markdown-preview-area nowheel"
+              aria-busy={previewPending ? true : undefined}
+              onPointerDown={previewPending ? (event) => {
+                if (event.button === 0) revealPreview();
+              } : undefined}
+            >
+              {output ? (
+                previewPending ? null : <NodeBodyPreview value={output} markdown />
               ) : (
                 <div className="node-preview-placeholder">
                   {t('暂无内容 — 切换到编辑模式开始写作')}
@@ -419,7 +446,7 @@ function MarkdownNode({ id, data, selected }: { id: string; data: BaseNodeData; 
 
         {/* Status bar */}
         <span className="text-node-wordcount">
-          {((data.output as string) || '').length.toLocaleString()} {t('字')}
+          {output.length.toLocaleString()} {t('字')}
         </span>
 
         <Handle type="source" position={Position.Left} id="left" className="node-handle handle-source handle-text">
@@ -452,11 +479,12 @@ function MarkdownNode({ id, data, selected }: { id: string; data: BaseNodeData; 
       unmountOnClose
     >
       <div className="flex h-[78vh] min-h-0 flex-col">
-        <MarkdownEditor value={(data.output as string) || ''} onChange={handleContentChange} onBlur={finishContentEdit}
-          initialMode="split" status={saveStatus} onSave={() => {
+        <MarkdownEditor value={output} onChange={handleContentChange} onBlur={finishContentEdit}
+          initialMode="split" status={saveStatus} sourceEditor={fullscreenSource}
+          renderPreview={renderFullscreenPreview} onSave={() => {
             if (autoSaveTimer.current) clearTimeout(autoSaveTimer.current);
             autoSaveTimer.current = null;
-            void doSave((data.output as string) || '');
+            void doSave(output);
           }} />
       </div>
     </FullscreenOverlay>

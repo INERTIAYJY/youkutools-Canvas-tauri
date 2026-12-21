@@ -78,14 +78,7 @@ import {
 } from '../../src/types/videoEditor';
 import { computeDrawRect, renderFrameAt } from '../../src/services/videoCompositor';
 import { exportComposite, exportLosslessConcat, exportLosslessTrim, resolveCompositeAudioMode } from '../../src/services/videoEditorMediaService';
-import {
-  createTrack,
-  moveTrack,
-  placeClipAt,
-  removeTrack,
-  removeVolumePoint,
-  setVolumePoint,
-} from '../../src/components/videoEditor/timelineOps';
+import { createTrack, moveTrack } from '../../src/components/videoEditor/timelineOps';
 
 function clip(overrides: Partial<VideoEditorClip> & { id: string }): VideoEditorClip {
   return {
@@ -459,15 +452,6 @@ describe('轨道管理', () => {
     expect(createTrack('audio', base).kind).toBe('audio');
   });
 
-  it('refuses to delete the main video track', () => {
-    expect(removeTrack(base, 'v1')).toBe(base);
-  });
-
-  it('deletes overlay and audio tracks', () => {
-    const withOverlay = [...base, createTrack('video', base)];
-    expect(removeTrack(withOverlay, withOverlay[1].id)).toHaveLength(1);
-  });
-
   it('never reorders a track below the main video track', () => {
     const overlay = createTrack('video', base);
     const tracks = [...base, overlay];
@@ -480,36 +464,6 @@ describe('轨道管理', () => {
     const second = { ...createTrack('video', base), id: 'o2' };
     const tracks = [...base, first, second];
     expect(moveTrack(tracks, first.id, 1).map((track) => track.id)).toEqual(['v1', 'o2', 'o1']);
-  });
-});
-
-describe('placeClipAt', () => {
-  it('moves an overlay clip freely without packing', () => {
-    const clips = [clip({ id: 'a', timelineStart: 0 })];
-    expect(placeClipAt(clips, 'a', 4.5)[0].timelineStart).toBe(4.5);
-  });
-
-  it('never lets a clip start before zero', () => {
-    expect(placeClipAt([clip({ id: 'a' })], 'a', -3)[0].timelineStart).toBe(0);
-  });
-});
-
-describe('音量包络编辑', () => {
-  it('adds points in time order', () => {
-    let target = setVolumePoint(clip({ id: 'a' }), 2, 0.5);
-    target = setVolumePoint(target, 0, 1);
-    expect(target.volumePoints).toEqual([{ t: 0, gain: 1 }, { t: 2, gain: 0.5 }]);
-  });
-
-  it('replaces a point at the same time instead of duplicating it', () => {
-    let target = setVolumePoint(clip({ id: 'a' }), 1, 0.2);
-    target = setVolumePoint(target, 1, 0.9);
-    expect(target.volumePoints).toEqual([{ t: 1, gain: 0.9 }]);
-  });
-
-  it('drops the envelope entirely once the last point is removed', () => {
-    const target = setVolumePoint(clip({ id: 'a' }), 1, 0.2);
-    expect(removeVolumePoint(target, 1).volumePoints).toBeUndefined();
   });
 });
 
@@ -671,11 +625,11 @@ describe('composite packet-copy output lifecycle', () => {
   });
 });
 
-function losslessInput(options: Parameters<typeof audioInput>[0] & { videoKeyTime?: number } = {}): Input {
+function losslessInput(options: Parameters<typeof audioInput>[0] & { videoKeyTime?: number; videoPacketTimes?: number[] } = {}): Input {
   const video = {
     displayWidth: 640, displayHeight: 360, rotation: 0,
     keyTime: options.videoKeyTime ?? 0,
-    packetTimes: [options.videoKeyTime ?? 0],
+    packetTimes: options.videoPacketTimes ?? [options.videoKeyTime ?? 0],
     getCodec: async () => 'avc',
     getDecoderConfig: async () => ({ codec: 'avc1.42001e', codedWidth: 640, codedHeight: 360 }),
   };
@@ -764,6 +718,35 @@ describe('lossless audio preservation', () => {
       onProgress: () => controller.abort(),
     })).rejects.toThrow('已取消');
     expect(audioMocks.videoPacketAdd).toHaveBeenCalledOnce();
+    expect(audioMocks.packetAdd).not.toHaveBeenCalled();
+  });
+});
+
+describe('lossless trim boundaries', () => {
+  it('copies an uninterrupted source range just once after splitting between keyframes', async () => {
+    const input = losslessInput({ packetTimes: [0, 0.25, 0.5, 0.75], videoPacketTimes: [0, 0.25, 0.5, 0.75] });
+    const segments = [
+      { input, start: 0, end: 0.5, label: 'before split' },
+      { input, start: 0.5, end: 0.75, label: 'after split' },
+    ];
+    const result = await exportLosslessConcat({ segments });
+
+    expect(result.actualStart).toBe(0);
+    expect(segments[0].end).toBe(0.5);
+    expect(audioMocks.videoPacketAdd.mock.calls.map(([packet]) => packet.timestamp)).toEqual([0, 0.25, 0.5]);
+    expect(audioMocks.packetAdd.mock.calls.map(([packet]) => packet.timestamp)).toEqual([0, 0.25, 0.5]);
+  });
+
+  it.each([false, true])('rejects a non-keyframe in-point before writing packets (multiple pieces: %s)', async (multiple) => {
+    const input = losslessInput();
+    const nonKeyframeSegment = { input, start: 0.5, end: 1, label: 'non-keyframe entry' };
+    const segments = multiple
+      ? [{ input, start: 0, end: 0.25, label: 'earlier piece' }, nonKeyframeSegment]
+      : [nonKeyframeSegment];
+
+    await expect(exportLosslessConcat({ segments })).rejects.toThrow('入点未对齐关键帧');
+    expect(audioMocks.events).not.toContain('output.start');
+    expect(audioMocks.videoPacketAdd).not.toHaveBeenCalled();
     expect(audioMocks.packetAdd).not.toHaveBeenCalled();
   });
 });

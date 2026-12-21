@@ -10,7 +10,7 @@
  * - 无论是否固定，都可以用标题栏的折叠按钮手动收起 / 展开面板主体。
  */
 import { useState, useMemo, useCallback, useRef, useEffect, useSyncExternalStore } from 'react';
-import { AnimatePresence, motion } from 'framer-motion';
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import { Icon } from '@iconify/react';
 import { useShallow } from 'zustand/react/shallow';
 import { useAppStore } from '../store/useAppStore';
@@ -134,6 +134,7 @@ export function CompactHistoryRow({
   onRetry,
   onAbandon,
   recoveryAvailable,
+  onRestoreImage,
 }: {
   entry: OutputHistoryEntry;
   exists: boolean;
@@ -145,6 +146,7 @@ export function CompactHistoryRow({
   onRetry: (entry: OutputHistoryEntry) => void;
   onAbandon: (entry: OutputHistoryEntry) => void;
   recoveryAvailable: boolean;
+  onRestoreImage?: () => void;
 }) {
   useT();
   const typeCfg = NODE_TYPE_CONFIG[entry.nodeType];
@@ -183,6 +185,8 @@ export function CompactHistoryRow({
           <Icon icon={typeCfg?.icon || 'mdi:help-circle-outline'} width="16" height="16" aria-hidden="true" />
         </span>
       )}
+      {onRestoreImage && <button type="button" className="ui-btn ui-btn--sm" onKeyDown={(event) => event.stopPropagation()}
+        onClick={(event) => { event.stopPropagation(); onRestoreImage(); }}>{t('恢复原文件')}</button>}
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-1.5">
           <span className="min-w-0 truncate text-[10px] text-canvas-text-muted">
@@ -258,6 +262,7 @@ export default function OutputHistoryPanel() {
     clearAllHistory,
     showToast,
     historyPinned,
+    motionDisabled,
     updateConfig,
     saveConfig,
     historyDownloadBusyIds,
@@ -280,6 +285,8 @@ export default function OutputHistoryPanel() {
       clearAllHistory: s.clearAllHistory,
       showToast: s.showToast,
       historyPinned: !!s.config.outputHistoryPinned,
+      motionDisabled: s.config.performanceMode === true
+        || (s.appearancePreview ?? s.config.appearance)?.motion?.enabled === false,
       updateConfig: s.updateConfig,
       saveConfig: s.saveConfig,
       historyDownloadBusyIds: s.historyDownloadBusyIds,
@@ -288,6 +295,9 @@ export default function OutputHistoryPanel() {
     })),
   );
 
+  const reduceMotion = useReducedMotion() || motionDisabled;
+  // 固定小窗离底边有一段距离，短距离淡出能避免最后露出一截标题栏。
+  const hiddenPanel = historyPinned ? { y: 8, opacity: 0 } : { y: '100%', opacity: 1 };
   const [filter, setFilter] = useState<FilterType>('all');
   const recoverySnapshot = useSyncExternalStore(subscribeMediaTasks,
     useCallback(() => historyPanelOpen && currentProjectId ? getMediaTaskSnapshot() : EMPTY_RECOVERY_TASKS,
@@ -297,9 +307,12 @@ export default function OutputHistoryPanel() {
   const recoveryAvailable = (entry: OutputHistoryEntry) => recoveryTasks.some((task) => sameHistoryMediaTask(entry.recoveryTask, task));
   const [search, setSearch] = useState('');
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
-  const [confirmClear, setConfirmClear] = useState(false);
+  const [confirmClearProject, setConfirmClearProject] = useState<string | null>(null);
+  const [clearing, setClearing] = useState(false);
   /** 手动收起：只保留标题栏，方便固定时连续跳节点又不挡画布 */
   const [collapsed, setCollapsed] = useState(false);
+  const collapseButtonRef = useRef<HTMLButtonElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const sentinelRef = useRef<HTMLDivElement>(null);
@@ -309,26 +322,33 @@ export default function OutputHistoryPanel() {
     void saveConfig({ silent: true });
   }, [historyPinned, saveConfig, updateConfig]);
 
+  const collapse = useCallback(() => {
+    if (bodyRef.current?.contains(document.activeElement)) {
+      collapseButtonRef.current?.focus({ preventScroll: true });
+    }
+    setCollapsed(true);
+  }, []);
+
   // Escape：固定时只收起面板主体，未固定时直接关闭
   useEffect(() => {
     if (!historyPanelOpen) return;
     const handler = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (historyPinned) {
-        setCollapsed(true);
+        collapse();
         return;
       }
       setHistoryPanelOpen(false);
     };
     window.addEventListener('keydown', handler, true);
     return () => window.removeEventListener('keydown', handler, true);
-  }, [historyPanelOpen, historyPinned, setHistoryPanelOpen]);
+  }, [historyPanelOpen, historyPinned, setHistoryPanelOpen, collapse]);
 
-  // Focus search on open
+  // 抽屉打开后再聚焦，提前收起或关闭时不要把焦点抢回来。
   useEffect(() => {
-    if (historyPanelOpen && !collapsed) {
-      setTimeout(() => searchRef.current?.focus(), 100);
-    }
+    if (!historyPanelOpen || collapsed || !searchRef.current) return;
+    const timer = window.setTimeout(() => searchRef.current?.focus(), 100);
+    return () => window.clearTimeout(timer);
   }, [collapsed, historyPanelOpen]);
 
   const historyQuery = useMemo(() => ({
@@ -350,6 +370,31 @@ export default function OutputHistoryPanel() {
     if (historyProjectId !== currentProjectId) return [];
     return outputHistoryRecords.filter((entry) => matchesHistoryQuery(entry, historyQuery));
   }, [currentProjectId, historyProjectId, outputHistoryRecords, historyQuery]);
+  const [recycledImages, setRecycledImages] = useState<Map<string, string>>(() => new Map());
+  useEffect(() => {
+    if (!historyPanelOpen || !currentProjectId) return;
+    let current = true;
+    const candidates = filteredEntries.filter((entry) => entry.nodeType === 'ai-image' && !entry.mediaUrl
+      && entry.id.startsWith('hist-native-')).map((entry) => entry.id);
+    void import('../services/ai/nativeMedia/nativeOutputHistorySync').then(({ readRecycledOutputImageArtifacts }) =>
+      readRecycledOutputImageArtifacts(currentProjectId, candidates)).then((verified) => {
+      if (current) setRecycledImages(verified);
+    }).catch(() => { if (current) setRecycledImages(new Map()); });
+    return () => { current = false; };
+  }, [currentProjectId, filteredEntries, historyPanelOpen]);
+  const restoreRecycledImage = useCallback(async (entry: OutputHistoryEntry) => {
+    const artifact = recycledImages.get(entry.id);
+    const isCurrent = () => useAppStore.getState().currentProjectId === entry.projectId;
+    if (!artifact || !isCurrent()) return;
+    try {
+      const { restoreNativeGeneratedImageFromTrash } = await import('../services/fs/trash');
+      if (!await restoreNativeGeneratedImageFromTrash(useAppStore.getState, artifact, isCurrent)) throw new Error('original unavailable');
+      if (isCurrent()) {
+        showToast(t('原生成图片已恢复'), 'success');
+        await loadHistoryFromDb(historyQuery);
+      }
+    } catch { if (isCurrent()) showToast(t('无法恢复回收站中的生成图片，请检查原位置后重试'), 'error'); }
+  }, [historyQuery, loadHistoryFromDb, recycledImages, showToast]);
   const videoPreview = useResourceVideoPreview(JSON.stringify([historyPanelOpen, historyPinned, collapsed, currentProjectId, filter, search]), filteredEntries.map((entry) => entry.id));
 
   useEffect(() => {
@@ -378,9 +423,17 @@ export default function OutputHistoryPanel() {
 
   const handleDeleteEntry = useCallback(
     (entry: OutputHistoryEntry) => {
-      deleteHistoryEntry(entry.nodeId, entry.id);
+      if (recycledImages.has(entry.id)) return;
+      if (entry.id.startsWith('hist-native-') && entry.nodeType === 'ai-image') {
+        void import('../services/ai/nativeMedia/nativeOutputHistorySync').then(({ readRecycledOutputImageArtifacts }) =>
+          readRecycledOutputImageArtifacts(entry.projectId, [entry.id])).then((current) => {
+          if (useAppStore.getState().currentProjectId !== entry.projectId) return;
+          if (current.has(entry.id)) showToast(t('请先恢复项目回收站中的原文件'), 'info');
+          else deleteHistoryEntry(entry.nodeId, entry.id);
+        }).catch(() => { if (useAppStore.getState().currentProjectId === entry.projectId) showToast(t('删除失败，请重试'), 'error'); });
+      } else deleteHistoryEntry(entry.nodeId, entry.id);
     },
-    [deleteHistoryEntry],
+    [deleteHistoryEntry, recycledImages, showToast],
   );
 
   const handleRetryDownload = useCallback((entry: OutputHistoryEntry) => {
@@ -399,11 +452,23 @@ export default function OutputHistoryPanel() {
     });
   }, [abandonHistoryDownload, showToast]);
 
-  const handleClearAll = useCallback(() => {
-    clearAllHistory();
-    setConfirmClear(false);
-    showToast(t('已清空全部历史记录'));
-  }, [clearAllHistory, showToast]);
+  const handleClearAll = useCallback(async () => {
+    if (clearing || !confirmClearProject || useAppStore.getState().currentProjectId !== confirmClearProject) return;
+    setClearing(true);
+    try {
+      const { readRecycledOutputImageArtifacts } = await import('../services/ai/nativeMedia/nativeOutputHistorySync');
+      const recycled = await readRecycledOutputImageArtifacts(confirmClearProject);
+      if (useAppStore.getState().currentProjectId !== confirmClearProject) return;
+      if (recycled.size) { showToast(t('请先恢复项目回收站中的原文件'), 'info'); return; }
+      await clearAllHistory();
+      setConfirmClearProject(null);
+      if (useAppStore.getState().currentProjectId === confirmClearProject) showToast(t('已清空全部历史记录'));
+    } catch {
+      if (useAppStore.getState().currentProjectId === confirmClearProject) showToast(t('删除失败，请重试'), 'error');
+    } finally {
+      setClearing(false);
+    }
+  }, [clearing, confirmClearProject, clearAllHistory, showToast]);
 
   const handleLocateNode = useCallback(
     (entry: OutputHistoryEntry) => {
@@ -496,7 +561,7 @@ export default function OutputHistoryPanel() {
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              transition={{ duration: 0.2 }}
+              transition={{ duration: reduceMotion ? 0 : 0.2 }}
               onClick={() => setHistoryPanelOpen(false)}
             />
           )}
@@ -509,10 +574,10 @@ export default function OutputHistoryPanel() {
                 ? 'fixed bottom-14 right-3 w-[360px] max-h-[min(60vh,520px)] border rounded-2xl'
                 : 'fixed inset-x-0 bottom-0 mx-auto w-full max-w-[720px] max-h-[75vh] border border-b-0 rounded-t-2xl'
             }`}
-            initial={{ y: '100%' }}
-            animate={{ y: 0 }}
-            exit={{ y: '100%' }}
-            transition={{ duration: 0.3, ease: EASE }}
+            initial={reduceMotion ? false : hiddenPanel}
+            animate={{ y: 0, opacity: 1 }}
+            exit={reduceMotion ? undefined : hiddenPanel}
+            transition={{ duration: reduceMotion ? 0 : historyPinned ? 0.18 : 0.3, ease: EASE }}
             onClick={(e) => e.stopPropagation()}
           >
             {/* Header */}
@@ -545,13 +610,14 @@ export default function OutputHistoryPanel() {
                 </label>
                 {/* 手动收起 / 展开 */}
                 <AnimatedButton
+                  ref={collapseButtonRef}
                   type="button"
                   className="flex h-8 w-8 items-center justify-center rounded-lg text-canvas-text-muted
                              hover:bg-canvas-hover hover:text-canvas-text transition-colors"
                   aria-label={collapsed ? t('展开面板') : t('收起面板')}
                   aria-expanded={!collapsed}
                   data-tooltip={collapsed ? t('展开') : t('收起')}
-                  onClick={() => setCollapsed((value) => !value)}
+                  onClick={() => collapsed ? setCollapsed(false) : collapse()}
                 >
                   <Icon icon={collapsed ? 'mdi:chevron-up' : 'mdi:chevron-down'} width="18" aria-hidden="true" />
                 </AnimatedButton>
@@ -561,11 +627,13 @@ export default function OutputHistoryPanel() {
 
             {/* 主体：可手动收起，收起后只保留标题栏 */}
             <motion.div
+              ref={bodyRef}
               className={`flex min-h-0 flex-col overflow-hidden ${collapsed ? 'pointer-events-none' : ''}`}
               initial={false}
               animate={{ height: collapsed ? 0 : 'auto' }}
-              transition={{ duration: 0.24, ease: EASE }}
+              transition={{ duration: reduceMotion ? 0 : 0.24, ease: EASE }}
               aria-hidden={collapsed}
+              inert={collapsed}
             >
             {/* Filter tabs + Search */}
             <div className="flex items-center gap-2 px-3 pt-3 pb-3 shrink-0">
@@ -662,6 +730,7 @@ export default function OutputHistoryPanel() {
                           exists={nodeExists(entry.nodeId)}
                           onLocate={handleLocateNode}
                           onDelete={handleDeleteEntry}
+                          onRestoreImage={recycledImages.has(entry.id) ? () => { void restoreRecycledImage(entry); } : undefined}
                           videoExpanded={videoPreview.expandedId === entry.id}
                           onVideoExpandedChange={(expanded) => videoPreview.setExpanded(expanded ? entry.id : null)}
                           recoveryBusy={historyDownloadBusyIds.includes(entry.id)} recoveryAvailable={recoveryAvailable(entry)} onRetry={handleRetryDownload} onAbandon={handleAbandonDownload}
@@ -679,7 +748,7 @@ export default function OutputHistoryPanel() {
                     return (
                       <motion.div
                         key={entry.id}
-                        initial={{ opacity: 0, y: 8 }}
+                        initial={reduceMotion ? false : { opacity: 0, y: 8 }}
                         animate={{ opacity: 1, y: 0 }}
                         transition={{ duration: 0.2 }}
                         className={`rounded-lg border bg-canvas-surface/60 transition-colors ${
@@ -705,7 +774,9 @@ export default function OutputHistoryPanel() {
                           </span>
 
                           {/* Status */}
-                          {pending ? <span className="ui-badge ui-badge--warning">{t('生成已完成，待下载')}</span>
+                          {recycledImages.has(entry.id) ? <button type="button" className="ui-btn ui-btn--sm"
+                            onClick={() => { void restoreRecycledImage(entry); }}>{t('恢复原文件')}</button>
+                            : pending ? <span className="ui-badge ui-badge--warning">{t('生成已完成，待下载')}</span>
                             : entry.status === 'abandoned' ? <span className="ui-badge">{t('已放弃下载')}</span> : <span
                             className={`text-[10px] font-medium ${
                               isError ? 'text-red-400' : 'text-green-400'
@@ -884,18 +955,20 @@ export default function OutputHistoryPanel() {
             {/* Footer — 固定小窗不放清空/导出 */}
             {!historyPinned && historyTotalCount > 0 && (
               <div className="flex items-center justify-between px-3 py-3 border-t border-canvas-border shrink-0 bg-canvas-surface/80">
-                {confirmClear ? (
+                {currentProjectId && confirmClearProject === currentProjectId ? (
                   <div className="flex items-center gap-2">
                     <span className="text-[11px] text-canvas-text-secondary">{t('确认清空全部历史？')}</span>
                     <AnimatedButton
                       className="text-[11px] px-2.5 py-1 rounded-md bg-red-500/20 text-red-400 hover:bg-red-500/30 transition-colors"
+                      disabled={clearing}
                       onClick={handleClearAll}
                     >
                       {t('确认清空')}
                     </AnimatedButton>
                     <AnimatedButton
                       className="text-[11px] px-2.5 py-1 rounded-md text-canvas-text-muted hover:text-canvas-text hover:bg-canvas-hover transition-colors"
-                      onClick={() => setConfirmClear(false)}
+                      disabled={clearing}
+                      onClick={() => setConfirmClearProject(null)}
                     >
                       {t('取消')}
                     </AnimatedButton>
@@ -903,7 +976,8 @@ export default function OutputHistoryPanel() {
                 ) : (
                   <AnimatedButton
                     className="text-[11px] px-2.5 py-1 rounded-md text-canvas-text-muted hover:text-red-400 hover:bg-red-500/10 transition-colors"
-                    onClick={() => setConfirmClear(true)}
+                    disabled={clearing}
+                    onClick={() => setConfirmClearProject(currentProjectId)}
                   >
                     {t('清空全部历史')}
                   </AnimatedButton>

@@ -23,6 +23,7 @@ import { startManagedComfyUI, stopManagedComfyUI } from '../../services/comfyRun
 
 type Tab = 'core' | 'extensions' | 'catalog' | 'settings' | 'models' | 'console';
 interface Confirmation { title: string; detail: string; operation: () => Promise<string> }
+class DivergedUpdateError extends Error {}
 const TABS = [
   { id: 'core', label: '内核版本', icon: 'lucide:history' },
   { id: 'extensions', label: '已装插件', icon: 'lucide:blocks' },
@@ -49,7 +50,7 @@ export default function ComfyManagementWindow() {
   const [snapshot, setSnapshot] = useState<ComfyManagementSnapshot | null>(null);
   const [snapshotRevision, setSnapshotRevision] = useState(0);
   const [busy, setBusy] = useState(() => t('读取安装信息'));
-  const [feedback, setFeedback] = useState<{ text: string; error: boolean; neutral?: boolean } | null>(null);
+  const [feedback, setFeedback] = useState<{ text: string; error: boolean; neutral?: boolean; diverged?: boolean } | null>(null);
   const [downloadProgress, setDownloadProgress] = useState<DownloadProgress | null>(null);
   const [dependencyProgress, setDependencyProgress] = useState<DependencyProgress | null>(null);
   const [dependencyCancelling, setDependencyCancelling] = useState(false);
@@ -92,7 +93,7 @@ export default function ComfyManagementWindow() {
     } catch (error) {
       if (aliveRef.current) {
         const cancelled = error instanceof ComfyDependencyInstallCancelledError;
-        setFeedback({ text: t(error instanceof Error ? error.message : String(error)), error: !cancelled, neutral: cancelled });
+        setFeedback({ text: t(error instanceof Error ? error.message : String(error)), error: !cancelled, neutral: cancelled, diverged: error instanceof DivergedUpdateError });
       }
       return false;
     } finally {
@@ -156,6 +157,7 @@ export default function ComfyManagementWindow() {
   };
   const mutate = async (request: ComfyRepositoryAction) => {
     const result = await withInvalidatedModelScan(() => applyComfyRepositoryAction(request, onDownloadProgress));
+    if (result.updateStatus === 'diverged') throw new DivergedUpdateError(result.message);
     await refreshSnapshot();
     setCatalog(null);
     setVersionRepository(null);
@@ -187,17 +189,35 @@ export default function ComfyManagementWindow() {
       if (!snapshot) return '';
       const repositories = [snapshot.core, ...snapshot.extensions].filter((repository): repository is ComfyRepository => !!repository && repository.isGit && repository.enabled && !repository.removed);
       let completed = 0;
+      let localAheadMessage: string | undefined;
+      let refreshFailure: { cause: unknown } | undefined;
       try {
         for (const repository of repositories) {
           setBusy(t('正在更新 {name}', { name: repository.name }));
           setDownloadProgress(null);
-          await applyComfyRepositoryAction({ repositoryId: repository.id, action: 'update' }, onDownloadProgress);
-          completed += 1;
+          const result = await applyComfyRepositoryAction({ repositoryId: repository.id, action: 'update' }, onDownloadProgress);
+          if (result.updateStatus === 'diverged') throw new DivergedUpdateError(result.message);
+          if (result.updateStatus === 'localAhead') localAheadMessage = result.message;
+          else if (result.updateStatus !== 'current') completed += 1;
         }
       } catch (cause) {
-        throw new Error(t('已更新 {count} 项，后续更新停止：{reason}', { count: completed, reason: String(cause) }), { cause });
-      } finally { await refreshSnapshot(); setCatalog(null); }
-      return t('已更新 {count} 项，请重新启动 ComfyUI', { count: completed });
+        const diverged = cause instanceof DivergedUpdateError;
+        const message = t('已更新 {count} 项，后续更新停止：{reason}', { count: completed, reason: diverged ? t(cause.message) : String(cause) });
+        throw diverged ? new DivergedUpdateError(message, { cause }) : new Error(message, { cause });
+      } finally {
+        try {
+          await refreshSnapshot();
+        } catch (cause) {
+          refreshFailure = { cause };
+        } finally {
+          setCatalog(null);
+        }
+      }
+      if (refreshFailure) throw refreshFailure.cause;
+      if (completed > 0) return t('已更新 {count} 项，请重新启动 ComfyUI', { count: completed });
+      return localAheadMessage ?? (repositories.length > 0
+        ? t('已是最新版本')
+        : t('已更新 {count} 项，请重新启动 ComfyUI', { count: completed }));
     }),
   });
   const start = () => {
@@ -222,13 +242,21 @@ export default function ComfyManagementWindow() {
   const isPluginTab = tab === 'extensions' || tab === 'catalog';
   const isListTab = isPluginTab || tab === 'models' || tab === 'console';
   const running = runtime?.status === 'starting' || runtime?.status === 'running';
+  const stopRunId = runtime?.status === 'running' ? runtime.runId : null;
+  const stopping = running && runtime?.stopRequested === true;
+  const runtimePending = stopping || runtime?.status === 'starting';
 
   return <div className="fixed inset-0 flex flex-col bg-canvas-bg text-canvas-text">
     <header className="shrink-0 border-b border-canvas-border bg-canvas-surface p-3 space-y-3">
       <div className="ui-row ui-row--between"><div className="min-w-0"><h1 className="text-base font-semibold">ComfyUI {t('管理')}</h1><p className="ui-hint break-all">{snapshot?.installationName || t('本地安装管理')}</p></div>
         <div className="ui-row">
           <button type="button" className="ui-icon-btn ui-icon-btn--sm" aria-label={t('刷新列表')} title={t('重新读取本地安装和插件信息；外部修改后请刷新')} disabled={!!busy} onClick={() => void run(t('刷新列表'), async () => { await refreshSnapshot(); return t('安装信息已刷新'); })}><Icon icon="lucide:refresh-cw" width={16} aria-hidden="true" /></button>
-          <button type="button" className="ui-btn ui-btn--primary ui-btn--sm" disabled={!!busy || !snapshot || running} onClick={start}><Icon icon={runtime?.status === 'starting' ? 'lucide:loader-circle' : 'lucide:play'} width={14} className={runtime?.status === 'starting' ? 'animate-spin' : undefined} />{runtime?.status === 'starting' ? t('正在启动') : running ? t('运行中') : t('启动 ComfyUI')}</button>
+          <button type="button" className={`ui-btn ui-btn--sm ${stopRunId || stopping ? 'ui-btn--danger' : 'ui-btn--primary'}`}
+            disabled={!!busy || !snapshot || runtimePending || (running && !stopRunId)}
+            onClick={() => { if (stopRunId) stop(stopRunId); else start(); }}>
+            <Icon icon={runtimePending ? 'lucide:loader-circle' : stopRunId ? 'lucide:square' : 'lucide:play'} width={14} className={runtimePending ? 'animate-spin' : undefined} />
+            {stopping ? t('正在停止…') : runtimePending ? t('正在启动') : stopRunId ? t('终止服务') : t('启动 ComfyUI')}
+          </button>
           <button type="button" className="ui-btn ui-btn--primary ui-btn--sm" disabled={!!busy || !snapshot?.gitAvailable} onClick={updateAll}><Icon icon="lucide:package-check" width={14} />{t('一键更新')}</button></div>
       </div>
       <div className="flex min-w-0 flex-wrap items-center gap-3">
@@ -252,6 +280,14 @@ export default function ComfyManagementWindow() {
           cancelling={dependencyCancelling} onCancel={() => void cancelDependencyInstall()} />}
         {!!busy && downloadProgress && <ComfyDownloadProgress progress={downloadProgress} />}
         {feedback && <div className={`ui-alert ${feedback.neutral ? 'ui-alert--info' : feedback.error ? 'ui-alert--danger' : 'ui-alert--success'}`} role={feedback.error ? 'alert' : 'status'}>{feedback.text}</div>}
+        {feedback?.diverged && <details className="ui-card p-3 text-xs">
+          <summary className="cursor-pointer font-medium">{t('保留现有安装，另装官方版')}</summary>
+          <ol className="list-decimal space-y-1 ps-5 pt-2">
+            <li>{t('关闭本窗口。Windows 可在主窗口「设置 → ComfyUI → 安装」选择新目录；其他系统请另行安装官方版，再用「更换」选择新目录。')}</li>
+            <li>{t('取消勾选「安装完成后启动 ComfyUI」。通过本应用启动时，在「常用设置 → 共享模型目录」复用模型；从外部启动时，可手动配置新安装的 extra_model_paths.yaml。')}</li>
+            <li>{t('用不同的本机回环端口单独启动官方版，并添加为新连接。保留原服务地址，旧任务仍要回原服务查询。需要切回定制版时，停服后用「更换」选回旧目录。')}</li>
+          </ol>
+        </details>}
         {!!snapshot?.warnings.length && <div className="ui-alert ui-alert--warning">
           <Icon icon="lucide:triangle-alert" width={16} className="ui-alert__icon" />
           <details className="ui-alert__body flex-1">
@@ -305,7 +341,7 @@ export default function ComfyManagementWindow() {
         className={tab === 'models' ? 'flex min-h-0 min-w-0 flex-1 flex-col' : 'hidden'}>
         <ComfyModelDedupe key={modelsRevision} active={tab === 'models'} busy={!!busy} run={run} />
       </div>}
-      {snapshot && tab === 'console' && <ComfyRuntimeConsole runtime={runtime} error={runtimeError} busy={!!busy} onRetry={refreshRuntime} onClear={clearDisplay} onStop={stop} />}
+      {snapshot && tab === 'console' && <ComfyRuntimeConsole runtime={runtime} error={runtimeError} busy={!!busy || stopping} onRetry={refreshRuntime} onClear={clearDisplay} onStop={stop} />}
     </main>
     <ModalOverlay isOpen={!!versionRepository} onClose={() => { if (!busy) setVersionRepository(null); }} ariaLabel={t('插件版本')} className="w-[calc(100%_-_24px)] max-w-5xl max-h-[85vh] bg-canvas-surface" closeOnBackdrop={!busy}>
       {versionRepository && <><div className="ui-row ui-row--between border-b border-canvas-border p-3"><h2 className="text-sm font-semibold">{versionRepository.name} · {t('切换版本')}</h2><button type="button" className="ui-btn ui-btn--ghost ui-btn--sm" aria-label={t('关闭')} disabled={!!busy} onClick={() => setVersionRepository(null)}><Icon icon="lucide:x" width={16} /></button></div><div className="p-3 ui-scroll space-y-3"><RepositorySummary repository={versionRepository} /><ComfyVersionList repository={versionRepository} busy={!!busy} onSwitch={(reference, title) => switchVersion(versionRepository, reference, title)} /></div></>}

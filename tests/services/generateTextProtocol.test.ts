@@ -7,7 +7,7 @@ import { useAppStore } from '../../src/store/useAppStore';
 import { resolvePromptWithMediaRefs } from '../../src/services/ai/promptResolver';
 import * as imageUtils from '../../src/services/ai/imageUtils';
 import * as promptResolver from '../../src/services/ai/promptResolver';
-import type { ModelExecutionProfile } from '../../src/types/aiTypes';
+import type { MediaReference, ModelExecutionProfile } from '../../src/types/aiTypes';
 import type { WorkflowDefinition } from '../../src/types';
 import { getPendingTasksForProject } from '../../src/services/pollManager';
 import type { InstalledPlugin } from '../../src/types/plugin';
@@ -17,10 +17,10 @@ vi.mock('@tauri-apps/api/core', async (original) => ({
   ...await original<typeof import('@tauri-apps/api/core')>(), invoke: (...args: unknown[]) => protocolNative.invoke(...args), isTauri: () => protocolNative.desktop,
 }));
 
-vi.mock('../../src/services/comfyProgress', () => ({ createComfyProgressSession: () => ({
+vi.mock('../../src/services/comfyWorkflow/comfyProgress', () => ({ createComfyProgressSession: () => ({
   clientId: 'text-workflow-progress', waitUntilReady: async () => {}, bindPrompt: () => {}, close: () => {},
 }) }));
-vi.mock('../../src/services/comfyMemory', () => ({ maybeAutoReleaseComfyMemory: async () => {} }));
+vi.mock('../../src/services/comfyWorkflow/comfyMemory', () => ({ maybeAutoReleaseComfyMemory: async () => {} }));
 
 const jsonResponse = (payload: unknown) => new Response(JSON.stringify(payload), {
   status: 200,
@@ -147,6 +147,81 @@ it('sends all five reference images through the native Responses text-node path'
     .toEqual(images.map((url) => ({ type: 'input_image', image_url: url, detail: 'auto' })));
 });
 
+describe('director previs video input through text generation', () => {
+  const reference: MediaReference = {
+    kind: 'video', origin: 'prompt', role: 'reference', sourceNodeId: 'video-node',
+    url: 'https://assets.example/director-original.mp4',
+  };
+  const frameSheet = {
+    imageUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    context: '按时间顺序阅读画面。音轨音量抽样：0.00–2.00 秒接近静音。',
+  };
+  const params = { provider: 'general', model: 'general/director-model', prompt: '根据视频1还原镜头运动' };
+
+  function configureModel(inputModalities?: Array<'text'>) {
+    useAppStore.setState((state) => ({ config: { ...state.config,
+      providers: { 'director-provider': { name: '通用接口', catalogId: 'custom-openai',
+        apiKey: 'fixture-key', baseUrl: 'https://gateway.example/v1' } },
+      generalModels: [{ id: 'director-model', name: 'GPT-6.2 Sol', modelId: 'gpt-6.2-sol',
+        category: 'text', providerConfigId: 'director-provider', inputModalities }],
+    } }));
+  }
+
+  it('sends the frame sheet with timecoded context to a known vision model without sharing the source URL', async () => {
+    configureModel();
+    const prepareFrameFallback = vi.fn().mockResolvedValue(frameSheet);
+    const fetchMock = vi.fn().mockResolvedValueOnce(jsonResponse({ choices: [{ message: { content: '预演场景' } }] }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(generateText(params, { reference, assertCurrent: vi.fn(), prepareFrameFallback }))
+      .resolves.toBe('预演场景');
+
+    expect(prepareFrameFallback).toHaveBeenCalledExactlyOnceWith(expect.any(AbortSignal));
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('https://gateway.example/v1/chat/completions');
+    const requestBody = String(fetchMock.mock.calls[0]?.[1]?.body);
+    expect(requestBody).not.toContain(reference.url);
+    expect(JSON.parse(requestBody).messages).toEqual([{ role: 'user', content: [
+      { type: 'text', text: params.prompt },
+      { type: 'image_url', image_url: { url: frameSheet.imageUrl } },
+      { type: 'text', text: frameSheet.context },
+    ] }]);
+  });
+
+  it('stops before preparing media or sending a request when the connection declares text-only input', async () => {
+    configureModel(['text']);
+    const prepareFrameFallback = vi.fn();
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(generateText(params, { reference, assertCurrent: vi.fn(), prepareFrameFallback }))
+      .rejects.toThrow('请选择支持视频或图片输入的模型生成预演');
+
+    expect(prepareFrameFallback).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('does not submit after the video source changes during frame preparation', async () => {
+    configureModel();
+    let current = true;
+    const assertCurrent = () => {
+      if (!current) throw new DOMException('视频来源已变更', 'AbortError');
+    };
+    const prepareFrameFallback = vi.fn(async () => {
+      current = false;
+      return frameSheet;
+    });
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(generateText(params, { reference, assertCurrent, prepareFrameFallback }))
+      .rejects.toMatchObject({ name: 'AbortError' });
+
+    expect(prepareFrameFallback).toHaveBeenCalledOnce();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
 describe('local ComfyUI text execution', () => {
   function installTextWorkflow(graphOverride?: Record<string, unknown>) {
     localStorage.clear();
@@ -158,7 +233,8 @@ describe('local ComfyUI text execution', () => {
     const workflow: WorkflowDefinition = { id: 'wf-local-text', name: '本地提示词增强', category: 'ai-text',
       adapterType: 'comfyui', fileName: 'local-text.json', fileContent: JSON.stringify(graph), createdAt: 1,
       ioNodes: [{ nodeId: '1', title: '提示词', type: 'prompt' },
-        ...(Object.hasOwn(graph, '3') ? [{ nodeId: '3', title: '参考图', type: 'image' as const }] : [])],
+        ...['3', '4'].filter((nodeId) => Object.hasOwn(graph, nodeId))
+          .map((nodeId) => ({ nodeId, title: '参考图', type: 'image' as const }))],
       defaultNodes: { prompt: '1', ...(Object.hasOwn(graph, '3') ? { image: '3' } : {}) } };
     useAppStore.setState((state) => ({ currentProjectId: 'text-project', workflows: [workflow],
       nodes: [{ id: 'text-node', type: 'ai-text', position: { x: 0, y: 0 },
@@ -211,6 +287,47 @@ describe('local ComfyUI text execution', () => {
     expect(sent['3'].inputs.image).toBe('uploaded-reference.png');
     expect(sent['7'].inputs.text).toEqual(['2', 0]);
     expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/prompt'))).toHaveLength(1);
+  });
+
+  it('keeps image numbers in the prompt and binds the selected LoadImage before assigning direct references', async () => {
+    const { workflow, fetchMock } = installTextWorkflow({
+      '1': { class_type: 'TE_text_display', inputs: { text: 'original saved input' } },
+      '2': { class_type: 'Writer', inputs: { prompt: ['1', 0], first: ['4', 0], second: ['3', 0] } },
+      '3': { class_type: 'LoadImage', inputs: { image: '' } },
+      '4': { class_type: 'LoadImage', inputs: { image: '' } },
+      '7': { class_type: 'SaveText', inputs: { text: ['2', 0] } },
+    });
+    const scene = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==';
+    const actor = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    useAppStore.setState((state) => ({
+      nodes: [...state.nodes,
+        { id: 'scene', type: 'ai-image', position: { x: 0, y: 0 }, data: { type: 'ai-image', label: '城门',
+          output: 'https://expired.example/scene.png', imageUrl: `data:image/png;base64,${scene}` } },
+        { id: 'actor', type: 'source-image', position: { x: 0, y: 0 }, data: { type: 'source-image', label: '郎中',
+          imageUrl: `data:image/png;base64,${actor}` } },
+      ],
+      edges: [{ id: 'scene-edge', source: 'scene', target: 'text-node' }],
+    }));
+    const handleRequest = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (url, init) => {
+      if (!url.endsWith('/upload/image')) return handleRequest(url, init);
+      const image = (init?.body as FormData).get('image') as File;
+      const bytes = Buffer.from(await image.arrayBuffer()).toString('base64');
+      const name = new Map([[scene, 'scene.png'], [actor, 'actor.png']]).get(bytes);
+      if (!name) throw new Error('Unexpected reference image');
+      return jsonResponse({ name, subfolder: 'refs', type: 'input' });
+    });
+    const prompt = '@wf{4|LoadImage|image}(@{scene:素材1)城门})是城门，@{actor:郎中}是郎中，回到@{scene:城门}。';
+    const result = await generateTextResult({ provider: 'comfyui', model: 'comfyui/workflow', nodeId: 'text-node',
+      workflowId: workflow.id, workflowInputs: { '4': '@{scene:素材1' }, prompt });
+
+    const submission = fetchMock.mock.calls.find(([url]) => url.endsWith('/prompt'));
+    const sent = JSON.parse(String(submission?.[1]?.body)).prompt;
+    expect(sent['1'].inputs.text).toBe('图片1是城门，图片2是郎中，回到图片1。');
+    expect(sent['4'].inputs.image).toBe('refs/scene.png');
+    expect(sent['3'].inputs.image).toBe('refs/actor.png');
+    expect(fetchMock.mock.calls.filter(([url]) => url.endsWith('/upload/image'))).toHaveLength(2);
+    expect(result.text).toBe('完整增强后的文本\n第二行');
   });
 
   it.each([false, true])('rejects an absent or ambiguous SaveText before submitting (multiple=%s)', async (multiple) => {

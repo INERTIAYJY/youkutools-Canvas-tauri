@@ -19,7 +19,7 @@ import {
   chooseDirectorBlenderInstallation,
   detectDirectorBlenderInstallation,
   type DirectorBlenderInstallationCandidate,
-} from '../../services/directorBlenderRuntimeService';
+} from '../../services/director/directorBlenderRuntimeService';
 import AnimatedButton from '../shared/AnimatedButton';
 import { t as translate, useT } from '../../i18n';
 
@@ -121,7 +121,7 @@ export default function FileAppSettings({ active }: { active: boolean }) {
       const selected = await openDialog({ directory: true, title });
       if (selected && typeof selected === 'string') {
         updateConfig(patch(selected));
-        await saveConfig();
+        await saveConfig().catch(() => { /* 设置 Store 已给出保存失败的具体原因。 */ });
       }
     } catch {
       useAppStore.getState().showToast(t('目录选择或保存失败，请重试'), 'error');
@@ -182,18 +182,6 @@ export default function FileAppSettings({ active }: { active: boolean }) {
         'Photoshop',
         (photoshopPath) => ({ photoshopPath }),
         config.photoshopPath,
-      ),
-    },
-    {
-      id: 'jianying',
-      label: '剪映专业版',
-      path: config.jianyingPath,
-      description: t('用于视频节点的「在剪映中打开」'),
-      onChoose: () => chooseApplication(
-        t('选择剪映专业版'),
-        '剪映专业版',
-        (jianyingPath) => ({ jianyingPath }),
-        config.jianyingPath,
       ),
     },
     {

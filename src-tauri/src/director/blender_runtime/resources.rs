@@ -19,6 +19,12 @@ const RUNTIME_MANIFEST_BYTES: &[u8] =
 const TEMPLATE_INIT_BYTES: &[u8] = include_bytes!(
     "../../../resources/blender-runtime/v1/scripts/startup/bl_app_templates_user/ai_canvas_director/__init__.py"
 );
+const TEMPLATE_CAMERA_PREVIEW_BYTES: &[u8] = include_bytes!(
+    "../../../resources/blender-runtime/v1/scripts/startup/bl_app_templates_user/ai_canvas_director/camera_preview.py"
+);
+const TEMPLATE_SCENE_GEOMETRY_BYTES: &[u8] = include_bytes!(
+    "../../../resources/blender-runtime/v1/scripts/startup/bl_app_templates_user/ai_canvas_director/scene_geometry.py"
+);
 const TEMPLATE_STARTUP_BLEND_BYTES: &[u8] = include_bytes!(
     "../../../resources/blender-runtime/v1/scripts/startup/bl_app_templates_user/ai_canvas_director/startup.blend"
 );
@@ -36,14 +42,14 @@ const JOB_SCRIPT_BYTES: &[u8] =
 
 const SCHEMA_VERSION: u32 = 1;
 const PACKAGE_ID: &str = "ai-canvas-blender-runtime";
-const PACKAGE_VERSION: &str = "1.5.0";
+const PACKAGE_VERSION: &str = "1.6.0";
 const TEMPLATE_ID: &str = "ai_canvas_director";
 const TEMPLATE_VERSION: u32 = 1;
 const JOB_PROTOCOL: &str = "ai-canvas-blender-job-v1";
 const REQUEST_SCHEMA_VERSION: u32 = 1;
 const RESULT_MANIFEST_SCHEMA_VERSION: u32 = 1;
 const CREATED_WITH_BLENDER_VERSION: &str = "5.2.1 LTS";
-const SUPPORTED_BLENDER_SERIES: [&str; 4] = ["4.5", "5.0", "5.1", "5.2"];
+const SUPPORTED_BLENDER_SERIES: [&str; 5] = ["4.5", "5.0", "5.1", "5.2", "5.3"];
 
 /// Accept stable releases in the supported API families, never a prefix or prerelease.
 pub(super) fn is_supported_blender_version(version: &str) -> bool {
@@ -68,6 +74,10 @@ const INSTALL_VERSION_DIRECTORY: &str = PACKAGE_VERSION;
 const INSTALLED_MANIFEST_PATH: &str = "runtime-manifest.json";
 const TEMPLATE_INIT_PATH: &str =
     "scripts/startup/bl_app_templates_system/ai_canvas_director/__init__.py";
+const TEMPLATE_CAMERA_PREVIEW_PATH: &str =
+    "scripts/startup/bl_app_templates_system/ai_canvas_director/camera_preview.py";
+const TEMPLATE_SCENE_GEOMETRY_PATH: &str =
+    "scripts/startup/bl_app_templates_system/ai_canvas_director/scene_geometry.py";
 const TEMPLATE_STARTUP_BLEND_PATH: &str =
     "scripts/startup/bl_app_templates_system/ai_canvas_director/startup.blend";
 const CHARACTER_FEMALE_BLEND_PATH: &str = "scripts/startup/bl_app_templates_system/ai_canvas_director/assets/characters/ai_canvas_female_white.blend";
@@ -76,7 +86,11 @@ const CHARACTER_LICENSE_PATH: &str = "scripts/startup/bl_app_templates_system/ai
 const JOB_SCRIPT_PATH: &str = "jobs/ai_canvas_director_job_v1.py";
 
 const TEMPLATE_INIT_SHA256: &str =
-    "08e6d0c278affdead5a4d7b08519be0cd404f4ff35dfb2ead07ef032c373c190";
+    "9fe7ea19a56effa304937a381fca6e0d611a7bfcec08144c2e787ab9a40bdbf8";
+const TEMPLATE_CAMERA_PREVIEW_SHA256: &str =
+    "660ae1cdea2a462831a243e9fbbcfb738296467a7ed52e1174a673f4a33bd743";
+const TEMPLATE_SCENE_GEOMETRY_SHA256: &str =
+    "c1fc9d8eed9b95ffbf65cebfa8df80c1314525d2c6e19b0fa35063f2167ca0e7";
 const TEMPLATE_STARTUP_BLEND_SHA256: &str =
     "a3e806fc2b910598b5f24c90127d02494fcbaf79a53f7e2eb7aee95f7f85e340";
 const CHARACTER_FEMALE_BLEND_SHA256: &str =
@@ -85,14 +99,16 @@ const CHARACTER_MALE_BLEND_SHA256: &str =
     "767911283f1e09295057dc4bdbe5e79e4e80eddd525ad74af1041b35e7425df9";
 const CHARACTER_LICENSE_SHA256: &str =
     "c232257c8a2545520aa120cda96acb23d00a355d2e3339cba20b7ebf56f28a09";
-const JOB_SCRIPT_SHA256: &str = "a62fbf9a553ce2615ea7be0415eb86a9907afec68b45e4a367ba1e0e969f9e3c";
+const JOB_SCRIPT_SHA256: &str = "0ad131a26821b3c8a220609bbc309c4c15d22975ede341562649bd2937bd2a31";
 
-const TEMPLATE_INIT_SIZE: u64 = 93_996;
+const TEMPLATE_INIT_SIZE: u64 = 55_195;
+const TEMPLATE_CAMERA_PREVIEW_SIZE: u64 = 23_463;
+const TEMPLATE_SCENE_GEOMETRY_SIZE: u64 = 17_707;
 const TEMPLATE_STARTUP_BLEND_SIZE: u64 = 91_348;
 const CHARACTER_FEMALE_BLEND_SIZE: u64 = 560_000;
 const CHARACTER_MALE_BLEND_SIZE: u64 = 543_063;
 const CHARACTER_LICENSE_SIZE: u64 = 782;
-const JOB_SCRIPT_SIZE: u64 = 45_780;
+const JOB_SCRIPT_SIZE: u64 = 48_817;
 
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -112,13 +128,29 @@ struct EmbeddedResource {
     encoding: EmbeddedResourceEncoding,
 }
 
-const EMBEDDED_RESOURCES: [EmbeddedResource; 6] = [
+const EMBEDDED_RESOURCES: [EmbeddedResource; 8] = [
     EmbeddedResource {
         id: "template-init",
         relative_path: TEMPLATE_INIT_PATH,
         bytes: TEMPLATE_INIT_SIZE,
         sha256: TEMPLATE_INIT_SHA256,
         content: TEMPLATE_INIT_BYTES,
+        encoding: EmbeddedResourceEncoding::CanonicalLfText,
+    },
+    EmbeddedResource {
+        id: "template-camera-preview",
+        relative_path: TEMPLATE_CAMERA_PREVIEW_PATH,
+        bytes: TEMPLATE_CAMERA_PREVIEW_SIZE,
+        sha256: TEMPLATE_CAMERA_PREVIEW_SHA256,
+        content: TEMPLATE_CAMERA_PREVIEW_BYTES,
+        encoding: EmbeddedResourceEncoding::CanonicalLfText,
+    },
+    EmbeddedResource {
+        id: "template-scene-geometry",
+        relative_path: TEMPLATE_SCENE_GEOMETRY_PATH,
+        bytes: TEMPLATE_SCENE_GEOMETRY_SIZE,
+        sha256: TEMPLATE_SCENE_GEOMETRY_SHA256,
+        content: TEMPLATE_SCENE_GEOMETRY_BYTES,
         encoding: EmbeddedResourceEncoding::CanonicalLfText,
     },
     EmbeddedResource {
@@ -648,7 +680,8 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .expect("system clock should be available")
                 .as_nanos();
-            let path = std::env::temp_dir().join(format!(
+            let temporary_root = std::env::temp_dir().canonicalize().expect("temp root should resolve");
+            let path = temporary_root.join(format!(
                 "ai-canvas-blender-resources-{}-{nonce}",
                 std::process::id()
             ));
@@ -670,14 +703,15 @@ mod tests {
 
     #[test]
     fn version_policy_accepts_patches_but_rejects_prefixes_and_prereleases() {
-        for version in ["4.5.0", "4.5.13 LTS", "5.0.0", "5.1.2", "5.2.0", "5.2.99"] {
+        for version in ["4.5.0", "4.5.13 LTS", "5.0.0", "5.1.2", "5.2.0", "5.2.99", "5.3.0", "5.3.1", "5.3.99"] {
             assert!(is_supported_blender_version(version), "{version}");
         }
         for version in [
             "",
             "4.4.9",
             "4.6.0",
-            "5.3.0",
+            "5.4.0",
+            "5.3.1 Beta",
             "6.0.0",
             "5.2",
             "5.2.1.0",
@@ -734,7 +768,9 @@ mod tests {
             .expect("second resource install should be idempotent");
 
         assert_eq!(first, second);
-        assert!(first.runtime_root.ends_with("blender-runtime/1.5.0"));
+        assert!(first
+            .runtime_root
+            .ends_with(Path::new("blender-runtime").join(PACKAGE_VERSION)));
         assert_eq!(
             fs::read(previous_resource).expect("previous runtime should remain readable"),
             previous_bytes

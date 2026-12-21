@@ -22,7 +22,6 @@ vi.mock('../../src/services/fs/core', () => ({
   isTauriEnv: () => secretStore.isTauri,
   getProjectDataDir: vi.fn(async () => null),
   joinPath: (...parts: string[]) => parts.join('/'),
-  listDirectoryFiles: vi.fn(async () => []),
   getAssetUrlFromPath: vi.fn(async (path: string) => `asset://${path}`),
 }));
 vi.mock('../../src/services/fs/assetIndex', () => ({
@@ -91,7 +90,9 @@ beforeEach(async () => {
 
 describe('config persistence keeps secrets out of IndexedDB', () => {
   it('does not delete a provider key until its config deletion commits, including an aborted config write', async () => {
-    await saveConfigToDb({ providers: { a: { name: 'A', apiKeyRef: 'secret:provider/a' } } });
+    const hosting = 'image-host/11111111-1111-1111-1111-111111111111';
+    await saveConfigToDb({ providers: { a: { name: 'A', apiKeyRef: 'secret:provider/a', imageHosting: { credentialRef: `secret:${hosting}` } } } });
+    secretStore.entries.set(hosting, 'upload-fixture');
     secretStore.entries.set('provider/a', 'delete-fixture');
     const store = configStore(); await store.getState().loadConfig();
     await store.getState().removeProviderConfig('a');
@@ -104,9 +105,71 @@ describe('config persistence keeps secrets out of IndexedDB', () => {
     await expect(store.getState().saveConfig()).rejects.toThrow();
     expect(secretStore.entries.has('provider/a')).toBe(true);
     expect(await loadConfigFromDb()).toHaveProperty('providers.a');
+    expect(secretStore.entries.has(hosting)).toBe(true);
     await store.getState().saveConfig();
+    expect(secretStore.entries.has(hosting)).toBe(false);
     expect(secretStore.entries.has('provider/a')).toBe(false);
     expect(await loadConfigFromDb()).not.toHaveProperty('providers.a');
+  });
+
+  it.each([undefined, 'newer-copy-key'])('cleans up only the attempted copy key after an aborted config write (%s)', async (replacement) => {
+    const original = { name: 'Source', catalogId: 'custom-openai', apiKeyRef: 'secret:provider/custom-source' };
+    await saveConfigToDb({ providers: { 'custom-source': original } });
+    secretStore.entries.set('provider/custom-source', 'source-key');
+    const store = configStore();
+    await store.getState().loadConfig();
+    const persistedBeforeCopy = await loadConfigFromDb();
+    const copyId = 'custom-copy';
+    const copySecret = `provider/${copyId}`;
+    store.getState().saveProviderConfig(copyId, { name: 'Copy', catalogId: 'custom-openai', apiKey: 'source-key' });
+    let keyBeforeAbort: string | undefined;
+    const originalPut = IDBObjectStore.prototype.put;
+    vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementationOnce(function (this: IDBObjectStore, value, key) {
+      const request = originalPut.call(this, value, key);
+      request.addEventListener('success', () => {
+        keyBeforeAbort = secretStore.entries.get(copySecret);
+        if (replacement) secretStore.entries.set(copySecret, replacement);
+        this.transaction.abort();
+      });
+      return request;
+    });
+
+    await expect(store.getState().saveConfig({ rollbackNewProviderId: copyId })).rejects.toThrow();
+
+    expect(keyBeforeAbort).toBe('source-key');
+    expect(secretStore.entries.get(copySecret)).toBe(replacement);
+    expect(secretStore.entries.get('provider/custom-source')).toBe('source-key');
+    expect(store.getState().config.providers[copyId]).toBeUndefined();
+    expect(await loadConfigFromDb()).toEqual(persistedBeforeCopy);
+  });
+
+  it('复制草稿打开后拒绝已删除的旧图床引用，换新凭据可保存副本', async () => {
+    const oldKey = 'image-host/11111111-1111-1111-1111-111111111111';
+    const newKey = 'image-host/22222222-2222-2222-2222-222222222222';
+    const hosting = { enabled: true, uploadUrl: 'https://upload.example/images', fileField: 'file',
+      responseUrlPath: 'url', auth: 'bearer' as const, credentialRef: `secret:${oldKey}` };
+    await saveConfigToDb({ providers: { source: { name: '原连接', catalogId: 'custom-openai', imageHosting: hosting } } });
+    secretStore.entries.set(oldKey, 'old-upload-fixture');
+    const copying = configStore(), deleting = configStore();
+    await copying.getState().loadConfig();
+    const draft = { ...copying.getState().config.providers.source, name: '副本', apiKey: 'copy-fixture' };
+    await deleting.getState().loadConfig();
+    await deleting.getState().removeProviderConfig('source');
+    await deleting.getState().saveConfig();
+    expect(secretStore.entries.has(oldKey)).toBe(false);
+
+    secretStore.invoke.mockClear();
+    copying.getState().saveProviderConfig('copy', draft);
+    await expect(copying.getState().saveConfig({ rollbackNewProviderId: 'copy' })).rejects.toThrow('其他窗口修改');
+    expect(await loadConfigFromDb()).not.toHaveProperty('providers.copy');
+    expect(copying.getState().config.providers.copy).toBeUndefined();
+    expect(secretStore.invoke.mock.calls.some(([command]) => command === 'secret_set')).toBe(false);
+
+    secretStore.entries.set(newKey, 'new-upload-fixture');
+    copying.getState().saveProviderConfig('copy', { ...draft, imageHosting: { ...hosting, credentialRef: `secret:${newKey}` } });
+    await copying.getState().saveConfig({ rollbackNewProviderId: 'copy' });
+    expect(await loadConfigFromDb()).toHaveProperty('providers.copy.imageHosting.credentialRef', `secret:${newKey}`);
+    expect(secretStore.entries.get('provider/copy')).toBe('copy-fixture');
   });
 
   it('records only a fingerprint after cleanup failure and finishes cleanup on a fresh load', async () => {
@@ -134,6 +197,57 @@ describe('config persistence keeps secrets out of IndexedDB', () => {
     const fresh = configStore(); await fresh.getState().loadConfig();
     expect(secretStore.entries.has('provider/a')).toBe(false);
     expect(await loadConfigFromDb()).toHaveProperty('_pendingSecretCleanup', {});
+  });
+
+  it('火山连接删除提交后清理 TOS 和素材库凭据，保留全局图床共享引用并允许重试', async () => {
+    const tos = 'provider/volcengine/tos/11111111-1111-1111-1111-111111111111';
+    const image = 'image-host/22222222-2222-2222-2222-222222222222';
+    const library = 'provider/volcengine/asset-library/access-key';
+    const hosting = { credentialRef: `secret:${image}` };
+    await saveConfigToDb({
+      providers: { volcengine: { name: '方舟', catalogId: '', tosUpload: { credentialRef: `secret:${tos}` }, imageHosting: hosting } },
+      imageHosting: { provider: 'custom', configs: { custom: hosting } },
+    });
+    for (const key of [tos, image, library]) secretStore.entries.set(key, 'secret-fixture');
+    const store = configStore(); await store.getState().loadConfig();
+    await store.getState().removeProviderConfig('volcengine');
+    const invoke = secretStore.invoke.getMockImplementation()!;
+    secretStore.invoke.mockImplementation(async (cmd, args) => {
+      if (cmd === 'secret_delete' && args.key === tos) throw { code: 'permission_denied' };
+      return invoke(cmd, args);
+    });
+    await expect(store.getState().saveConfig()).rejects.toThrow('旧渠道凭据清理失败');
+    const saved = await loadConfigFromDb();
+    expect(saved).not.toHaveProperty('providers.volcengine');
+    expect(JSON.stringify(saved)).not.toContain('secret-fixture');
+    expect(secretStore.entries.has(tos)).toBe(true);
+    secretStore.invoke.mockImplementation(invoke);
+    await store.getState().saveConfig();
+    expect(secretStore.entries.has(tos)).toBe(false);
+    expect(secretStore.entries.has(library)).toBe(false);
+    expect(secretStore.entries.has(image)).toBe(true);
+    store.getState().updateConfig({ imageHosting: undefined });
+    await store.getState().saveConfig();
+    expect(secretStore.entries.has(image)).toBe(false);
+  });
+
+  it('换 TOS 凭据只清理最后一个引用，还在其他连接使用的旧凭据可以继续上传', async () => {
+    const old = 'provider/volcengine/tos/11111111-1111-1111-1111-111111111111';
+    const fresh = 'provider/volcengine/tos/22222222-2222-2222-2222-222222222222';
+    const tos = { bucket: 'shared-bucket', region: 'cn-beijing' as const, credentialRef: `secret:${old}` };
+    await saveConfigToDb({ providers: { a: { name: 'A', tosUpload: tos }, b: { name: 'B', tosUpload: tos } } });
+    for (const key of [old, fresh]) secretStore.entries.set(key, 'tos-fixture');
+    const store = configStore(); await store.getState().loadConfig();
+    store.getState().setProviderConfig('a', { tosUpload: { ...tos, credentialRef: `secret:${fresh}` } });
+    await store.getState().saveConfig();
+    expect(await loadConfigFromDb()).toMatchObject({
+      providers: { a: { tosUpload: { credentialRef: `secret:${fresh}` } }, b: { tosUpload: { credentialRef: `secret:${old}` } } },
+    });
+    expect(secretStore.entries.has(old)).toBe(true);
+    await store.getState().removeProviderConfig('b');
+    await store.getState().saveConfig();
+    expect(secretStore.entries.has(old)).toBe(false);
+    expect(secretStore.entries.has(fresh)).toBe(true);
   });
 
   it('does not delete a changed native key while finishing an older cleanup plan', async () => {
@@ -428,6 +542,142 @@ describe('config persistence keeps secrets out of IndexedDB', () => {
     secretStore.invoke.mockRejectedValue(new Error('fixture-private'));
     expect(await loadConfigWithSecrets({ allowSecretReadFailure: true })).toMatchObject({ config: baseline, unreadSecrets: ['a'], missingSecrets: [] });
     expect(await loadConfigFromDb()).toEqual(baseline);
+  });
+
+  it.each([
+    ['windowSize', { width: 1200, height: 800 }, { width: 1300, height: 800 }, { width: 1200, height: 900 }],
+    ['mascotPosition', { x: 0.1, y: 0.2 }, { x: 0.4, y: 0.2 }, { x: 0.1, y: 0.6 }],
+  ] as const)('keeps the first complete %s when stale windows change different coordinates', async (key, initial, saved, stale) => {
+    await saveConfigToDb({ [key]: initial, providers: {} });
+    const first = configStore(), second = configStore();
+    await first.getState().loadConfig();
+    await second.getState().loadConfig();
+    first.getState().updateConfig({ [key]: saved });
+    await first.getState().saveConfig({ silent: true });
+    second.getState().updateConfig({ [key]: stale, theme: 'light' });
+    await second.getState().saveConfig({ silent: true });
+    const expected = { [key]: saved, theme: 'light' };
+    expect(await loadConfigFromDb()).toMatchObject(expected);
+    expect(second.getState()).toMatchObject({ config: expected, configDirty: false, configSaveStatus: 'saved' });
+    second.getState().updateConfig({ [key]: stale });
+    await second.getState().saveConfig();
+    expect(await loadConfigFromDb()).toHaveProperty(key, stale);
+  });
+
+  it.each(['manual', 'locked'] as const)('keeps a newer %s viewport without blocking a stale zoom and an unrelated edit', async (mode) => {
+    await saveConfigToDb({ providers: {}, canvasViewportMode: 'auto', canvasViewportZoom: 1 });
+    const first = configStore(), second = configStore();
+    await first.getState().loadConfig();
+    await second.getState().loadConfig();
+    first.getState().updateConfig({ canvasViewportMode: mode, canvasViewportZoom: 1.5 });
+    await first.getState().saveConfig({ silent: true });
+    second.getState().updateConfig({ canvasViewportMode: 'manual', canvasViewportZoom: 0.8, theme: 'light' });
+    await second.getState().saveConfig({ silent: true });
+    const expected = { canvasViewportMode: mode, canvasViewportZoom: 1.5, theme: 'light' };
+    expect(await loadConfigFromDb()).toMatchObject(expected);
+    expect(second.getState()).toMatchObject({ config: expected, configSaveStatus: 'saved', configDirty: false });
+    expect(second.getState().showToast).not.toHaveBeenCalledWith(new ConfigConflictError().message, 'error');
+  });
+
+  it('keeps saved preferences together through two queued gestures', async () => {
+    await saveConfigToDb({ providers: {}, canvasViewportMode: 'manual', canvasViewportZoom: 1 });
+    const first = configStore(), second = configStore();
+    await first.getState().loadConfig();
+    await second.getState().loadConfig();
+    const saved = { canvasViewportMode: 'locked' as const, canvasViewportZoom: 1.5, windowSize: { width: 1000, height: 700 } };
+    first.getState().updateConfig(saved);
+    await first.getState().saveConfig();
+    second.getState().updateConfig({ canvasViewportZoom: 0.8, windowSize: { width: 900, height: 700 } });
+    const earlier = second.getState().saveConfig({ silent: true });
+    second.getState().updateConfig({ canvasViewportZoom: 0.9, windowSize: { width: 900, height: 800 } });
+    const later = second.getState().saveConfig({ silent: true });
+    await Promise.all([earlier, later]);
+    expect(await loadConfigFromDb()).toMatchObject(saved);
+    expect(second.getState()).toMatchObject({ config: saved, configDirty: false });
+  });
+
+  it('replays a queued theme conflict as a draft until the user reloads', async () => {
+    await saveConfigToDb({ providers: {}, theme: 'dark' });
+    const first = configStore(), second = configStore();
+    await first.getState().loadConfig();
+    await second.getState().loadConfig();
+    first.getState().updateConfig({ theme: 'light' });
+    await first.getState().saveConfig();
+    second.getState().updateConfig({ windowSize: { width: 1100, height: 800 } });
+    const earlier = second.getState().saveConfig({ silent: true });
+    second.getState().updateConfig({ theme: 'system' });
+    const later = second.getState().saveConfig();
+    await earlier;
+    await expect(later).rejects.toBeInstanceOf(ConfigConflictError);
+    await expect(second.getState().saveConfig()).rejects.toBeInstanceOf(ConfigConflictError);
+    expect(second.getState()).toMatchObject({ configSaveStatus: 'conflict', configDirty: true, config: { theme: 'system' } });
+    expect(await loadConfigFromDb()).toMatchObject({ theme: 'light', windowSize: { width: 1100, height: 800 } });
+    await second.getState().loadConfig();
+    second.getState().updateConfig({ theme: 'dark' });
+    await second.getState().saveConfig();
+    expect(await loadConfigFromDb()).toHaveProperty('theme', 'dark');
+  });
+
+  it.each(['replace', 'remove'])('replays a queued credential change without undoing an external %s', async (action) => {
+    await saveConfigToDb({ providers: { a: { name: 'A', apiKeyRef: 'secret:provider/a', apiKeyRevision: 'old' } } });
+    secretStore.entries.set('provider/a', 'old-fixture');
+    const first = configStore(), second = configStore();
+    await first.getState().loadConfig();
+    await second.getState().loadConfig();
+    if (action === 'remove') await first.getState().removeProviderConfig('a');
+    else first.getState().setProviderKey('a', 'external-fixture');
+    await first.getState().saveConfig();
+    second.getState().updateConfig({ mascotVisible: true });
+    const earlier = second.getState().saveConfig({ silent: true });
+    second.getState().setProviderKey('a', 'local-fixture');
+    const later = second.getState().saveConfig();
+    await earlier;
+    await expect(later).rejects.toBeInstanceOf(ConfigConflictError);
+    expect(second.getState().config.providers.a.apiKey).toBe('local-fixture');
+    expect(secretStore.entries.get('provider/a')).toBe(action === 'remove' ? undefined : 'external-fixture');
+    if (action === 'remove') expect(await loadConfigFromDb()).not.toHaveProperty('providers.a');
+    expect(await loadConfigFromDb()).not.toHaveProperty('providers.a.apiKey');
+  });
+
+  it('does not restore stale values on a queued save or persist edits made after it', async () => {
+    const nonce = process.env.CONFIG_TEST_NONCE ?? crypto.randomUUID();
+    const external = { theme: 'light' as const, comfyUIUrl: `http://localhost/${nonce}` };
+    await saveConfigToDb({ providers: {}, theme: 'dark', windowSize: { width: 900, height: 700 } });
+    const first = configStore(), second = configStore();
+    await first.getState().loadConfig();
+    await second.getState().loadConfig();
+    first.getState().updateConfig(external);
+    await first.getState().saveConfig();
+    second.getState().updateConfig({ windowSize: { width: 1100, height: 800 } });
+    const earlier = second.getState().saveConfig({ silent: true });
+    second.getState().updateConfig({ windowSize: { width: 1200, height: 850 } });
+    const later = second.getState().saveConfig({ silent: true });
+    second.getState().updateConfig({ mascotVisible: true });
+    await Promise.all([earlier, later]);
+    const persisted = await loadConfigFromDb();
+    const expected = { ...external, windowSize: { width: 1200, height: 850 } };
+    expect(persisted).toMatchObject(expected);
+    expect(persisted).not.toHaveProperty('mascotVisible', true);
+    expect(second.getState()).toMatchObject({ config: { ...expected, mascotVisible: true }, configDirty: true });
+    if (process.env.CONFIG_TEST_NONCE) console.info('IndexedDB fixture', (persisted as { comfyUIUrl: string }).comfyUIUrl.split('/').at(-1));
+  });
+
+  it.each([
+    [{ theme: 'light' }, { theme: 'system' }],
+    [{ canvasViewportZoom: 1.5 }, { canvasViewportMode: 'locked' }],
+    [{ canvasViewportZoom: 1.5 }, { canvasViewportMode: 'locked', canvasViewportZoom: 0.8 }],
+    [{ canvasViewportMaxZoom: 3 }, { canvasViewportMaxZoom: 2 }],
+  ] as const)('still rejects a conflicting explicit change after %j and keeps the draft', async (saved, draft) => {
+    await saveConfigToDb({ theme: 'dark', providers: {}, canvasViewportMode: 'manual', canvasViewportZoom: 1 });
+    const first = configStore(), second = configStore();
+    await first.getState().loadConfig();
+    await second.getState().loadConfig();
+    first.getState().updateConfig(saved);
+    await first.getState().saveConfig();
+    second.getState().updateConfig(draft);
+    await expect(second.getState().saveConfig({ silent: true })).rejects.toBeInstanceOf(ConfigConflictError);
+    expect(second.getState()).toMatchObject({ config: draft, configDirty: true, configSaveStatus: 'conflict' });
+    expect(await loadConfigFromDb()).toMatchObject(saved);
   });
 
   it('merges two stale snapshots for different fields and rejects a same-field conflict', async () => {

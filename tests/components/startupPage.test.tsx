@@ -2,6 +2,7 @@
  * startupPage — 回归测试：project startup page。
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { NativeProjectViewItem } from '../../src/store/nativeProjectView';
 import type { AppState } from '../../src/store/useAppStore';
 
 interface Element { type: unknown; props: Record<string, unknown> & { children?: unknown } }
@@ -14,6 +15,7 @@ const driver = vi.hoisted(() => ({
     onFocusChanged: (listener: (event: { payload: boolean }) => unknown) => Promise<() => void>;
   },
   nativeShortcuts: new Map<string, (event: { state?: string }) => void>(),
+  rejectNativeResourceSearch: false,
 }));
 
 vi.mock('react', async () => ({
@@ -34,6 +36,7 @@ vi.mock('framer-motion', () => ({ motion: { div: 'div', button: 'motion-button' 
 vi.mock('../../src/store/useAppStore', () => ({
   useAppStore: Object.assign((selector: (state: AppState) => unknown) => selector(driver.state), {
     getState: () => driver.state,
+    setState: (patch: Partial<AppState>) => { Object.assign(driver.state, patch); },
   }),
 }));
 vi.mock('../../src/i18n', () => ({
@@ -56,21 +59,24 @@ vi.mock('@tauri-apps/api/window', () => ({ getCurrentWindow: () => {
 } }));
 vi.mock('@tauri-apps/plugin-global-shortcut', () => ({
   register: vi.fn(async (key: string, callback: (event: { state?: string }) => void) => {
+    if (key === 'Ctrl+Shift+Space' && driver.rejectNativeResourceSearch) throw new Error('Shortcut unavailable');
     driver.nativeShortcuts.set(key, callback);
   }),
-  unregister: vi.fn(async () => {}),
-  unregisterAll: vi.fn(async () => {}),
+  unregister: vi.fn(async (key: string) => { driver.nativeShortcuts.delete(key); }),
+  unregisterAll: vi.fn(async () => { driver.nativeShortcuts.clear(); }),
 }));
 
 import ProjectLibraryModal from '../../src/components/ProjectLibraryModal';
+import { rememberOpenedSeriesEpisode } from '../../src/store/store.utils';
 import Header from '../../src/components/Header';
 import { useKeyboardShortcuts } from '../../src/hooks/useKeyboardShortcuts';
+import { openAssetSearchWindow } from '../../src/utils/assetSearchWindow';
 
 const onClose = vi.fn();
-function render(page = true) {
+function render(page = true, isOpen = true) {
   driver.index = 0;
   driver.effects = [];
-  return ProjectLibraryModal({ isOpen: true, onClose, presentation: page ? 'page' : 'modal' }) as Element;
+  return ProjectLibraryModal({ isOpen, onClose, presentation: page ? 'page' : 'modal' }) as Element;
 }
 function findAll(tree: unknown, predicate: (element: Element) => boolean): Element[] {
   if (Array.isArray(tree)) return tree.flatMap((element) => findAll(element, predicate));
@@ -83,26 +89,37 @@ function find(tree: Element, predicate: (element: Element) => boolean) {
   expect(element).toBeDefined();
   return element;
 }
-function button(tree: Element, label: string) {
+function buttonWithLabel(label: string) {
   const text = (value: unknown): string => {
     if (Array.isArray(value)) return value.map(text).join('');
     if (typeof value === 'string') return value;
     if (value && typeof value === 'object' && 'props' in value) return text((value as Element).props.children);
     return '';
   };
-  return find(tree, (element) => element.type === 'button'
-    && (text(element.props.children) === label || element.props['aria-label'] === label));
+  return (element: Element) => element.type === 'button'
+    && (text(element.props.children) === label || element.props['aria-label'] === label);
+}
+function button(tree: Element, label: string) {
+  return find(tree, buttonWithLabel(label));
 }
 async function click(element: Element) {
   await (element.props.onClick as () => unknown)();
 }
-
+function openMore(name: string) {
+  const trigger = button(render(), `更多操作 ${name}`);
+  expect(trigger.props['aria-haspopup']).toBe('menu');
+  (trigger.props.onClick as (event: unknown) => void)({
+    currentTarget: { getBoundingClientRect: () => ({ right: 982, top: 605, bottom: 634 }), focus: vi.fn() },
+  });
+  return find(render(), (element) => element.props.role === 'menu');
+}
 beforeEach(() => {
   vi.clearAllMocks();
   driver.values = [];
   driver.effects = [];
   driver.nativeWindow = null;
   driver.nativeShortcuts.clear();
+  driver.rejectNativeResourceSearch = false;
   driver.state = {
     projects: [{ id: 'p1', name: '示例项目', createdAt: 1, updatedAt: 2 }],
     currentProjectId: null, projectLoadStatus: 'ready', isCreatingProject: false,
@@ -217,13 +234,92 @@ describe('project startup page', () => {
     expect(onClose).toHaveBeenCalledOnce();
   });
 
-  it('blocks creation when the list failed to load and provides retry', async () => {
+  it('读取旧项目列表失败时可以重试，也可以直接新建项目', async () => {
     driver.state.projectLoadStatus = 'error';
     driver.state.projects = [];
+    driver.state.createProject = vi.fn(async () => 'new-project');
     const tree = render();
-    expect(button(tree, '新建项目').props.disabled).toBe(true);
     await click(button(tree, '重试'));
     expect(driver.state.initFromDb).toHaveBeenCalledOnce();
+
+    const create = button(render(), '新建项目');
+    expect(create.props.disabled).toBeFalsy();
+    await click(create);
+    const input = find(render(), (element) => element.type === 'input' && element.props.placeholder === '输入项目名称');
+    (input.props.onChange as (event: unknown) => void)({ target: { value: '新作品' } });
+    const form = find(render(), (element) => element.type === 'form');
+    await (form.props.onSubmit as (event: unknown) => Promise<void>)({ preventDefault: vi.fn() });
+    expect(driver.state.createProject).toHaveBeenCalledWith('新作品');
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['p1', 'ready'],
+    ['default', 'error'],
+  ] as const)('只有一张默认画布卡片时，更多按钮和右键菜单都能确认删除（%s）', async (id, status) => {
+    driver.state.projects = [{ id, name: '默认画布', createdAt: 1, updatedAt: 2 }];
+    driver.state.projectLoadStatus = status;
+    driver.state.deleteProject = vi.fn(async () => undefined);
+    vi.stubGlobal('window', { innerWidth: 1000, innerHeight: 700 });
+    vi.stubGlobal('document', { body: {} });
+    try {
+      const trash = find(openMore('默认画布'), (element) => element.props.label === '删除项目');
+      expect(trash.props.disabled).toBeFalsy();
+      await click(trash);
+      const dialog = find(render(), (element) => element.props.role === 'alertdialog');
+      expect(driver.state.deleteProject).not.toHaveBeenCalled();
+      if (id === 'default') {
+        expect(find(dialog, (element) => element.props.id === 'delete-project-description').props.children)
+          .toBe('这张卡片是加载项目列表时显示的占位项。确认后会从当前列表移除，本地项目和素材都会保留。');
+      }
+      await click(button(dialog, '取消'));
+      expect(driver.state.deleteProject).not.toHaveBeenCalled();
+      expect(findAll(render(), (element) => element.props.role === 'alertdialog')).toHaveLength(0);
+
+      const card = find(render(), (element) => typeof element.props.onContextMenu === 'function'
+        && typeof element.props.className === 'string' && element.props.className.startsWith('group '));
+      (card.props.onContextMenu as (event: unknown) => void)({ preventDefault: vi.fn(), clientX: 10, clientY: 20 });
+      const menu = find(render(), (element) => element.props.role === 'menu');
+      expect(menu.props['data-placement']).toBeUndefined();
+      expect(menu.props.className).not.toContain('ui-menu--right');
+      const menuDelete = find(menu, (element) => element.props.label === '删除项目');
+      expect(menuDelete.props.disabled).toBeFalsy();
+      await click(menuDelete);
+      expect(driver.state.deleteProject).not.toHaveBeenCalled();
+      await click(button(render(), '确认删除'));
+      expect(driver.state.deleteProject).toHaveBeenCalledOnce();
+      expect(driver.state.deleteProject).toHaveBeenCalledWith(id);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('桌面整项目取消时不变更，单次确认后只删除选中项目并请求回收目录和清理恢复点', async () => {
+    vi.stubGlobal('window', { __TAURI__: {}, innerWidth: 1000, innerHeight: 700 });
+    vi.stubGlobal('document', { body: {} });
+    try {
+      const project: NativeProjectViewItem = { ...driver.state.projects[0], nativeView: { projectId: 'p1', episodeId: null, canvasId: null } };
+      const other: NativeProjectViewItem = { ...project, id: 'p2', name: '另一个项目', nativeView: { projectId: 'p2', episodeId: null, canvasId: null } };
+      driver.state.projects = [project, other];
+      driver.state.deleteProject = vi.fn(async () => undefined);
+      await click(find(openMore('另一个项目'), (element) => element.props.label === '删除项目'));
+      expect(driver.state.deleteProject).not.toHaveBeenCalled();
+      await click(button(render(), '取消'));
+      expect(driver.state.deleteProject).not.toHaveBeenCalled();
+      await click(find(openMore('示例项目'), (element) => element.props.label === '删除项目'));
+      expect(driver.state.deleteProject).not.toHaveBeenCalled();
+      await click(button(render(), '删除'));
+      expect(driver.state.deleteProject).toHaveBeenCalledExactlyOnceWith('p1', { recycleMedia: true, includeRecoveryPoints: true });
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('桌面项目库统一提供导入入口，并且不再提供回收遗留目录入口', () => {
+    vi.stubGlobal('window', { __TAURI__: {} });
+    try {
+      for (const tree of [render(), render(false)]) {
+        expect(findAll(tree, buttonWithLabel('导入'))).toHaveLength(1);
+        expect(findAll(tree, buttonWithLabel('关联 NovelWriter'))).toHaveLength(0);
+        expect(findAll(tree, buttonWithLabel('回收遗留目录'))).toHaveLength(0);
+      }
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it('lets users select another project when the last canvas failed but the list is available', async () => {
@@ -257,6 +353,66 @@ describe('project startup page', () => {
     expect(driver.state.switchProject).not.toHaveBeenCalled();
     expect(driver.state.currentProjectId).toBe('ep2');
   });
+
+  const series = { id: 'series', name: '剧集', createdAt: 1, updatedAt: 1 };
+  const first = { ...series, id: 'ep1', name: '第一集', parentId: series.id, episodeNo: 1, snapshot: 'first-cover' };
+  const second = { ...first, id: 'ep2', name: '第二集', episodeNo: 2, snapshot: 'second-cover' };
+
+  it('skips episode preference reads while the project list is hidden', () => {
+    driver.state.projects = [series, first, second];
+    const read = vi.spyOn(localStorage, 'getItem');
+    try {
+      render(false, false);
+      driver.state = { ...driver.state, assetsPanelOpen: true, assetsPanelMode: 'page' };
+      render();
+      expect(read).not.toHaveBeenCalledWith('ai-canvas.last-episode.v1:' + series.id);
+    } finally { read.mockRestore(); }
+  });
+
+  it.each([true, false])('opens the remembered episode and shows its cover (startup page: %s)', async (page) => {
+    driver.state.projects = [series, first, second];
+    rememberOpenedSeriesEpisode(second);
+    driver.state.switchProject = vi.fn(async (id) => { driver.state.currentProjectId = id; return id; });
+    const tree = render(page);
+    expect(find(tree, (element) => element.props.snapshot === second.snapshot)).toBeDefined();
+    await click(button(tree, '打开项目 剧集'));
+    expect(driver.state.switchProject).toHaveBeenCalledWith(second.id, { captureSnapshot: !page });
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it.each(['deleted', 'moved', 'unavailable'])('falls back to the first remaining episode: %s', async (reason) => {
+    rememberOpenedSeriesEpisode(second);
+    driver.state.projects = [series, first];
+    if (reason === 'moved') driver.state.projects.push({ ...second, parentId: 'another-series' });
+    if (reason === 'unavailable') driver.state.projects.push(second);
+    const read = reason === 'unavailable' ? vi.spyOn(localStorage, 'getItem').mockImplementation(() => { throw new Error(); }) : undefined;
+    try {
+      await click(button(render(), '打开项目 剧集'));
+      expect(driver.state.switchProject).toHaveBeenCalledWith(first.id, { captureSnapshot: false });
+    } finally { read?.mockRestore(); }
+  });
+
+  it.each(['ready', 'readonly', 'error'] as const)('opens the workbench only for a writable, confirmed episode: %s', async (status) => {
+    vi.stubGlobal('window', { innerWidth: 1000, innerHeight: 700 });
+    vi.stubGlobal('document', { body: {} });
+    try {
+      driver.state.projects = [series, first, second];
+      rememberOpenedSeriesEpisode(second);
+      driver.state.switchProject = vi.fn(async (id) => {
+        driver.state.currentProjectId = id;
+        driver.state.projectLoadStatus = status;
+        return status === 'error' ? undefined : id;
+      });
+      const card = find(render(), (element) => typeof element.props.onContextMenu === 'function'
+        && typeof element.props.className === 'string' && element.props.className.startsWith('group '));
+      (card.props.onContextMenu as (event: unknown) => void)({ preventDefault: vi.fn(), clientX: 10, clientY: 20 });
+      await click(find(render(), (element) => element.props.label === '打开剧本创作工作台'));
+      expect(driver.state.switchProject).toHaveBeenCalledWith(second.id, { captureSnapshot: false });
+      if (status === 'ready') expect(driver.state.requestScriptWorkbenchOpen).toHaveBeenCalledWith(second.id);
+      else expect(driver.state.requestScriptWorkbenchOpen).not.toHaveBeenCalled();
+      expect(onClose).toHaveBeenCalledTimes(status === 'error' ? 0 : 1);
+    } finally { vi.unstubAllGlobals(); }
+  });
 });
 
 describe('启动页资源区', () => {
@@ -266,12 +422,75 @@ describe('启动页资源区', () => {
     expect(children.at(-1)?.type).toBe(Symbol.for('react.suspense'));
     expect(findAll(render(false), (element) => element.type === Symbol.for('react.suspense'))).toHaveLength(0);
   });
+  it('多个项目默认先展示最近更新的项目，顶部新建打开同一表单', async () => {
+    driver.state.projects = [...driver.state.projects, { id: 'later', name: '昨天', createdAt: 2, updatedAt: 3 }];
+    const page = render();
+    expect(findAll(page, buttonWithLabel('新建项目'))).toHaveLength(0);
+    expect(find(page, (element) => !!element.props['data-project-library-card']).props['aria-label']).toBe('打开项目 昨天');
+    await click(button(page, '新建'));
+    const form = find(render(), (element) => element.type === 'form');
+    expect(find(form, (element) => element.type === 'input').props.className).toContain('ui-input');
+    expect(button(form, '创建').props.className).toContain('ui-btn--primary');
+    await click(button(form, '取消'));
+    expect(findAll(render(), (element) => element.type === 'form')).toHaveLength(0);
+  });
+
+  it('更多菜单保留长标题和原操作，封面仅预览，不打开项目', async () => {
+    vi.stubGlobal('window', { innerWidth: 1000, innerHeight: 700 });
+    vi.stubGlobal('document', { body: {} });
+    try {
+      const name = '项目长标题_' + '封面'.repeat(20);
+      const snapshot = 'data:image/png;base64,AAAA';
+      driver.state.projects = [{ ...driver.state.projects[0], name, snapshot }];
+      const page = render();
+      expect(find(page, (element) => element.props['data-tooltip'] === name).type).toBe('button');
+      const menu = openMore(name);
+      expect(menu.props.style).toMatchObject({ top: 'auto', bottom: 700 - 605 + 8 });
+      expect(menu.props['data-placement']).toBe('above');
+      expect(menu.props.className).toContain('ui-menu--right');
+      expect(findAll(menu, (item) => !!item.props.label).map((item) => item.props.label))
+        .toEqual(expect.arrayContaining(['打开项目', '打开剧本创作工作台', '打开项目文件夹', '重命名', '创建副本', '导出项目包', '导入更新恢复点', '删除项目']));
+      await click(find(menu, (item) => item.props.label === '查看项目封面'));
+      const preview = find(render(), (element) => element.type === 'modal-overlay');
+      expect(find(preview, (element) => element.type === 'img').props.src).toBe(snapshot);
+      (preview.props.onClose as () => void)();
+      expect(findAll(render(), (element) => element.type === 'modal-overlay')).toHaveLength(0);
+      expect(driver.state.switchProject).not.toHaveBeenCalled();
+      expect(driver.state.projects[0].snapshot).toBe(snapshot);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('Shift+F10 打开同一个项目菜单，无快照不显示放大，Esc 返回触发项', () => {
+    vi.stubGlobal('window', { innerWidth: 1000, innerHeight: 700 });
+    vi.stubGlobal('document', { body: {} });
+    try {
+      const card = find(render(), (element) => typeof element.props.onContextMenu === 'function' && typeof element.props.onKeyDown === 'function');
+      const target = { getBoundingClientRect: () => ({ right: 630, top: 101, bottom: 128 }), focus: vi.fn() };
+      (card.props.onKeyDown as (event: unknown) => void)({ key: 'F10', shiftKey: true, target, preventDefault: vi.fn(), stopPropagation: vi.fn() });
+      const page = render();
+      const menu = find(page, (element) => element.props.role === 'menu');
+      expect(menu.props['data-placement']).toBe('below');
+      expect(menu.props.className).toContain('ui-menu--right');
+      expect(findAll(menu, (element) => element.props.label === '查看项目封面')).toHaveLength(0);
+      const items = [{ focus: vi.fn() }, { focus: vi.fn() }];
+      const currentTarget = { querySelectorAll: vi.fn(() => items) };
+      (menu.props.onKeyDown as (event: unknown) => void)({ key: 'End', currentTarget, preventDefault: vi.fn(), stopPropagation: vi.fn() });
+      expect(currentTarget.querySelectorAll).toHaveBeenCalledWith('button:not(:disabled)');
+      expect(items[1].focus).toHaveBeenCalledOnce();
+      (page.props.onKeyDown as (event: unknown) => void)({ key: 'Escape' });
+      expect(findAll(render(), (element) => element.props.role === 'menu')).toHaveLength(0);
+      expect(target.focus).toHaveBeenCalledOnce();
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it('新建项目仍是首张卡片，资源区不改变项目排序和搜索', () => {
     const grid = find(render(), (element) => typeof element.props.className === 'string'
       && element.props.className.includes('grid gap-3'));
     const first = (grid.props.children as Element[])[0];
     expect(first.type).toBe('button');
     expect(button(first, '新建项目')).toBe(first);
+    expect(findAll(render(), buttonWithLabel('新建'))).toHaveLength(0);
+    expect(grid.props.className).toContain('startup-card-grid');
   });
 });
 
@@ -365,6 +584,86 @@ describe('startup page keyboard boundary', () => {
       expect(dispatchEvent).toHaveBeenCalledOnce();
     } finally {
       cleanup?.();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('原生资源搜索只响应主窗口内的按下事件，Alt+Space 仍可在失焦时使用', async () => {
+    let focused = true;
+    let blockingDialog = false;
+    let keydown: ((event: unknown) => Promise<void>) | undefined;
+    let focusChanged: ((event: { payload: boolean }) => unknown) | undefined;
+    const isFocused = vi.fn(async () => focused);
+    driver.nativeWindow = {
+      isFocused,
+      onFocusChanged: async (listener) => { focusChanged = listener; return () => {}; },
+    };
+    vi.stubGlobal('document', {
+      activeElement: { closest: () => null },
+      querySelector: () => (blockingDialog ? {} : null),
+      addEventListener: (_: string, listener: typeof keydown) => { keydown = listener; },
+      removeEventListener: vi.fn(),
+    });
+    useKeyboardShortcuts();
+    const cleanup = driver.effects[0]();
+    try {
+      await vi.waitFor(() => expect(driver.nativeShortcuts.has('Ctrl+Shift+Space')).toBe(true));
+      const onSearch = driver.nativeShortcuts.get('Ctrl+Shift+Space')!;
+      onSearch({ state: 'Pressed' });
+      await vi.waitFor(() => expect(openAssetSearchWindow).toHaveBeenCalledOnce());
+
+      onSearch({ state: 'Released' });
+      await keydown?.({
+        target: { tagName: 'DIV', closest: () => null }, key: ' ', code: 'Space', ctrlKey: true, shiftKey: true,
+        preventDefault: vi.fn(), stopPropagation: vi.fn(),
+      });
+      expect(openAssetSearchWindow).toHaveBeenCalledOnce();
+
+      blockingDialog = true;
+      onSearch({ state: 'Pressed' });
+      await Promise.resolve();
+      expect(openAssetSearchWindow).toHaveBeenCalledOnce();
+      blockingDialog = false;
+
+      // The native focus query may report blur before the listener runs.
+      focused = false;
+      onSearch({ state: 'Pressed' });
+      await Promise.resolve();
+      expect(openAssetSearchWindow).toHaveBeenCalledOnce();
+      await focusChanged?.({ payload: false });
+      expect(driver.nativeShortcuts.has('Ctrl+Shift+Space')).toBe(false);
+      onSearch({ state: 'Pressed' });
+      expect(openAssetSearchWindow).toHaveBeenCalledOnce();
+      driver.nativeShortcuts.get('Alt+Space')?.({ state: 'Pressed' });
+      expect(openAssetSearchWindow).toHaveBeenCalledTimes(2);
+    } finally {
+      cleanup?.();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('系统无法注册 Ctrl+Shift+Space 时保留 keydown 回退', async () => {
+    driver.rejectNativeResourceSearch = true;
+    driver.nativeWindow = { isFocused: async () => true, onFocusChanged: async () => () => {} };
+    let keydown: ((event: unknown) => Promise<void>) | undefined;
+    vi.stubGlobal('document', {
+      querySelector: () => null,
+      addEventListener: (_: string, listener: typeof keydown) => { keydown = listener; },
+      removeEventListener: vi.fn(),
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    useKeyboardShortcuts();
+    const cleanup = driver.effects[0]();
+    try {
+      await vi.waitFor(() => expect(warn).toHaveBeenCalledWith('[shortcut] 注册失败: Ctrl+Shift+Space', expect.any(Error)));
+      await keydown?.({
+        target: { tagName: 'DIV', closest: () => null }, key: ' ', code: 'Space', ctrlKey: true, shiftKey: true,
+        preventDefault: vi.fn(), stopPropagation: vi.fn(),
+      });
+      expect(openAssetSearchWindow).toHaveBeenCalledOnce();
+    } finally {
+      cleanup?.();
+      warn.mockRestore();
       vi.unstubAllGlobals();
     }
   });

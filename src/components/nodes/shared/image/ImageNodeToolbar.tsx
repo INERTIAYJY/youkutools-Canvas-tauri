@@ -2,15 +2,17 @@
  * ImageNodeToolbar 图像节点浮动工具栏 + 编辑态支持
  */
 import { useT } from '../../../../i18n';
-import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useMemo, useRef, useState } from 'react';
 import { Icon } from '@iconify/react';
 import type { NodeType, BaseNodeData } from '../../../../types';
 import AnimatedButton from '../../../shared/AnimatedButton';
 import { useToolbarEdit } from '../../../../hooks/useToolbarEdit';
 import ToolbarEditor from '../toolbar/ToolbarEditor';
 import ToolbarZones from '../toolbar/ToolbarZones';
+import { useImageToolbarViewport, useToolbarMenu } from '../toolbar/useToolbarViewport';
 import { useNodePluginToolbar } from '../toolbar/NodePluginToolbarButtons';
 import { getHiddenDefaultToolbarButtons } from '../toolbar/toolbarRegistry';
+import { STORYBOARD_GRIDS } from '../slashCommands';
 import { resolvePresetAction, resolvePresetDef, createPresetNode } from '../toolbar/presetAction';
 import { executeGenerationWithImagePromptChoice as executeGeneration } from '../../../../services/imagePromptOverflowService';
 import { requestPresetSequence } from '../../../../services/presetSequenceService';
@@ -26,7 +28,7 @@ interface ImageNodeToolbarProps {
   onSubjectMatting?: () => void;
   onCameraStudio?: () => void;
   onExpand?: () => void;
-  onMultiGrid?: (side: number) => void;
+  onMultiGrid?: (rows: number, cols: number) => void;
   onCustomGrid?: () => void;
   onCompose?: () => void;
   onFullscreen?: () => void;
@@ -39,8 +41,6 @@ interface ImageNodeToolbarProps {
   isUpscaling?: boolean;
   isSubjectMattingRunning?: boolean;
 }
-
-const GRID_PRESETS = [2, 3, 4, 5];
 
 function ImageNodeToolbar({
   nodeId: _nodeId,
@@ -89,52 +89,27 @@ function ImageNodeToolbar({
     }
   }, [_nodeId, showToast, t]);
 
+  const { ref: toolbarRef, overflow } = useImageToolbarViewport(!edit.isEditing);
+
   // ── 宫格子菜单 ──
-  const [gridMenuOpen, setGridMenuOpen] = useState(false);
-  const [gridMenuBelow, setGridMenuBelow] = useState(false);
-  const gridWrapRef = useRef<HTMLDivElement>(null);
-  const gridMenuRef = useRef<HTMLDivElement>(null);
+  const { open: gridMenuOpen, setOpen: setGridMenuOpen, wrapper: gridWrapRef, menu: gridMenuRef } = useToolbarMenu();
 
   const toggleGridMenu = useCallback((e: React.MouseEvent) => {
     e.stopPropagation();
     setGridMenuOpen((v) => !v);
-  }, []);
+  }, [setGridMenuOpen]);
 
-  useEffect(() => {
-    if (!gridMenuOpen) return;
-    const raf = requestAnimationFrame(() => {
-      const btn = gridWrapRef.current;
-      const menu = gridMenuRef.current;
-      if (!btn || !menu) return;
-      const btnRect = btn.getBoundingClientRect();
-      const menuHeight = menu.offsetHeight;
-      setGridMenuBelow(btnRect.top - menuHeight - 12 < 0);
-    });
-    return () => cancelAnimationFrame(raf);
-  }, [gridMenuOpen]);
-
-  const pickGrid = useCallback((side: number) => (e: React.MouseEvent) => {
+  const pickGrid = useCallback((rows: number, cols: number) => (e: React.MouseEvent) => {
     e.stopPropagation();
     setGridMenuOpen(false);
-    onMultiGrid?.(side);
-  }, [onMultiGrid]);
+    onMultiGrid?.(rows, cols);
+  }, [onMultiGrid, setGridMenuOpen]);
 
   const pickCustom = useCallback((e: React.MouseEvent) => {
     e.stopPropagation();
     setGridMenuOpen(false);
     onCustomGrid?.();
-  }, [onCustomGrid]);
-
-  useEffect(() => {
-    if (!gridMenuOpen) return;
-    const onDown = (e: MouseEvent) => {
-      if (gridWrapRef.current && !gridWrapRef.current.contains(e.target as unknown as globalThis.Node)) {
-        setGridMenuOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', onDown, true);
-    return () => document.removeEventListener('mousedown', onDown, true);
-  }, [gridMenuOpen]);
+  }, [onCustomGrid, setGridMenuOpen]);
 
   const actionMap = useMemo<Record<string, (e: React.MouseEvent) => void>>(() => ({
     matting:        (e) => { e.stopPropagation(); onMatting?.(); },
@@ -203,7 +178,7 @@ function ImageNodeToolbar({
   const hiddenDefaultButtons = getHiddenDefaultToolbarButtons(registry, edit.activeButtonKeys);
 
   // ── 渲染单个按钮 ──
-  const renderButton = useCallback((key: string) => {
+  const renderButton = useCallback((key: string, measuring = false) => {
     const pluginButton = renderPluginButton(key);
     if (pluginButton) return pluginButton;
     const def = registry.find((d) => d.key === key);
@@ -271,29 +246,32 @@ function ImageNodeToolbar({
 
     if (key === 'multiGrid') {
       return (
-        <div key={key} className="multigrid-wrap" ref={gridWrapRef}>
+        <div key={key} className="multigrid-wrap" ref={measuring ? undefined : gridWrapRef}>
           <AnimatedButton
             className="ftb-btn icon-only act-multigrid"
             data-tooltip={t('宫格裁切')}
             aria-label={t('宫格裁切')}
+            aria-expanded={!measuring && gridMenuOpen}
             onClick={toggleGridMenu}
           >
             <Icon icon={def.icon} width={14} height={14} />
           </AnimatedButton>
-          {gridMenuOpen && (
+          {!measuring && gridMenuOpen && (
             <div
               ref={gridMenuRef}
-              className={`multigrid-menu nodrag${gridMenuBelow ? ' multigrid-menu--below' : ''}`}
+              className="multigrid-menu nodrag"
               onClick={(e) => e.stopPropagation()}
             >
               <div className="multigrid-menu-title">{t('选择宫格')}</div>
-              {GRID_PRESETS.map((side) => (
-                <button key={side} type="button" className="multigrid-menu-item" onClick={pickGrid(side)}>
-                  <span>{t('{count}宫格', { count: side * side })}</span>
+              {STORYBOARD_GRIDS.map((grid) => (
+                <button key={grid.id} type="button" className="multigrid-menu-item" onClick={pickGrid(grid.rows, grid.cols)}>
+                  <Icon icon={grid.icon} width={15} height={15} />
+                  <span>{t(grid.title)}</span>
                 </button>
               ))}
               <div className="multigrid-menu-divider" />
               <button type="button" className="multigrid-menu-item multigrid-menu-item--custom" onClick={pickCustom}>
+                <Icon icon="mdi:crop" width={15} height={15} />
                 <span>{t('自定义裁切')}</span>
               </button>
             </div>
@@ -313,7 +291,7 @@ function ImageNodeToolbar({
         <Icon icon={def.icon} width={14} height={14} />
       </AnimatedButton>
     );
-  }, [registry, actionMap, handleLosslessCompress, isCompressing, isUpscaling, isSubjectMattingRunning, toggleGridMenu, gridMenuOpen, gridMenuBelow, pickGrid, pickCustom, handlePresetClick, renderPluginButton, userPresets, t]);
+  }, [registry, actionMap, handleLosslessCompress, isCompressing, isUpscaling, isSubjectMattingRunning, toggleGridMenu, gridMenuOpen, gridWrapRef, gridMenuRef, pickGrid, pickCustom, handlePresetClick, renderPluginButton, userPresets, t]);
 
   // ── 编辑态 ──
   if (edit.isEditing) {
@@ -337,13 +315,15 @@ function ImageNodeToolbar({
   return (
     <>
       <div
-        className="node-floating-toolbar img-toolbar nodrag"
+        ref={toolbarRef}
+        className="node-floating-toolbar img-toolbar img-toolbar--adaptive nodrag"
         {...edit.longPressHandlers}
       >
         <div className="img-toolbar-main nodrag">
           <ToolbarZones
             zones={edit.layout.zones}
             hiddenButtons={hiddenDefaultButtons}
+            overflow={overflow}
             renderButton={renderButton}
           />
         </div>

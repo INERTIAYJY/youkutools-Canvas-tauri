@@ -7,30 +7,27 @@
  * 文案是面向开发与设计的设计系统术语（类名、变量名保持英文原样），
  * 与 AssetSearchWindow 一样不做逐条 i18n。
  */
-import Select from '../shared/Select';
-import MentionPicker from '../shared/MentionPicker';
-import ModelPicker, { type ModelPickerGroup } from '../shared/ModelPicker';
-import NumberStepper from '../shared/NumberStepper';
+import type { ModelPickerGroup } from '../shared/ModelPicker';
+import { ControlComparisonDemo, CustomSelectDemo, DropdownMenuDemo, MotionComparisonDemo, NumberStepperDemo } from './StyleGuideFormExamples';
+import { ExpandableSearchDemo, ModelPickerDemo, ReferenceChipsDemo } from './StyleGuidePickerExamples';
 import Tabs from '../shared/Tabs';
+import Select from '../shared/Select';
 import PopupCloseButton from '../shared/PopupCloseButton';
 import VideoPlayer from '../shared/VideoPlayer';
 import Timeline from '../shared/Timeline';
 import MarkdownEditor from '../shared/MarkdownEditor';
 import FileUploadButton from '../shared/FileUploadButton';
 import ProviderBadge from '../shared/ProviderBadge';
+import CloudWorkflowParameterField from '../nodes/shared/CloudWorkflowParameterField';
 import Toast from '../Toast';
 import { useAppStore } from '../../store/useAppStore';
-import { memo, useEffect, useRef, useState, type ComponentType, type KeyboardEvent, type ReactNode } from 'react';
+import { createContext, memo, useContext, useEffect, useRef, useState, type ComponentType, type ReactNode } from 'react';
 import { MotionConfig } from 'framer-motion';
 import StyleGuideMascot from './StyleGuideMascot';
 import StyleGuideGenerationEffects from './StyleGuideGenerationEffects';
 import StyleGuideDialogs from './StyleGuideDialogs';
 import StyleGuideAIInput from './StyleGuideAIInput';
 import StyleGuideReferencePreview from './StyleGuideReferencePreview';
-import { buildReferenceChipEl } from '../shared/referenceChipDom';
-import { getNodeChipIconPath } from '../nodes/shared/mentionEditorDom';
-import referenceDemoImage from '../../assets/images/styles/realistic.webp';
-import referenceDemoImageAlt from '../../assets/images/styles/cinematic.webp';
 
 /* 分组、顺序、标题和搜索词统一由文件末尾的 STYLE_GUIDE_GROUPS 维护。
    窗口目录与内容装配共用这份清单，分区 id 同时作为滚动锚点。 */
@@ -74,7 +71,7 @@ function Demo({ label, code, children }: { label: string; code: string; children
 
   return (
     // 不裁剪内容：下拉菜单一类的浮层需要溢出到卡片外，圆角交给首尾两块自己补
-    <div className="rounded-lg border border-canvas-border bg-canvas-card">
+    <div className="sg-demo rounded-lg border border-canvas-border bg-canvas-card">
       <div className="rounded-t-lg border-b border-canvas-border px-3 py-2">
         <span className="text-xs font-medium text-canvas-text-secondary">{label}</span>
       </div>
@@ -131,10 +128,11 @@ function ColorsSection() {
       id="sg-colors"
       desc="外观设置提供主题颜色，统一运行时派生 CSS 令牌，base.css 提供默认值。选择“跟随外观”可实时查看自定义配色；写样式时只引用变量（或 Tailwind 的 canvas-* token）。"
     >
-      <Demo label="主题背景与描边" code="--theme-bg / --theme-surface / --theme-card / --theme-border / --theme-hover">
+      <Demo label="主题背景与描边" code="--theme-bg / --theme-surface / --theme-input-bg / --theme-card / --theme-border / --theme-hover">
         <SwatchGrid items={[
           { cssVar: '--theme-bg', usage: '窗口最底层背景' },
-          { cssVar: '--theme-surface', usage: '面板、输入框底' },
+          { cssVar: '--theme-surface', usage: '面板底色' },
+          { cssVar: '--theme-input-bg', usage: '输入框底色' },
           { cssVar: '--theme-card', usage: '卡片、列表块' },
           { cssVar: '--theme-border', usage: '常规描边' },
           { cssVar: '--theme-hover', usage: '悬浮态底色' },
@@ -195,15 +193,17 @@ function TypographySection() {
   return (
     <Section
       id="sg-typography"
-      desc="字号只有 11 / 12 / 14 / 15 / 17 五档，字重只有 400 / 500 / 600。需要更大的数字用 .ui-stat__value。"
+      desc="表单与正文用 13 px，紧凑操作用 12 px，辅助说明用 11 px。10 px 只用于简短元数据。"
     >
       <Demo label="字号与字重" code="text-[17px] font-semibold / text-[15px] font-semibold / text-[14px] font-medium">
         <div className="ui-stack ui-stack--tight">
           <p className="m-0 text-[17px] font-semibold text-canvas-text">窗口标题 17 / 600</p>
           <p className="m-0 text-[15px] font-semibold text-canvas-text">面板标题 15 / 600（.ui-title）</p>
           <p className="m-0 text-[14px] font-medium text-canvas-text">分区标题 14 / 500</p>
-          <p className="m-0 text-xs text-canvas-text-secondary">正文与控件文字 12 / 400</p>
+          <p className="m-0 text-[13px] text-canvas-text">正文与常规表单 13 / 400</p>
+          <p className="m-0 text-xs text-canvas-text-secondary">紧凑操作 12 / 400</p>
           <p className="m-0 text-[11px] text-canvas-text-muted">辅助说明与标签 11 / 400</p>
+          <p className="m-0 text-[10px] text-canvas-text-muted">今天 15:22 · 10 / 400</p>
         </div>
       </Demo>
 
@@ -226,9 +226,9 @@ function ButtonsSection() {
   return (
     <Section
       id="sg-buttons"
-      desc="普通和主按钮的纯色或上传图片背景、圆角、边框可在设置 → 外观 → 按钮外观中调整。悬停可单独配图，未设置时沿用普通状态图片；ghost 用于工具栏，danger 保留危险操作语义。"
+      desc="开启液体玻璃后，主操作和危险操作保留各自的提示色。按钮尺寸与内边距保持不变。"
     >
-      <Demo label="按钮外观 · 实时同步设置" code="--button-bg / --button-hover-bg / --button-text / --button-border / --button-primary-bg / --button-primary-hover-bg / --button-primary-text / --button-primary-border / --button-radius / --button-border-width">
+      <Demo label="按钮 · 主题色" code="--button-bg / --button-hover-bg / --button-text / --button-border / --button-primary-bg / --button-primary-hover-bg / --button-primary-text / --button-primary-border / --button-radius / --button-border-width">
         <div className="ui-row mb-3">
           <button type="button" className="ui-btn">普通按钮</button>
           <button type="button" className="ui-btn ui-btn--secondary">次级按钮</button>
@@ -324,24 +324,6 @@ function ButtonsSection() {
       </Demo>
     </Section>
   );
-}
-
-function ReferenceChipsDemo() {
-  const root = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const container = root.current; if (!container) return;
-    const doc = container.ownerDocument;
-    container.replaceChildren(
-      buildReferenceChipEl(doc, { label: '原片视频', kind: 'video', badge: '#19', mediaIndex: '(视频1)', iconPath: getNodeChipIconPath('ai-video') }),
-      buildReferenceChipEl(doc, { label: '参考音频', kind: 'audio', badge: '#30', mediaIndex: '(音频1)', iconPath: getNodeChipIconPath('ai-audio') }),
-      buildReferenceChipEl(doc, { label: '图像参考', kind: 'image', badge: '#14', mediaIndex: '(图1)', thumbnailUrl: referenceDemoImage }),
-      buildReferenceChipEl(doc, { label: '文本内容', kind: 'text', badge: '#13', iconPath: getNodeChipIconPath('ai-text') }),
-      buildReferenceChipEl(doc, { label: '场景参考', kind: 'image', badge: '#18', mediaIndex: '(图2)', thumbnailUrl: referenceDemoImageAlt }),
-      buildReferenceChipEl(doc, { label: '很长的引用名称会自动截断，完整名称保留在提示中', kind: 'text', iconPath: getNodeChipIconPath('ai-text') }),
-    );
-    return () => container.replaceChildren();
-  }, []);
-  return <div ref={root} className="ui-row" />;
 }
 
 function ChipsSection() {
@@ -493,371 +475,13 @@ function NumberInputsSection() {
   );
 }
 
-function ExpandableSearchDemo() {
-  const [expanded, setExpanded] = useState(false);
-  const [query, setQuery] = useState('');
-  const [activeTab, setActiveTab] = useState('nodes');
-  const resources = [
-    { key: 'demo-video', label: '参考视频.mp4', icon: 'lucide:video', badge: '自身' },
-    { key: 'demo-image', label: '角色参考.png', thumbnailUrl: referenceDemoImage, badge: '#39' },
-    { key: 'demo-text', label: '三镜脚本', icon: 'lucide:file-text', badge: '#13' },
-    { key: 'demo-audio', label: '角色对白.wav', icon: 'lucide:volume-2', badge: '#30' },
-    { key: 'demo-character', label: '角色 · 月下剑客', icon: 'lucide:user' },
-    { key: 'demo-scene', label: '场景 · 湖心码头', icon: 'lucide:image' },
-    { key: 'demo-prop', label: '道具 · 青铜灯笼', icon: 'lucide:box' },
-  ];
-  const candidates = expanded ? resources : activeTab === 'nodes' ? resources.slice(0, 2) : resources.slice(4);
-  const items = candidates.filter((item) => `${item.badge ?? ''} ${item.label}`.includes(query.trim()))
-    .map((item) => ({ ...item, onSelect: () => setQuery(item.label) }));
-  return <div className="ui-stack ui-stack--tight max-w-lg">
-    <MentionPicker tabs={[{ id: 'nodes', label: '输入图', icon: 'lucide:images' },
-      { id: 'assets', label: '资产库', icon: 'lucide:library' }]}
-      activeTab={activeTab} onTabChange={setActiveTab} items={items} ariaLabel="引用搜索示例"
-      search={{ expanded, onExpandedChange: setExpanded, value: query, onChange: setQuery }}
-      footer={<span className="ui-hint">引用资产</span>} />
-    <p className="ui-hint">页签与搜索共用外框；输入框向左展开，页签向左移出，资源增减时高度同步过渡。Esc 清空并收起，示例不读取项目资源。</p>
-  </div>;
-}
-
-/** 数字微调步进输入框展示：包含实时试验台、尺寸与状态矩阵、单位与联动场景 */
-function NumberStepperDemo() {
-  const [val, setVal] = useState(40);
-  const [scrubbing, setScrubbing] = useState(false);
-  const [opacity, setOpacity] = useState(85);
-  const [angle, setAngle] = useState(90);
-  const [duration, setDuration] = useState(350);
-  const [scale, setScale] = useState(1.2);
-  const [draftValue, setDraftValue] = useState(-1.5);
-
-  const clampedSize = Math.max(28, Math.min(val, 96));
-  const dynamicRadius = Math.min(val / 3, 20);
-
-  return (
-    <div className="ui-stack ui-stack--loose">
-      {/* 实时交互试验台 */}
-      <div className="rounded-xl border border-canvas-border bg-canvas-surface p-4">
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-canvas-border pb-2.5">
-          <div className="text-xs font-semibold text-canvas-text">实时交互试验台</div>
-          <div className="flex items-center gap-1.5 text-[11px] text-canvas-text-muted">
-            <span>快捷操作:</span>
-            <kbd className="rounded border border-canvas-border bg-canvas-card px-1 py-0.5 font-mono text-[10px] text-canvas-text-secondary">↑ / ↓ (±1)</kbd>
-            <kbd className="rounded border border-canvas-border bg-canvas-card px-1 py-0.5 font-mono text-[10px] text-canvas-text-secondary">Shift + ↑ / ↓ (±10)</kbd>
-            <kbd className="rounded border border-canvas-border bg-canvas-card px-1 py-0.5 font-mono text-[10px] text-canvas-text-secondary">左右拖拽</kbd>
-            <kbd className="rounded border border-canvas-border bg-canvas-card px-1 py-0.5 font-mono text-[10px] text-canvas-text-secondary">滚轮微调</kbd>
-          </div>
-        </div>
-
-        {/* 视口预览节点 */}
-        <div className="mb-4 flex flex-col items-center justify-center rounded-lg border border-dashed border-canvas-border bg-canvas-card/60 p-6">
-          <div
-            className="flex items-center justify-center bg-gradient-to-tr from-brand to-indigo-500 font-mono text-xs font-bold text-white shadow-md transition-all duration-150"
-            style={{ width: clampedSize, height: clampedSize, borderRadius: dynamicRadius }}
-          >
-            {val}
-          </div>
-          <span className="mt-2.5 font-mono text-[11px] text-canvas-text-muted">
-            实时尺寸渲染: <strong className="text-canvas-text">{val} × {val} px</strong>
-          </span>
-        </div>
-
-        {/* 主控 Stepper */}
-        <div className="flex flex-col items-center gap-2">
-          <NumberStepper
-            value={val}
-            onChange={setVal}
-            min={4}
-            max={180}
-            step={1}
-            unit="px"
-            size="lg"
-            onScrubStateChange={setScrubbing}
-            aria-label="试验台尺寸控制"
-          />
-          <div className="flex items-center gap-2 text-[11px] text-canvas-text-muted">
-            <span className={`inline-block h-1.5 w-1.5 rounded-full ${scrubbing ? 'bg-brand animate-pulse' : 'bg-canvas-text-muted'}`} />
-            <span>{scrubbing ? '左右滑动微调中… (按住 Shift 加速)' : '直接点击数字编辑，或左右拖拽、滚轮、上下按键调节'}</span>
-            <button
-              type="button"
-              onClick={() => setVal(40)}
-              className="ml-2 text-xs text-brand hover:underline"
-            >
-              重置 40px
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* 尺寸规格与状态 */}
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <div className="flex flex-col justify-between gap-3 rounded-lg border border-canvas-border bg-canvas-card p-3">
-          <div>
-            <div className="text-xs font-semibold text-canvas-text">紧凑型 · Mini 26px</div>
-            <div className="mt-0.5 text-[11px] text-canvas-text-muted">密集浮动弹窗、节点内部</div>
-          </div>
-          <div className="flex items-center justify-center py-1">
-            <NumberStepper value={24} onChange={() => {}} min={0} max={100} unit="px" size="sm" />
-          </div>
-        </div>
-
-        <div className="flex flex-col justify-between gap-3 rounded-lg border border-canvas-border bg-canvas-card p-3">
-          <div>
-            <div className="flex items-center gap-1.5">
-              <span className="text-xs font-semibold text-canvas-text">标准型 · 32px</span>
-              <span className="rounded bg-brand/15 px-1 py-0.2 text-[9px] font-bold text-brand">默认</span>
-            </div>
-            <div className="mt-0.5 text-[11px] text-canvas-text-muted">侧边属性栏、坐标调节首选</div>
-          </div>
-          <div className="flex items-center justify-center py-1">
-            <NumberStepper value={40} onChange={() => {}} min={0} max={100} unit="px" size="md" />
-          </div>
-        </div>
-
-        <div className="flex flex-col justify-between gap-3 rounded-lg border border-canvas-border bg-canvas-card p-3">
-          <div>
-            <div className="text-xs font-semibold text-canvas-text">突出型 · Prominent 40px</div>
-            <div className="mt-0.5 text-[11px] text-canvas-text-muted">全局画布缩放、主工具栏</div>
-          </div>
-          <div className="flex items-center justify-center py-1">
-            <NumberStepper value={100} onChange={() => {}} min={0} max={200} unit="%" size="lg" />
-          </div>
-        </div>
-
-        <div className="flex flex-col justify-between gap-3 rounded-lg border border-canvas-border bg-canvas-card p-3">
-          <div>
-            <div className="text-xs font-semibold text-canvas-text">只读锁定 · Disabled</div>
-            <div className="mt-0.5 text-[11px] text-canvas-text-muted">图层锁定或计算只读项</div>
-          </div>
-          <div className="flex items-center justify-center py-1">
-            <NumberStepper value={40} onChange={() => {}} unit="px" disabled />
-          </div>
-        </div>
-      </div>
-
-      <div className="rounded-lg border border-canvas-border bg-canvas-card p-3">
-        <div className="mb-2 text-xs font-semibold text-canvas-text">多尺寸联动与状态响应</div>
-        <p className="ui-hint mb-3">各尺寸档位均支持双向受控绑定；微调按钮随主题自动适配背景、描边与悬浮色。</p>
-        <div className="flex flex-wrap items-center gap-3">
-          <NumberStepper value={val} onChange={setVal} min={4} max={180} unit="px" size="sm" aria-label="紧凑数字微调" />
-          <NumberStepper value={val} onChange={setVal} min={4} max={180} unit="px" size="md" aria-label="标准数字微调" />
-          <NumberStepper value={val} onChange={setVal} min={4} max={180} unit="px" size="lg" aria-label="突出数字微调" />
-          <NumberStepper value={val} onChange={setVal} unit="px" disabled aria-label="禁用数字微调" />
-        </div>
-      </div>
-
-      <div className="ui-card p-3">
-        <label className="ui-label" htmlFor="sg-number-draft">键入草稿与边界 · 无单位</label>
-        <div className="ui-row mt-2">
-          <NumberStepper id="sg-number-draft" value={draftValue} onChange={setDraftValue}
-            min={-10} max={10} step={0.5} precision={1} />
-          <output className="text-xs tabular-nums text-canvas-text-secondary">已提交值：{draftValue.toFixed(1)}</output>
-        </div>
-        <p className="ui-hint mt-2">支持负数与小数；编辑时可暂留空值或负号，Enter 或失焦提交并限制在 −10～10，Esc 放弃草稿。可键入 −2.5、99 或无效文本比较结果。</p>
-      </div>
-
-      {/* 工程场景与多单位 */}
-      <div className="grid gap-3 sm:grid-cols-2">
-        <div className="flex flex-col justify-between rounded-lg border border-canvas-border bg-canvas-card p-3">
-          <div className="mb-2 text-xs font-semibold text-canvas-text">双向滑块联动 (Slider Sync)</div>
-          <div className="flex items-center justify-between gap-3">
-            <span className="text-xs text-canvas-text-secondary">不透明度</span>
-            <NumberStepper value={opacity} onChange={setOpacity} min={0} max={100} unit="%" size="sm" />
-          </div>
-          <input
-            type="range"
-            min={0}
-            max={100}
-            value={opacity}
-            onChange={(e) => setOpacity(Number(e.target.value))}
-            className="mt-3 h-1.5 w-full cursor-pointer appearance-none rounded-lg bg-canvas-border accent-brand"
-          />
-        </div>
-
-        <div className="rounded-lg border border-canvas-border bg-canvas-card p-3">
-          <div className="mb-2 text-xs font-semibold text-canvas-text">物理工程单位适配</div>
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2 rounded-md bg-canvas-surface/60 px-2.5 py-1.5">
-              <div>
-                <span className="text-xs font-medium text-canvas-text">旋转角度</span>
-                <span className="ml-1.5 text-[10px] text-canvas-text-muted">0° ~ 360°</span>
-              </div>
-              <NumberStepper value={angle} onChange={setAngle} min={0} max={360} unit="deg" size="sm" />
-            </div>
-
-            <div className="flex items-center justify-between gap-2 rounded-md bg-canvas-surface/60 px-2.5 py-1.5">
-              <div>
-                <span className="text-xs font-medium text-canvas-text">动画过渡</span>
-                <span className="ml-1.5 text-[10px] text-canvas-text-muted">步进 50ms</span>
-              </div>
-              <NumberStepper value={duration} onChange={setDuration} min={50} max={2000} step={50} unit="ms" size="sm" />
-            </div>
-
-            <div className="flex items-center justify-between gap-2 rounded-md bg-canvas-surface/60 px-2.5 py-1.5">
-              <div>
-                <span className="text-xs font-medium text-canvas-text">缩放倍率</span>
-                <span className="ml-1.5 text-[10px] text-canvas-text-muted">浮点 0.1x</span>
-              </div>
-              <NumberStepper value={scale} onChange={setScale} min={0.1} max={10} step={0.1} precision={1} unit="x" size="sm" />
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-/** 自定义 select：触发器和展开面板与 .ui-menu 完全一致，同时保留隐藏原生 <select> */
-function CustomSelectDemo() {
-  const [value, setValue] = useState('flux');
-  const [runtime, setRuntime] = useState('blender');
-  return (
-    <div className="ui-field max-w-60">
-      <label className="ui-label" htmlFor="sg-select-custom">图像模型</label>
-      <Select id="sg-select-custom" value={value} onChange={setValue}
-        options={[
-          { value: 'flux', label: 'FLUX.1 [dev]' },
-          { value: 'sdxl', label: 'SDXL 1.0' },
-          { label: '其他模型', options: [
-            { value: 'kolors', label: '可图 Kolors' },
-            { value: 'custom', label: '自定义（未配置）', disabled: true },
-          ] },
-        ]} />
-      <p className="ui-hint">当前值：{value}</p>
-      <label className="ui-label" htmlFor="sg-select-content-width">窄按钮与长选项</label>
-      <Select id="sg-select-content-width" size="sm" className="w-24"
-        value={runtime} onChange={setRuntime}
-        options={[
-          { value: 'light', label: '轻量导演台' },
-          { value: 'blender', label: 'Blender' },
-          { value: 'extended', label: '带摄影机与灯光配置的导演台' },
-        ]} />
-      <p className="ui-hint">菜单按内容宽度展开，宽于或窄于按钮均可，最长不超过屏幕。</p>
-    </div>
-  );
-}
-
-/** 自定义下拉菜单：带图标、分组、危险项时用它，原生 select 表达不了 */
-function DropdownMenuDemo() {
-  const [open, setOpen] = useState(false);
-  const [selected, setSelected] = useState('最近修改');
-  const [result, setResult] = useState('');
-  const wrapRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
-
-  const closeMenu = () => {
-    setOpen(false);
-    triggerRef.current?.focus();
-  };
-
-  useEffect(() => {
-    if (!open) return;
-    const current = menuRef.current?.querySelector<HTMLButtonElement>('[aria-checked="true"]');
-    const first = menuRef.current?.querySelector<HTMLButtonElement>('button:not(:disabled)');
-    (current ?? first)?.focus();
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (!wrapRef.current?.contains(e.target as Node)) setOpen(false);
-    };
-    document.addEventListener('pointerdown', onPointerDown);
-    return () => document.removeEventListener('pointerdown', onPointerDown);
-  }, [open]);
-
-  const handleMenuKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === 'Tab' && event.shiftKey) {
-      event.preventDefault();
-      closeMenu();
-      return;
-    }
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      event.stopPropagation();
-      closeMenu();
-      return;
-    }
-    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
-    event.preventDefault();
-    const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'));
-    const current = items.findIndex((item) => item === document.activeElement);
-    const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
-      : (current + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
-    items[next]?.focus();
-  };
-
-  return (
-    <div className="ui-stack ui-stack--tight">
-      <div className="ui-dropdown max-w-full self-start" ref={wrapRef}
-        onBlur={(event) => {
-          // 向前 Tab 保留浏览器原生顺序，焦点离开后收起。
-          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setOpen(false);
-        }}>
-        <button
-          ref={triggerRef}
-          id="sg-menu-trigger"
-          type="button"
-          className="ui-btn ui-btn--secondary max-w-full"
-          aria-haspopup="menu"
-          aria-expanded={open}
-          aria-controls={open ? 'sg-action-menu' : undefined}
-          onClick={() => setOpen((v) => !v)}
-          onKeyDown={(event) => {
-            if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
-            event.preventDefault();
-            setOpen(true);
-          }}
-        >
-          <span className="min-w-0 truncate">{selected}</span>
-          <svg className="shrink-0" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true">
-            <polyline points="6 9 12 15 18 9" />
-          </svg>
-        </button>
-        {open ? (
-          <div ref={menuRef} id="sg-action-menu" className="ui-menu w-72 max-w-[calc(100vw-32px)]" role="menu"
-            aria-labelledby="sg-menu-trigger" onKeyDown={handleMenuKeyDown}>
-            <span className="ui-menu__label" role="presentation">排序</span>
-            {['最近修改', '名称 A→Z', '创建时间', '名称包含非常长的项目与工作区描述时，仍保持菜单宽度和完整名称提示'].map((item) => (
-              <button
-                key={item}
-                type="button"
-                role="menuitemradio"
-                aria-checked={selected === item}
-                tabIndex={-1}
-                title={item}
-                className={`ui-menu__item${selected === item ? ' is-active' : ''}`}
-                onClick={() => { setSelected(item); closeMenu(); }}
-              >
-                <span className="min-w-0 truncate">{item}</span>
-              </button>
-            ))}
-            <button type="button" role="menuitemradio" aria-checked={false} tabIndex={-1} className="ui-menu__item" disabled>按使用频率排序（暂不可用）</button>
-            <div className="ui-menu__sep" role="separator" />
-            <span className="ui-menu__label" role="presentation">操作</span>
-            <button type="button" role="menuitem" tabIndex={-1} className="ui-menu__item"
-              onClick={() => { setResult('已触发导出 JSON 样例。'); closeMenu(); }}>
-              导出为 JSON
-              <span className="ui-menu__shortcut">Ctrl+E</span>
-            </button>
-            <button type="button" role="menuitem" tabIndex={-1} className="ui-menu__item is-danger"
-              onClick={() => { setResult('已触发删除工作区样例。'); closeMenu(); }}>
-              删除工作区
-            </button>
-          </div>
-        ) : null}
-      </div>
-      {result && <p className="ui-hint" role="status">{result}</p>}
-    </div>
-  );
-}
-
 function SelectsSection() {
   return (
     <Section
       id="sg-selects"
-      desc="选择字段统一复用 Select 组件；支持键盘、分组及禁用项，默认将菜单挂到页面顶层以避免父容器裁剪，无须额外配置。"
+      desc="下拉框支持键盘、分组及禁用项。开启液体玻璃后，玻璃从按钮延伸到列表。减少动态效果时直接显示菜单。"
     >
-      <Demo label="自定义下拉（视觉与 .ui-menu 一致）" code={'<Select value={value} onChange={setValue} options={options} /> // 菜单默认使用 Portal'}>
+      <Demo label="下拉选择 · Select" code={'<Select value={value} onChange={setValue} options={options} /> // 菜单默认使用 Portal'}>
         <CustomSelectDemo />
       </Demo>
     </Section>
@@ -895,14 +519,6 @@ const MODEL_PICKER_DEMO_GROUPS: ModelPickerGroup[] = [
   { id: 'unconfigured', label: '未配置厂商', description: '缺少连接凭据', badgeText: '锁', disabled: true,
     disabledReason: '请先在设置中配置该厂商', items: [{ value: 'demo-disabled', label: '不可调用的模型' }] },
 ];
-function ModelPickerDemo() {
-  const [value, setValue] = useState('demo-seedance');
-  return <div className="ui-stack ui-stack--tight max-w-lg">
-    <ModelPicker groups={MODEL_PICKER_DEMO_GROUPS} value={value} onChange={setValue}
-      defaultExpandedGroupIds={['volcengine']} aria-label="公共模型选择示例" />
-    <p className="ui-hint">展开厂商后选择模型；方向键浏览，左右键展开或收起，Esc 关闭。示例只更新本地展示。</p>
-  </div>;
-}
 
 function DropzoneSection() {
   const [dragOver, setDragOver] = useState(false);
@@ -951,7 +567,7 @@ function DropzoneSection() {
 function SelectionSection() {
   const [switchOn, setSwitchOn] = useState(true);
   const [switchOff, setSwitchOff] = useState(false);
-  const [slider, setSlider] = useState(65);
+  const [slider, setSlider] = useState('2.15');
   const [segment, setSegment] = useState('grid');
   const [nodeSegment, setNodeSegment] = useState('text');
   const [imageResolution, setImageResolution] = useState('1K');
@@ -1022,23 +638,15 @@ function SelectionSection() {
         </div>
       </Demo>
 
-      <Demo label="滑块" code="<input type=&quot;range&quot; className=&quot;ui-slider&quot; />">
-        <div className="ui-field" style={{ maxWidth: 320 }}>
-          <label className="ui-label" htmlFor="sg-slider">画质权重 · {slider}%</label>
-          <input
-            id="sg-slider"
-            type="range"
-            className="ui-slider"
-            min={0}
-            max={100}
-            value={slider}
-            onChange={(e) => setSlider(Number(e.target.value))}
-          />
+      <Demo label="滑块与数字输入" code=".ui-slider / <NumberStepper size=&quot;sm&quot; />">
+        <div className="max-w-xs">
+          <CloudWorkflowParameterField name="megapixels" label="百万像素" type="number"
+            min={0.2} max={36} step={0.05} value={slider} onChange={setSlider} />
         </div>
       </Demo>
 
       <Demo label="分段控件" code=".ui-segmented > .ui-segmented__item（.is-active 表示选中）">
-        <p className="ui-hint mb-2">容器跟随组件底色，悬浮项跟随组件悬浮底色，选中项跟随窗口底色。切换“跟随外观”查看自定义配色。</p>
+        <p className="ui-hint mb-2">单击或拖动可切换选项。降低动态效果后，选中项直接切换。</p>
         <div className="ui-segmented" role="group" aria-label="视图筛选">
           {[
             { key: 'grid', label: '网格' },
@@ -1058,7 +666,7 @@ function SelectionSection() {
         </div>
       </Demo>
 
-      <Demo label="品牌色填充分段 · 图片参数" code=".ui-segmented.ui-segmented--brand > .ui-segmented__item（.is-active 表示选中）">
+      <Demo label="分段控件 · 图片参数" code=".ui-segmented.ui-segmented--brand > .ui-segmented__item（.is-active 表示选中）">
         <div className="ui-stack w-full max-w-sm">
           {[
             { label: '分辨率', values: ['1K', '2K', '4K'], value: imageResolution, onChange: setImageResolution },
@@ -1076,7 +684,7 @@ function SelectionSection() {
               </div>
             </div>
           ))}
-          <p className="ui-hint">三组共用品牌色填充、圆角和阴影；选项自动换行，跟随外观与明暗主题。</p>
+          <p className="ui-hint">开启液体玻璃后，透镜只覆盖选中项。选项自动换行，适配深浅主题。</p>
         </div>
       </Demo>
 
@@ -1117,7 +725,7 @@ function TabsSection() {
   ];
   return (
     <Section id="sg-tabs"
-      desc="下划线与计数徽标复用真实 Tabs 组件。选中项尽量居中，末项靠右；略微越过目标后回弹，滚动边界也保留弹性。支持方向键、Home/End 和系统减少动态效果。">
+      desc="计数徽标随标签显示。开启液体玻璃后，切换页签时透镜随选中项移动。选中项尽量居中，末项靠右；略微越过目标后回弹，滚动边界也保留弹性。支持方向键、Home/End 和系统减少动态效果。">
       <Demo label="带计数 · 横向滚动与弹簧回弹"
         code={'<Tabs items={items} value={value} onChange={setValue} aria-label="资产类型" /> · .ui-tabs / .ui-tabs__item / .ui-tabs__count'}>
         <div className="w-full max-w-sm">
@@ -1159,7 +767,7 @@ function CardsSection() {
       desc="卡片只负责「一块内容」的容器语义：header 放标题与操作，body 放内容，footer 放行动按钮。选中态用 .is-selected，不要改背景以免和 hover 冲突。"
     >
       <Demo label="基础卡片" code=".ui-card > .ui-card__header / __title / __body / __footer">
-        <p className="ui-hint mb-2">卡片与设置页子卡片共用组件底色和组件边框；修改外观后，两种明暗主题都使用当前配色。</p>
+        <p className="ui-hint mb-2">内容卡片与设置分区随主题调整底色，避免在嵌套卡片上重复叠加高光。</p>
         <div className="ui-card" style={{ maxWidth: 360 }}>
           <div className="ui-card__header">
             <div className="min-w-0">
@@ -1481,13 +1089,21 @@ function ToastSection() {
 }
 
 function ScrollbarsSection() {
+  const [episode, setEpisode] = useState('1');
   return (
     <Section
       id="sg-scrollbars"
-      desc={'公用样式位于 ui-kit.css；纵向容器使用 ui-scroll，双轴加 ui-scroll--both。应用根视图自动挂载浮层，无须手动插入浮层或单独引入样式；data-overlay-scrollbar="off" 可显式退出接管。'}
+      desc={'滚动内容或将指针移到右侧、底部边缘时显示对应的滑块。紧凑菜单、横向页签和轻微溢出的区域不显示滑块。普通模式和液体玻璃模式共用此规则。'}
     >
+      <Demo label="紧凑下拉 · 隐藏滚动条" code={'<Select size="sm" value={episode} onChange={setEpisode} options={episodes} />'}>
+        <div className="ui-row">
+          <Select size="sm" className="w-40" aria-label="选择分集" value={episode} onChange={setEpisode}
+            options={Array.from({ length: 30 }, (_, index) => ({ value: String(index + 1), label: `第 ${index + 1} 集` }))} />
+          <span className="ui-hint">展开后用滚轮或方向键浏览 30 集，列表右侧不显示滑块。</span>
+        </div>
+      </Demo>
       <Demo label="嵌套滚动、双轴与可变尺寸" code={'<div className="ui-scroll h-80">内容</div>\n<div className="ui-scroll ui-scroll--both h-40">内容</div>'}>
-        <p className="ui-hint mb-2">先滚动子容器，在滚动条仍可见时滚动父容器，观察位置同步与边缘裁剪；悬停或拖拽应保持可见。编辑右侧文本、拖动右下角改变高度，再切换明暗主题检查。</p>
+        <p className="ui-hint mb-2">分别向下和向右滚动子容器，再滚动父容器，观察滑块是否跟随并在边缘裁剪。开启液体玻璃后，按住横向或纵向滑块，观察它向内鼓起、松手回弹。拖动文本框右下角可调整高度。</p>
         <div
           role="region"
           aria-label="滚动条父容器"
@@ -1542,6 +1158,12 @@ function LayoutSection() {
       id="sg-layout"
       desc="只把跨模块反复出现的排布收进类里；业务自己的布局仍然优先用 Tailwind。"
     >
+      <Demo label="控件尺寸与状态" code="ui-input-group / Select / NumberStepper / ui-btn · sm / md / lg">
+        <ControlComparisonDemo />
+      </Demo>
+      <Demo label="交互动效" code="--dur-instant / --dur-fast / --dur-normal / --dur-slow · --ease-out-expo">
+        <MotionComparisonDemo />
+      </Demo>
       <Demo label="行与栈" code=".ui-row（--tight / --loose / --between / --baseline）/ .ui-stack（--tight / --loose / --pad-sm / --pad）">
         <div className="ui-stack">
           <div className="ui-row">
@@ -1674,7 +1296,8 @@ function MarkdownEditorSection() {
   </Section>;
 }
 
-function AIInputSection({ theme }: GuideSectionProps) {
+function AIInputSection() {
+  const theme = useContext(GuideThemeContext);
   return (
     <Section id="sg-ai-input" desc="节点与助手共用的输入组合：编辑区、模型入口、引用工具与发送按钮。使用固定示例数据，体验引用、模型切换与模拟请求。">
       <Demo label="AI 输入框 · 节点与助手共用" code="ChatComposerEditor(referencePresentation) / MentionPicker / ModelMenu / ui-ai-input / ui-ai-input__footer--single-row / ui-ai-input__shortcut-hint / ui-ai-input__submit / ui-ai-input__send-metal / ThinkingOrb / BorderBeam / SendShortcutMenu(anchor, value, onChange, onClose)">
@@ -1684,11 +1307,12 @@ function AIInputSection({ theme }: GuideSectionProps) {
   );
 }
 
-function ModelsSection({ theme }: GuideSectionProps) {
+function ModelsSection() {
+  const theme = useContext(GuideThemeContext);
   return (
     <Section id="sg-models" desc="厂商与模型的分层选择复用 ModelPicker；提示词栏模型胶囊在同一分区查看尺寸、徽标和长名称截断。">
       <Demo label="厂商分层模型菜单 · 节点与插件共用" code="ModelPicker(groups, value, onChange) / ModelMenu(groups, expandedGroupIds, onGroupToggle) / ui-model-menu__surface">
-        <ModelPickerDemo />
+        <ModelPickerDemo groups={MODEL_PICKER_DEMO_GROUPS} />
       </Demo>
       <Demo label="提示词栏模型胶囊 · 标准与长名称" code="prompt-btn / model-selector--pill > model-selector-trigger prompt-btn + ui-model-pill__avatar（ProviderBadge appearance=metal）+ ui-model-pill__label + ui-model-pill__action">
         <div className="ui-row">
@@ -1735,8 +1359,8 @@ function ReferencesSection() {
 
 function DialogsSection() {
   return (
-    <Section id="sg-dialogs" desc="复用 ModalOverlay、PopupCloseButton 和 UI Kit 的标题、表单、按钮样式；预览普通、表单、确认、长内容与磨砂小弹窗，核对深浅主题下的内部控件层次。">
-      <Demo label="弹窗交互演示" code="ModalOverlay / ui-dialog-surface / ui-dialog-glass / PopupCloseButton / ui-card__header / ui-card__body / ui-card__footer · closeOnBackdrop / draggable / backdropBlur">
+    <Section id="sg-dialogs" desc="不同尺寸的弹窗共用窗口背景。切换明暗主题，检查表单、分组和长内容滚动。">
+      <Demo label="弹窗交互演示" code="ModalOverlay / ui-dialog-surface / PopupCloseButton / ui-card__header / ui-card__body / ui-card__footer · closeOnBackdrop / draggable / backdropBlur">
         <StyleGuideDialogs />
       </Demo>
     </Section>
@@ -1751,7 +1375,8 @@ function TimelineSection() {
   );
 }
 
-function GenerationEffectsSection({ theme }: GuideSectionProps) {
+function GenerationEffectsSection() {
+  const theme = useContext(GuideThemeContext);
   return (
     <Section id="sg-generation-effects" desc="生成思考球、对话框边框流光与金属按钮，复用画布中的真实组件。">
       <StyleGuideGenerationEffects theme={theme} />
@@ -1759,7 +1384,8 @@ function GenerationEffectsSection({ theme }: GuideSectionProps) {
   );
 }
 
-function MascotSection({ theme }: GuideSectionProps) {
+function MascotSection() {
+  const theme = useContext(GuideThemeContext);
   return (
     <Section id="sg-mascot" desc="预览真实吉祥物的状态、表情与身体动作，支持循环演示和不同尺寸查看。">
       <StyleGuideMascot theme={theme} />
@@ -1767,7 +1393,8 @@ function MascotSection({ theme }: GuideSectionProps) {
   );
 }
 
-type GuideSectionProps = { theme: 'dark' | 'light' };
+type GuideTheme = 'dark' | 'light';
+const GuideThemeContext = createContext<GuideTheme>('dark');
 
 interface GuideGroup {
   id: string;
@@ -1777,7 +1404,7 @@ interface GuideGroup {
     id: string;
     title: string;
     keywords: readonly string[];
-    component: ComponentType<GuideSectionProps>;
+    component: ComponentType;
   }[];
 }
 
@@ -1789,7 +1416,7 @@ export const STYLE_GUIDE_GROUPS = [
     sections: [
       { id: 'sg-colors', title: '颜色令牌', keywords: ['token', 'canvas', 'brand', '主题', '语义色', 'CSS 变量'], component: ColorsSection },
       { id: 'sg-typography', title: '排版', keywords: ['字体', '字号', '标题', '正文', 'ui-code', 'ui-kbd', 'ui-subtitle'], component: TypographySection },
-      { id: 'sg-layout', title: '尺寸与布局', keywords: ['间距', '内边距', '圆角', '高度', 'p-2', 'p-3', 'ui-row', 'ui-stack', 'ui-divider', '布局辅助'], component: LayoutSection },
+      { id: 'sg-layout', title: '尺寸与布局', keywords: ['间距', '内边距', '圆角', '高度', 'p-2', 'p-3', 'ui-row', 'ui-stack', 'ui-divider', '布局辅助', '动效', '时长', '控件状态', '输入错误', '窄容器', '禁用', '长名称'], component: LayoutSection },
     ],
   },
   {
@@ -1798,7 +1425,7 @@ export const STYLE_GUIDE_GROUPS = [
       { id: 'sg-buttons', title: '按钮', keywords: ['ui-btn', 'ui-icon-btn', 'PopupCloseButton', '关闭', '加载', '危险操作'], component: ButtonsSection },
       { id: 'sg-inputs', title: '文本输入', keywords: ['ui-input', 'ui-textarea', 'ui-field', 'ui-hint', 'ui-error', '输入框', '校验', '禁用'], component: InputsSection },
       { id: 'sg-number-inputs', title: '数字输入', keywords: ['NumberStepper', 'ui-stepper', '步进', '微调', '拖动', '单位', '精度'], component: NumberInputsSection },
-      { id: 'sg-selects', title: '下拉选择', keywords: ['Select', 'ui-select', '分组', '选项', '字段'], component: SelectsSection },
+      { id: 'sg-selects', title: '下拉选择', keywords: ['Liquid Glass', '液态玻璃', 'Select', 'ui-select', '分组', '选项', '字段'], component: SelectsSection },
       { id: 'sg-selection', title: '选择控件', keywords: ['ui-switch', 'ui-checkbox', 'ui-radio', 'ui-slider', 'ui-segmented', 'ui-segmented--brand', '开关', '复选', '单选', '滑块', '分段', '品牌色', '分辨率', '生成质量', '生成背景'], component: SelectionSection },
       { id: 'sg-dropzones', title: '文件上传', keywords: ['FileUploadButton', 'ui-file-upload', 'ui-dropzone', '上传区', '拖放', '文件选择'], component: DropzoneSection },
     ],
@@ -1846,7 +1473,12 @@ export const STYLE_GUIDE_GROUPS = [
 type GuideSectionId = typeof STYLE_GUIDE_GROUPS[number]['sections'][number]['id'];
 const GUIDE_SECTION_TITLES = new Map<string, string>(STYLE_GUIDE_GROUPS.flatMap((group) => group.sections.map(({ id, title }) => [id, title] as const)));
 
-export const StyleGuideContent = memo(function StyleGuideContent({ theme }: GuideSectionProps) {
+export function StyleGuideContent({ theme }: { theme: GuideTheme }) {
+  return <GuideThemeContext.Provider value={theme}><GuideSections /></GuideThemeContext.Provider>;
+}
+
+// 普通样例随 CSS 变量换色；只有需要显式主题的演示订阅上下文，切换时保留各分区的输入状态。
+const GuideSections = memo(function GuideSections() {
   return (
     <>
       <header className="mb-6 rounded-lg border border-canvas-border bg-canvas-surface p-3">
@@ -1854,7 +1486,7 @@ export const StyleGuideContent = memo(function StyleGuideContent({ theme }: Guid
         <p className="m-0 mt-1 text-xs leading-relaxed text-canvas-text-secondary">
           按职责查找控件，先看使用边界，再体验交互并复制用法。左侧支持搜索名称、组件名和类名。
           公用样式在 <code className="ui-code">src/styles/ui-kit.css</code>，
-          令牌默认值在 <code className="ui-code">src/styles/base.css</code>，配色跟随外观设置。
+          令牌默认值在 <code className="ui-code">src/styles/base.css</code>。标准深浅色预览只影响本窗口，沿用自定义颜色或图片时请检查文字对比度。
         </p>
       </header>
       {STYLE_GUIDE_GROUPS.map((group, index) => (
@@ -1868,7 +1500,7 @@ export const StyleGuideContent = memo(function StyleGuideContent({ theme }: Guid
             <p className="m-0 mt-1 text-xs leading-relaxed text-canvas-text-secondary">{group.description}</p>
           </header>
           <div className="space-y-6">
-            {group.sections.map(({ id, component: Component }) => <Component key={id} theme={theme} />)}
+            {group.sections.map(({ id, component: Component }) => <Component key={id} />)}
           </div>
         </section>
       ))}

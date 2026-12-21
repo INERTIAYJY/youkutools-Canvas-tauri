@@ -13,9 +13,6 @@ import {
   saveWorkflowToDb,
   getAllWorkflows,
   deleteWorkflowFromDb,
-  saveConfigToDb,
-  patchConfigToDb,
-  loadConfigFromDb,
   savePresetToDb,
   getAllPresets,
   deletePresetFromDb,
@@ -36,8 +33,9 @@ import {
   type CustomStyleRecord,
 } from './indexedDbService';
 import { exists, mkdir, writeFile } from '@tauri-apps/plugin-fs';
-import { invoke } from '@tauri-apps/api/core';
+import { writeNativeMedia } from './nativeMediaTransport';
 import type { BaseNodeData, ProjectSettings, ProjectTextFileReference } from '../types';
+import { isNativeCanvasId } from '../types/project';
 import { normalizeProjectTextFileReference } from '../utils/manuscriptFileReference';
 import {
   getAssetUrlFromPath,
@@ -53,20 +51,23 @@ import { scanDirectoryFiles } from './fs/assetLibrary';
 import { collectNodeFileReferences, recoverUndoTrashReferences, waitForPendingNodeFileDeletions } from './fs/trash';
 import { isPathInsideDir } from './fs/undoTrashJournal';
 import { getRelativeAssetPath, identifyAsset, resolveIndexedAssetPath } from './fs/assetIndex';
-import { createNativeMediaDisplayResolver, isNativeMediaResultArtifact, nativeMediaContentDigest, type NativeMediaDisplayResolver } from './nativeMediaDisplay';
+import { createNativeMediaDisplayResolver, isNativeMediaResultArtifact, isNativePlacedImageArtifact, nativeMediaContentDigest, nativeRootImageRenamePatch, type NativeMediaDisplayResolver } from './ai/nativeMedia/nativeMediaDisplay';
+import { isNativePlacedImagePath, isNativeNamedVideoPath, readNativeRootMediaProof } from './ai/nativeMedia/nativeMediaContentPath';
+import { getMediaGenerationCategory } from '../utils/nodeGeneration';
 import type { DramaAssetLibrary, DramaProp, DramaScene, DramaAssetReferenceImage } from '../types/dramaAssets';
 import { normalizeDramaAssetLibrary, normalizeDramaVisualAsset, syncDramaVisualAssetPrimary } from '../types/dramaAssets';
 import { normalizeEpisodeAssetRoster, type EpisodeAssetRoster } from '../types/episodeAssets';
-import { deleteProviderSecretIfUnchanged, hasPlaintextSecret, readProviderSecretFingerprint, restoreConfigSecrets, stripConfigSecrets } from './providerSecretService';
 import { enqueueConfigPersistence } from './configPersistenceQueue';
-import { applyConfigPatch, ConfigConflictError, configValuesEqual, configWithoutSecrets, createConfigPatch, type ConfigChange } from './configPatch';
-import { classifyStorageError, readStorageWithRetry, storageError } from './storageDiagnostics';
+import { readStorageWithRetry, storageError } from './storageDiagnostics';
 import { normalizeProjectSeriesInfo } from './indexedDb/projectSummary';
 import {
   decodeDataUrlBytesAsync,
   MEDIA_DATA_URL_BYTE_LIMITS,
   sha256BytesHex,
 } from './mediaDataUrl';
+
+export { ConfigCleanupError, loadConfig, loadConfigWithoutSecrets, loadConfigWithSecrets, saveConfig } from './storage/configStorage';
+export type { ConfigSaveOptions, LoadedConfig } from './storage/configStorage';
 
 interface PersistedNodeLike {
   data?: BaseNodeData;
@@ -81,6 +82,7 @@ interface AssetReferenceLike {
   filePath?: string;
   assetId?: string;
   relativePath?: string;
+  storageRootRef?: string;
   imageUrl?: string;
   videoUrl?: string;
   audioUrl?: string;
@@ -111,20 +113,82 @@ interface MaterializedInlineMedia {
 
 interface ProjectFileLookup {
   existsByPath: Map<string, Promise<boolean>>;
-  nativeMediaDisplay?: Promise<{ defaultRootRef: string; primaryRootRef: string; resolve: NativeMediaDisplayResolver }>;
+  nativeMediaDisplay?: Promise<{
+    defaultRootRef: string;
+    primaryRootRef: string;
+    resolve: NativeMediaDisplayResolver;
+    styleDirectory: () => Promise<string | undefined>;
+  }>;
 }
 
 function nativeMediaDisplayContext(projectId: string, lookup: ProjectFileLookup): NonNullable<ProjectFileLookup['nativeMediaDisplay']> {
   lookup.nativeMediaDisplay ??= (async () => {
     const owner = getNativeProjectOwner(projectId);
     if (!owner) throw new Error('原媒体作品归属不可用');
-    const { readNativeProjectSelection } = await import('./indexedDb/nativeProjectRepository');
+    const { readNativeProjectSelection, readNativeEpisodeContent } = await import('./indexedDb/nativeProjectRepository');
     const selection = await readNativeProjectSelection(owner, projectId);
     if (!selection?.canvas || selection.canvas.id !== projectId || selection.project.id !== owner) throw new Error('原媒体画布归属不可用');
+    const resolve = createNativeMediaDisplayResolver(selection.project);
     return { defaultRootRef: selection.canvas.storageRootRef, primaryRootRef: selection.project.storageRootRef,
-      resolve: createNativeMediaDisplayResolver(selection.project) };
+      resolve, styleDirectory: async () => {
+        const episode = selection.episode;
+        const policy = episode?.settingsPolicy;
+        const reference = policy?.mode === 'legacy-pinned' ? policy.snapshot.visualStyle?.styleReference
+          : policy?.overrides.visualStyle?.styleReference?.op === 'set' ? policy.overrides.visualStyle.styleReference.value : undefined;
+        if (!episode || !reference?.filePath) return undefined;
+        const body = await readNativeEpisodeContent(owner, episode.id);
+        if (!body) throw new Error('分集风格素材根不可用');
+        return resolve.directory(body.content.storageRootRef);
+      } };
   })();
   return lookup.nativeMediaDisplay;
+}
+
+const NODE_OVERLAY_FIELDS = [
+  ['mattingMask', 'mattingMaskRelativePath', 'mattingMaskStorageRootRef'],
+  ['annotation', 'annotationRelativePath', 'annotationStorageRootRef'],
+] as const;
+
+const NATIVE_SUBROOT_PATH = /^roots\/(r2-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\/(.+)$/i;
+
+function extractNativeSubrootPath(relativePath: string | undefined): { rootRef: string; relativePath: string } | null {
+  if (!relativePath) return null;
+  const match = NATIVE_SUBROOT_PATH.exec(relativePath.replace(/\\/g, '/'));
+  if (!match) return null;
+  return { rootRef: match[1].toLowerCase(), relativePath: match[2] };
+}
+
+function localPathFromMediaValue(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !value) return undefined;
+  const decoded = localMediaUrlToPath(value);
+  if (decoded) return stripVerbatimPrefix(decoded);
+  if (/^(?:[a-z]:[\\/]|\\\\|\/)/i.test(value)) return stripVerbatimPrefix(value);
+  return undefined;
+}
+
+function hasCanvasMedia(data: BaseNodeData): boolean {
+  return Boolean(data.storageRootRef || data.relativePath || data.filePath
+    || data.mattingMaskRelativePath || data.annotationRelativePath
+    || data.mattingMaskStorageRootRef || data.annotationStorageRootRef
+    || NODE_MEDIA_URL_KEYS.some((key) => localPathFromMediaValue(data[key]))
+    || data.storyboardOverrides?.length || data.shotlistRows?.length || data.videoReferences?.length
+    || data.runninghubOutputs?.length || data.workflowApiOutputs?.length
+    || data.directorCaptureUrls?.length || data.directorCaptureRelativePaths?.length);
+}
+
+function canvasReferenceDisplay(projectId: string, data: BaseNodeData, lookup: ProjectFileLookup) {
+  return isNativeCanvasId(projectId) && getNativeProjectOwner(projectId) && hasCanvasMedia(data)
+    ? nativeMediaDisplayContext(projectId, lookup) : undefined;
+}
+
+function readAssetRootRef(rootRef: unknown): string | undefined {
+  if (rootRef !== undefined && typeof rootRef !== 'string') throw new Error('原媒体根身份无效');
+  return rootRef;
+}
+
+async function styleReferenceDirectory(projectId: string, directory: string, lookup: ProjectFileLookup): Promise<string> {
+  if (!isNativeCanvasId(projectId) || !getNativeProjectOwner(projectId)) return directory;
+  return await (await nativeMediaDisplayContext(projectId, lookup)).styleDirectory() ?? directory;
 }
 
 interface MediaSerializationContext extends ProjectFileLookup {
@@ -132,6 +196,7 @@ interface MediaSerializationContext extends ProjectFileLookup {
   projectDir: string;
   cache: Map<string, Promise<MaterializedInlineMedia>>;
   directoryReady?: Promise<void>;
+  allowUnindexedProjectPath?: boolean;
 }
 
 /** 只在当前项目的一次保存/加载内复用；不缓存授权，也不跨操作保留文件状态。 */
@@ -233,9 +298,7 @@ async function persistTransientMedia(
     const owner = getNativeProjectOwner(context.projectId);
     if (owner) {
       const mimeType = getMimeType(inlineMediaExtension(source, kind).slice(1));
-      const reference = await invoke<{ relativePath: string; sha256: string; bytes: number; mimeType: string }>(
-        'write_native_project_media', { projectId: owner, mimeType, data: Array.from(bytes) },
-      );
+      const reference = await writeNativeMedia(owner, mimeType, bytes);
       if (reference.sha256 !== digest || reference.bytes !== bytes.byteLength || reference.mimeType !== mimeType
         || reference.relativePath !== `media/${digest}${inlineMediaExtension(source, kind)}`) {
         throw new Error('新项目素材写入回执不匹配');
@@ -307,51 +370,87 @@ async function serializeAssetReference<T extends AssetReferenceLike>(
   context: MediaSerializationContext,
 ): Promise<T> {
   const { projectId, projectDir } = context;
+  const native = Boolean(getNativeProjectOwner(projectId));
+  const normalizedDir = stripVerbatimPrefix(projectDir).replace(/\\/g, '/').replace(/\/+$/, '');
+  const existingPortableRelative = native && typeof data.relativePath === 'string'
+    && nativePortablePath(data.relativePath.replace(/\\/g, '/'))
+    && !/^roots(?:\/|$)/i.test(data.relativePath)
+    ? data.relativePath.replace(/\\/g, '/') : undefined;
   // 参考角色/参考帧的旧记录只有 URL；同样收敛为本地身份，避免目录变化后仍读取旧地址。
-  let filePath = data.filePath ?? assetUrlToPath(data.imageUrl || data.videoUrl || data.audioUrl || data.url);
+  const extractedUrlPath = ASSET_REFERENCE_URL_KEYS.map((key) => localPathFromMediaValue(data[key])).find(Boolean);
+  let filePath = data.filePath ?? extractedUrlPath;
   if (!filePath) return data;
   let normalizedPath = stripVerbatimPrefix(filePath).replace(/\\/g, '/');
-  const normalizedDir = stripVerbatimPrefix(projectDir).replace(/\\/g, '/').replace(/\/+$/, '');
   let projectRelativePath = getRelativeAssetPath(normalizedPath, normalizedDir);
+  if (native && projectRelativePath && /^roots(?:\/|$)/i.test(projectRelativePath)) {
+    projectRelativePath = undefined;
+  }
   // POSIX 路径保留大小写；和资产索引共用归属判断，避免把另一个目录当成本项目。
-  if (getNativeProjectOwner(projectId) && projectRelativePath && !nativePortablePath(projectRelativePath)) {
+  if (native && projectRelativePath && !nativePortablePath(projectRelativePath)) {
     throw new Error('项目素材路径无效');
   }
   if (!projectRelativePath) {
-    if (!getNativeProjectOwner(projectId)) return data;
+    if (!native) return data;
+    // 已有本根便携相对路径但旧机绝对路径不存在时，收敛回已落盘相对路径，避免把缺失旧路径当成外部新文件。
+    if (existingPortableRelative && !await projectFileExists(normalizedPath, context).catch(() => false)) {
+      const retained: T = { ...data, relativePath: existingPortableRelative };
+      delete (retained as AssetReferenceLike).filePath;
+      for (const key of ASSET_REFERENCE_URL_KEYS) {
+        if (localPathFromMediaValue(retained[key])) (retained as AssetReferenceLike)[key] = existingPortableRelative;
+      }
+      return retained;
+    }
     // 外部选中的文件先复制入作品根，不能把原路径写进新模型或改变原资产索引。
-    const copied = await (await import('./fileService')).copyFileToProjectData(filePath, projectId, { throwOnError: true, redactErrors: true });
+    const copied = await (await import('./fileService')).copyFileToProjectData(filePath, projectId, {
+      throwOnError: true, redactErrors: true, reuseExistingProjectFile: true, deduplicateByContent: true,
+    });
     if (!copied) throw new Error('无法将外部素材复制到新项目');
     const updated = { ...data, filePath: copied.filePath, assetId: undefined, relativePath: undefined };
     for (const key of ASSET_REFERENCE_URL_KEYS) {
-      const path = assetUrlToPath(updated[key]);
+      const path = localPathFromMediaValue(updated[key]);
       if (path && projectFileLookupKey(path) === projectFileLookupKey(filePath)) (updated as AssetReferenceLike)[key] = copied.assetUrl;
     }
     const mediaFields = updated as unknown as Record<string, unknown>;
     for (const key of NODE_MEDIA_URL_KEYS) {
       const value = mediaFields[key];
-      const path = typeof value === 'string' ? assetUrlToPath(value) : undefined;
+      const path = localPathFromMediaValue(value);
       if (path && projectFileLookupKey(path) === projectFileLookupKey(filePath)) mediaFields[key] = copied.assetUrl;
     }
     data = updated;
     filePath = copied.filePath;
     normalizedPath = stripVerbatimPrefix(filePath).replace(/\\/g, '/');
     projectRelativePath = getRelativeAssetPath(normalizedPath, normalizedDir);
-    if (!projectRelativePath || !nativePortablePath(projectRelativePath)) throw new Error('复制的素材不属于新项目');
+    if (!projectRelativePath || !nativePortablePath(projectRelativePath) || /^roots(?:\/|$)/i.test(projectRelativePath)) {
+      throw new Error('复制的素材不属于新项目');
+    }
   }
-  if (!await projectFileExists(normalizedPath, context).catch(() => false)) return data;
   const stripNativeUrls = (value: T): T => {
-    if (!getNativeProjectOwner(projectId)) return value;
+    if (!native) return value;
     const result = { ...value };
+    const targetRelative = result.relativePath?.replace(/\\/g, '/');
     for (const key of ASSET_REFERENCE_URL_KEYS) {
       const url = result[key];
-      const path = assetUrlToPath(url);
-      if (path && projectFileLookupKey(path) === projectFileLookupKey(normalizedPath) && result.relativePath) {
-        (result as AssetReferenceLike)[key] = result.relativePath;
+      const path = localPathFromMediaValue(url);
+      if (!path || !targetRelative) continue;
+      if (projectFileLookupKey(path) === projectFileLookupKey(normalizedPath)) {
+        (result as AssetReferenceLike)[key] = targetRelative;
+      } else {
+        const otherRelative = getRelativeAssetPath(path.replace(/\\/g, '/'), normalizedDir);
+        (result as AssetReferenceLike)[key] = otherRelative && nativePortablePath(otherRelative) && !/^roots(?:\/|$)/i.test(otherRelative)
+          ? otherRelative : targetRelative;
       }
     }
     return result;
   };
+  if (!await projectFileExists(normalizedPath, context).catch(() => false)) {
+    // 已有合法便携相对路径的存量/导入引用在磁盘文件暂缺时仍剥离内存态路径，不让单个缺失文件阻断整项目保存。
+    if (native && existingPortableRelative && projectRelativePath === existingPortableRelative) {
+      const retained: T = { ...data, relativePath: existingPortableRelative };
+      delete (retained as AssetReferenceLike).filePath;
+      return stripNativeUrls(retained);
+    }
+    return data;
+  }
 
   // ponytail: 文件仍停在记录的相对路径上时直接沿用旧身份，省掉每次自动保存对每个节点的
   // stat + 索引读写；代价是索引里的 size/mtime 不会被保存刷新（加载扫描和资产库列举会刷）。
@@ -362,16 +461,27 @@ async function serializeAssetReference<T extends AssetReferenceLike>(
     return stripNativeUrls(reused);
   }
 
-  // 文件可能已被外部删除/移动：identifyAsset 会 stat 失败抛错，
-  // 不拦住的话整个项目保存都会失败（下次加载再按 assetId 重新识别）
   const identity = await identifyAsset(normalizedPath, {
     assetId: data.assetId,
     rootPath: normalizedDir,
     projectId,
     source: 'project',
   }).catch(() => null);
-  if (!identity) return data;
-  const serialized: T = { ...data, assetId: identity.assetId, relativePath: identity.relativePath };
+  // 普通项目引用可以凭相对路径重开。索引失败后重新确认文件仍在。
+  if (!identity && (!context.allowUnindexedProjectPath || !native
+    || !await exists(normalizedPath).catch(() => false))) {
+    if (native && context.allowUnindexedProjectPath && existingPortableRelative && projectRelativePath === existingPortableRelative) {
+      const retained: T = { ...data, relativePath: existingPortableRelative };
+      delete (retained as AssetReferenceLike).filePath;
+      return stripNativeUrls(retained);
+    }
+    return data;
+  }
+  const serialized: T = {
+    ...data,
+    assetId: identity?.assetId,
+    relativePath: identity ? identity.relativePath : projectRelativePath,
+  };
   delete (serialized as AssetReferenceLike).filePath;
   return stripNativeUrls(serialized);
 }
@@ -420,6 +530,38 @@ async function serializeProjectNodes(
   return mapWithConcurrency(nodes as PersistedNodeLike[], concurrency, async (node) => {
     if (!node.data) return node;
     let nodeData = node.data;
+    const canvasDisplay = await canvasReferenceDisplay(context.projectId, nodeData, context);
+    const sourceRoot = canvasDisplay ? readAssetRootRef(nodeData.storageRootRef) ?? canvasDisplay.defaultRootRef : undefined;
+    const directoryFor = (rootRef: string | undefined) => canvasDisplay && rootRef !== undefined && rootRef !== canvasDisplay.primaryRootRef
+      ? canvasDisplay.resolve.directory(rootRef) : context.projectDir;
+    const serializeReference = async <T extends AssetReferenceLike>(reference: T, parentRoot: string | undefined) => {
+      let rootRef = canvasDisplay ? readAssetRootRef(reference.storageRootRef) ?? sourceRoot : undefined;
+      let directory = await directoryFor(rootRef);
+      const filePath = reference.filePath ?? assetUrlToPath(reference.imageUrl || reference.videoUrl || reference.audioUrl || reference.url);
+      if (canvasDisplay && filePath && !reference.storageRootRef) {
+        const child = extractNativeSubrootPath(getRelativeAssetPath(filePath, context.projectDir));
+        if (child) {
+          directory = await canvasDisplay.resolve.directory(child.rootRef);
+          if (getRelativeAssetPath(filePath, directory) !== child.relativePath) throw new Error('素材路径与已登记子根不一致');
+          rootRef = child.rootRef;
+        }
+      }
+      if (canvasDisplay && directory !== context.projectDir && filePath && getRelativeAssetPath(filePath, directory) === undefined) {
+        // 新上传写入作品主根；已有根内相对引用不得改绑到主根中的同名文件。
+        const primaryRelative = getRelativeAssetPath(filePath, context.projectDir);
+        if (!reference.relativePath || (primaryRelative && primaryRelative !== reference.relativePath)) {
+          rootRef = canvasDisplay.primaryRootRef;
+          directory = context.projectDir;
+        } else {
+          throw new Error('素材路径与原画布素材根不一致');
+        }
+      }
+      const stored = await serializeAssetReference(reference, { ...context, projectDir: directory });
+      return canvasDisplay && stored.relativePath && rootRef !== parentRoot
+        ? { ...stored, storageRootRef: rootRef } : stored;
+    };
+    const serializeNested = async <T extends AssetReferenceLike>(reference: T, parentRoot: string | undefined) =>
+      serializeReference(await materializeAssetReference(reference, context), parentRoot);
     const missingFields = nodeData.__nativeUnavailableMediaFields;
     if (getNativeProjectOwner(context.projectId) && typeof nodeData.relativePath === 'string'
       && Array.isArray(missingFields)) {
@@ -436,10 +578,14 @@ async function serializeProjectNodes(
       NODE_PRIMARY_MEDIA_KEYS,
     );
     let nativeResultDirectory: string | undefined;
-    if (getNativeProjectOwner(context.projectId) && isNativeMediaResultArtifact(data.artifactId) && nativeMediaContentDigest(data.relativePath)) {
+    const category = getMediaGenerationCategory(data.type);
+    const namedRootFile = category === 'image' ? readNativeRootMediaProof(data.nativeRootImage)
+      : category === 'video' ? readNativeRootMediaProof(data.nativeRootVideo) : undefined;
+    const namedOwner = category === 'image' ? isNativePlacedImageArtifact(data.artifactId) : isNativeMediaResultArtifact(data.artifactId);
+    if (getNativeProjectOwner(context.projectId) && (isNativeMediaResultArtifact(data.artifactId) && nativeMediaContentDigest(data.relativePath)
+      || namedOwner && namedRootFile && data.relativePath)) {
       const display = await nativeMediaDisplayContext(context.projectId, context);
-      if (data.storageRootRef !== undefined && typeof data.storageRootRef !== 'string') throw new Error('原媒体根身份无效');
-      const directory = await display.resolve.directory(data.storageRootRef ?? display.defaultRootRef);
+      const directory = await display.resolve.directory(readAssetRootRef(data.storageRootRef) ?? display.defaultRootRef);
       const expected = joinPath(directory, data.relativePath!);
       const actual = data.filePath ?? assetUrlToPath(data.imageUrl || data.videoUrl || data.audioUrl);
       if (!actual || projectFileLookupKey(actual) === projectFileLookupKey(expected)) {
@@ -447,18 +593,106 @@ async function serializeProjectNodes(
         nativeResultDirectory = directory; data = { ...data }; delete data.filePath;
       }
     }
-    if (!nativeResultDirectory) data = await serializeAssetReference(data, context);
+    if (!nativeResultDirectory) data = await serializeReference(data, canvasDisplay?.defaultRootRef);
+    const targetRoot = canvasDisplay ? readAssetRootRef(data.storageRootRef) ?? sourceRoot : undefined;
     if (getNativeProjectOwner(context.projectId) && data.relativePath) {
-      const expectedPath = joinPath(nativeResultDirectory ?? context.projectDir, data.relativePath);
+      const targetDir = nativeResultDirectory ?? await directoryFor(targetRoot);
+      const expectedPath = joinPath(targetDir, data.relativePath);
       for (const key of NODE_MEDIA_URL_KEYS) {
+        if (key === 'mattingMask' || key === 'annotation') continue;
         const value = data[key];
-        const path = typeof value === 'string' ? assetUrlToPath(value) : undefined;
-        if (path && projectFileLookupKey(path) === projectFileLookupKey(expectedPath)) data = { ...data, [key]: data.relativePath };
+        const path = localPathFromMediaValue(value);
+        if (!path) continue;
+        if (projectFileLookupKey(path) === projectFileLookupKey(expectedPath)) {
+          data = { ...data, [key]: data.relativePath };
+        } else {
+          const otherRelative = getRelativeAssetPath(path.replace(/\\/g, '/'), targetDir);
+          if (otherRelative && nativePortablePath(otherRelative) && !/^roots(?:\/|$)/i.test(otherRelative)) {
+            data = { ...data, [key]: otherRelative };
+          } else if (key === 'thumbnailUrl' || key === 'sourceUrl') {
+            data = { ...data };
+            delete data[key];
+          } else {
+            data = { ...data, [key]: data.relativePath };
+          }
+        }
+      }
+    }
+    if (getNativeProjectOwner(context.projectId)) {
+      const nodeRoot = targetRoot ?? canvasDisplay?.defaultRootRef;
+      const overlayDisplay = canvasDisplay ?? (isNativeCanvasId(context.projectId)
+        && NODE_OVERLAY_FIELDS.some(([field, relativeField]) => Boolean(data[field] || data[relativeField]))
+        ? await nativeMediaDisplayContext(context.projectId, context).catch(() => undefined) : undefined);
+      const resolveOverlayDirectory = (rootRef: string | undefined) => overlayDisplay && rootRef !== undefined && rootRef !== overlayDisplay.primaryRootRef
+        ? overlayDisplay.resolve.directory(rootRef) : Promise.resolve(context.projectDir);
+      for (const [field, relativeField, rootField] of NODE_OVERLAY_FIELDS) {
+        const value = data[field];
+        if (!value) {
+          if (data[relativeField] !== undefined || data[rootField] !== undefined) {
+            data = { ...data };
+            delete data[relativeField];
+            delete data[rootField];
+          }
+          continue;
+        }
+        const overlayPath = localPathFromMediaValue(value);
+        if (!overlayPath) continue;
+        const normalizedOverlay = overlayPath.replace(/\\/g, '/');
+        const candidateRoots = [...new Set([
+          readAssetRootRef(data[rootField]),
+          nodeRoot,
+          overlayDisplay?.primaryRootRef,
+        ])];
+        let matchedRoot: string | undefined;
+        let matchedRelative: string | undefined;
+        for (const candidateRoot of candidateRoots) {
+          const dir = await resolveOverlayDirectory(candidateRoot);
+          const rel = getRelativeAssetPath(normalizedOverlay, dir);
+          if (rel && nativePortablePath(rel) && !(dir === context.projectDir && /^roots(?:\/|$)/i.test(rel))) {
+            matchedRoot = candidateRoot;
+            matchedRelative = rel;
+            break;
+          }
+        }
+        if (!matchedRelative && overlayDisplay) {
+          const nested = extractNativeSubrootPath(getRelativeAssetPath(normalizedOverlay, context.projectDir));
+          if (nested && nativePortablePath(nested.relativePath)) {
+            const subDir = await overlayDisplay.resolve.directory(nested.rootRef).catch(() => undefined);
+            if (subDir && getRelativeAssetPath(normalizedOverlay, subDir) === nested.relativePath) {
+              matchedRoot = nested.rootRef;
+              matchedRelative = nested.relativePath;
+            }
+          }
+        }
+        if (!matchedRelative) {
+          const existingRelative = typeof data[relativeField] === 'string' && nativePortablePath(data[relativeField])
+            && !/^roots(?:\/|$)/i.test(data[relativeField]) ? data[relativeField] : undefined;
+          if (existingRelative && !await projectFileExists(normalizedOverlay, context).catch(() => false)) {
+            data = { ...data, [field]: existingRelative, [relativeField]: existingRelative };
+            continue;
+          }
+          const copied = await (await import('./fileService')).copyFileToProjectData(overlayPath, context.projectId, {
+            throwOnError: true, redactErrors: true, reuseExistingProjectFile: true, deduplicateByContent: true,
+          });
+          if (!copied) throw new Error('无法将遮罩或标注素材复制到新项目');
+          const copiedRel = getRelativeAssetPath(stripVerbatimPrefix(copied.filePath).replace(/\\/g, '/'), context.projectDir);
+          if (!copiedRel || !nativePortablePath(copiedRel) || /^roots(?:\/|$)/i.test(copiedRel)) {
+            throw new Error('复制的遮罩或标注素材不属于新项目');
+          }
+          matchedRoot = overlayDisplay?.primaryRootRef;
+          matchedRelative = copiedRel;
+        }
+        data = { ...data, [field]: matchedRelative, [relativeField]: matchedRelative };
+        if (overlayDisplay && matchedRoot && matchedRoot !== (nodeRoot ?? overlayDisplay.defaultRootRef)) {
+          data = { ...data, [rootField]: matchedRoot };
+        } else if (data[rootField] !== undefined) {
+          delete data[rootField];
+        }
       }
     }
     if (data.outpaintInput) {
       const native = Boolean(getNativeProjectOwner(context.projectId));
-      let inputContext = context;
+      const inputContext = { ...context, allowUnindexedProjectPath: false };
       let storageRootRef = data.outpaintInput.storageRootRef;
       if (native) {
         const display = await nativeMediaDisplayContext(context.projectId, context);
@@ -466,7 +700,7 @@ async function serializeProjectNodes(
         if (isTransientMediaValue(data.outpaintInput.url) && storageRootRef !== display.primaryRootRef) {
           throw new Error('新扩图垫图必须保存至作品主素材根');
         }
-        inputContext = { ...context, projectDir: await display.resolve.directory(storageRootRef) };
+        inputContext.projectDir = await display.resolve.directory(storageRootRef);
       }
       const input = await serializeAssetReference(await materializeAssetReference(data.outpaintInput, inputContext), inputContext);
       if (native && (!input.relativePath || !nativePortablePath(input.relativePath)
@@ -476,39 +710,28 @@ async function serializeProjectNodes(
       data = { ...data, outpaintInput: { ...input, ...(native ? { storageRootRef } : {}) } };
     }
     if (Array.isArray(data.storyboardOverrides)) {
-      const storyboardOverrides = await mapWithConcurrency(data.storyboardOverrides, 4, async (override) => {
-        if (!override) return null;
-        const materialized = await materializeAssetReference(override, context);
-        return serializeAssetReference(materialized, context);
-      });
+      const storyboardOverrides = await mapWithConcurrency(data.storyboardOverrides, 4,
+        async (override) => override ? serializeNested(override, targetRoot) : null);
       data = { ...data, storyboardOverrides };
     }
     if (Array.isArray(data.shotlistRows)) {
       const shotlistRows = await mapWithConcurrency(data.shotlistRows, 4, async (row) => {
         if (!row.frame && !row.video) return row;
-        const frame = row.frame
-          ? await serializeAssetReference(await materializeAssetReference(row.frame, context), context)
-          : row.frame;
-        const video = row.video
-          ? await serializeAssetReference(await materializeAssetReference(row.video, context), context)
-          : row.video;
+        const frame = row.frame ? await serializeNested(row.frame, targetRoot) : row.frame;
+        const video = row.video ? await serializeNested(row.video, targetRoot) : row.video;
         return { ...row, frame, video };
       });
       data = { ...data, shotlistRows };
     }
     if (Array.isArray(data.videoReferences)) {
-      const videoReferences = await mapWithConcurrency(data.videoReferences, 4, async (reference) => {
-        const materialized = await materializeAssetReference(reference, context);
-        return serializeAssetReference(materialized, context);
-      });
+      const videoReferences = await mapWithConcurrency(data.videoReferences, 4,
+        (reference) => serializeNested(reference, targetRoot));
       data = { ...data, videoReferences };
     }
     for (const field of ['runninghubOutputs', 'workflowApiOutputs'] as const) {
       const outputs = data[field];
       if (Array.isArray(outputs)) {
-        data = { ...data, [field]: await mapWithConcurrency(outputs, 4, async (output) => (
-          serializeAssetReference(await materializeAssetReference(output, context), context)
-        )) };
+        data = { ...data, [field]: await mapWithConcurrency(outputs, 4, (output) => serializeNested(output, targetRoot)) };
       }
     }
     if (Array.isArray(data.directorCaptureUrls)) {
@@ -516,21 +739,29 @@ async function serializeProjectNodes(
         ? data.directorCaptureFilePaths as string[]
         : [];
       const captures = await mapWithConcurrency(data.directorCaptureUrls, 2, async (url, index) => {
-        if (!isTransientMediaValue(url)) return { url, filePath: existingPaths[index] };
+        if (!isTransientMediaValue(url)) return { url, filePath: existingPaths[index] || assetUrlToPath(url) };
         const persisted = await persistTransientMedia(url, context, 'image');
         return { url: persisted.assetUrl, filePath: persisted.filePath };
       });
       data = {
         ...data,
         directorCaptureUrls: captures.map((capture) => capture.url),
-        directorCaptureFilePaths: captures.map((capture) => capture.filePath),
+        directorCaptureFilePaths: captures.map((capture) => capture.filePath ?? ''),
       };
-      if (getNativeProjectOwner(context.projectId) && captures.some((capture) => capture.filePath)) {
-        const relativePaths = await Promise.all(captures.map(async (capture) => {
-          const relative = capture.filePath && getRelativeAssetPath(capture.filePath, context.projectDir);
-          if (!relative || !await projectFileExists(capture.filePath!, context)) throw new Error('导演台素材不属于当前项目');
-          return relative;
-        }));
+      const previous = data.directorCaptureRelativePaths;
+      if (getNativeProjectOwner(context.projectId) && (captures.some((capture) => capture.filePath)
+        || (previous?.length === captures.length && captures.some((capture) => !capture.url)))) {
+        const directory = await directoryFor(targetRoot);
+        const matchesPrevious = previous?.length === captures.length && captures.every(({ filePath }, index) =>
+          !filePath || getRelativeAssetPath(filePath, directory) === previous[index]);
+        const relativePaths = await mapWithConcurrency(captures, 2, async ({ filePath, url }, index) => {
+          const relative = filePath && getRelativeAssetPath(filePath, directory);
+          if (relative && nativePortablePath(relative) && await projectFileExists(filePath!, context)) return relative;
+          // 只有重开时保留的原位置可以继续引用暂缺截图，且不能把未保存的新图当成旧位置。
+          const retained = !filePath && !url && matchesPrevious ? previous?.[index] : undefined;
+          if (retained && nativePortablePath(retained)) return retained;
+          throw new Error('导演台素材不属于当前项目');
+        });
         data = { ...data, directorCaptureRelativePaths: relativePaths, directorCaptureFilePaths: undefined,
           directorCaptureUrls: relativePaths };
       }
@@ -565,18 +796,21 @@ async function serializeProjectSettings(
   const relativePath = native && reference.filePath && !/^(?:[a-z]:[\\/]|[\\/])/i.test(reference.filePath)
     ? reference.filePath : undefined;
   if (relativePath && !nativePortablePath(relativePath)) throw new Error('风格参考图路径无效');
+  const projectDir = reference.filePath ? await styleReferenceDirectory(context.projectId, context.projectDir, context) : context.projectDir;
+  if (projectDir !== context.projectDir && reference.filePath && !relativePath
+    && !getRelativeAssetPath(reference.filePath, projectDir)) throw new Error('风格参考图不属于分集素材根');
   const materialized = await materializeAssetReference(relativePath
-    ? { ...reference, filePath: joinPath(context.projectDir, relativePath) } : reference, context);
+    ? { ...reference, filePath: joinPath(projectDir, relativePath) } : reference, context);
   const styleReference = await serializeAssetReference(
     materialized,
-    context,
+    { ...context, projectDir },
   );
   if (native) {
     const serialized = styleReference as typeof styleReference & { relativePath?: string };
     const portable = serialized.relativePath ?? relativePath;
     if (reference.filePath && !portable) throw new Error('风格参考图未能保存到新项目');
     return { ...settings, visualStyle: { ...settings.visualStyle, styleReference: {
-      ...(portable ? { filePath: portable, imageUrl: portable } : { imageUrl: serialized.imageUrl }),
+      ...(portable ? { filePath: portable, imageUrl: serialized.imageUrl ? portable : undefined } : { imageUrl: serialized.imageUrl }),
       fileName: serialized.fileName, enabled: serialized.enabled,
     } } };
   }
@@ -630,10 +864,10 @@ async function restoreAssetReference<T extends AssetReferenceLike>(
   // 保存成功的记录不会留 filePath；还留着说明上次保存没能收敛身份，此时 filePath 指的才是最后
   // 一次生成的文件，relativePath 还停在上一张图上。项目目录被移动/复制时 storedPath 不在本项目
   // 目录内，仍旧让 relativePath 先来。
+  const native = Boolean(getNativeProjectOwner(projectId));
   const asKey = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-  const insideProject = (path: string | undefined) => (
-    Boolean(path && asKey(path).startsWith(`${asKey(projectDir)}/`))
-  );
+  const insideProject = (path: string | undefined) => Boolean(path && (native
+    ? getRelativeAssetPath(path, projectDir) : asKey(path).startsWith(`${asKey(projectDir)}/`)));
   const storedInsideProject = insideProject(storedPath);
   // 目录被移动/复制时，storedPath 与 displayedPath 指的都是原目录，只能让 relativePath 先来
   const candidates = storedInsideProject
@@ -643,6 +877,7 @@ async function restoreAssetReference<T extends AssetReferenceLike>(
       : [relativeCandidate, storedPath];
   let filePath: string | undefined;
   for (const candidate of candidates) {
+    if (native && !insideProject(candidate)) continue;
     if (candidate && await projectFileExists(candidate, lookup).catch(() => false)) {
       filePath = candidate;
       break;
@@ -824,9 +1059,10 @@ async function recoverVideoReferenceIdentities(
   });
 }
 
-function hasUnresolvedAsset(node: PersistedNodeLike): boolean {
+function hasUnresolvedAsset(node: PersistedNodeLike, native: boolean): boolean {
   return nodeAssetReferences(node).some((reference) => (
-    Boolean(reference && !reference.filePath && (reference.assetId || reference.relativePath))
+    Boolean(reference && !(native && reference === node.data && node.data?.nativeRootImage !== undefined
+      && isNativePlacedImagePath(reference.relativePath)) && !reference.filePath && (reference.assetId || reference.relativePath))
   ));
 }
 
@@ -837,38 +1073,98 @@ async function restoreProjectNodes(nodes: unknown, projectId: string, lookup: Pr
 
   const restoreNode = async (node: PersistedNodeLike) => {
     if (!node.data) return node;
+    const canvasDisplay = await canvasReferenceDisplay(projectId, node.data, lookup)?.catch(() => null);
+    const restoreReference = async <T extends AssetReferenceLike>(reference: T, key?: AssetReferenceUrlKey): Promise<T> => {
+      try {
+        if (canvasDisplay === null) throw new Error('画布素材根不可用');
+        const rootRef = canvasDisplay
+          ? readAssetRootRef(reference.storageRootRef) ?? readAssetRootRef(node.data?.storageRootRef) ?? canvasDisplay.defaultRootRef
+          : undefined;
+        const directory = canvasDisplay && rootRef !== undefined && rootRef !== canvasDisplay.primaryRootRef
+          ? await canvasDisplay.resolve.directory(rootRef) : projectDir;
+        return restoreAssetReferenceSafely(reference, projectId, directory, lookup, key);
+      } catch {
+        const unavailable = { ...reference, filePath: undefined };
+        for (const mediaKey of ASSET_REFERENCE_URL_KEYS) {
+          if (unavailable[mediaKey] === reference.relativePath || assetUrlToPath(unavailable[mediaKey])) unavailable[mediaKey] = undefined;
+        }
+        return unavailable;
+      }
+    };
     const type = node.type ?? node.data.type;
     const projection = ['ai-image', 'source-image', 'ai-animation', 'ai-panorama', 'ai-storyboard'].includes(String(type))
       ? 'imageUrl' : ['ai-video', 'source-video'].includes(String(type)) ? 'videoUrl'
         : ['ai-audio', 'source-audio'].includes(String(type)) ? 'audioUrl' : undefined;
     const owner = getNativeProjectOwner(projectId), digest = nativeMediaContentDigest(node.data.relativePath);
+    const namedValue = projection === 'imageUrl' ? node.data.nativeRootImage
+      : projection === 'videoUrl' ? node.data.nativeRootVideo : undefined;
+    const hasNamed = namedValue !== undefined;
+    const named = readNativeRootMediaProof(namedValue);
     let data: BaseNodeData;
-    if (owner && digest && isNativeMediaResultArtifact(node.data.artifactId) && projection) {
+    if (owner && projection && (hasNamed || digest && isNativeMediaResultArtifact(node.data.artifactId))) {
       try {
+        if (hasNamed && (!named || !(projection === 'imageUrl'
+          ? isNativePlacedImageArtifact(node.data.artifactId) : isNativeMediaResultArtifact(node.data.artifactId)))) throw new Error('项目根目录媒体缺少有效的摘要证明');
         const display = await nativeMediaDisplayContext(projectId, lookup);
-        if (node.data.storageRootRef !== undefined && typeof node.data.storageRootRef !== 'string') throw new Error('原媒体根身份无效');
-        const rootRef = node.data.storageRootRef ?? display.defaultRootRef;
-        const resolved = await display.resolve(rootRef, { relativePath: node.data.relativePath!, sha256: digest });
-        data = { ...node.data, [projection]: resolved.url, output: resolved.url, sourceUrl: resolved.url,
-          ...(projection !== 'audioUrl' ? { thumbnailUrl: resolved.url } : {}), filePath: resolved.filePath };
+        const rootRef = readAssetRootRef(node.data.storageRootRef) ?? display.defaultRootRef;
+        const relativePath = node.data.relativePath!;
+        const storage = projection === 'imageUrl' && isNativePlacedImagePath(relativePath) ? 'project-root-image-v1'
+          : projection === 'videoUrl' && isNativeNamedVideoPath(relativePath) ? 'project-root-video-v1' : undefined;
+        let resolved;
+        if (!named) resolved = await display.resolve(rootRef, { relativePath, sha256: digest! });
+        else if (storage === 'project-root-image-v1') resolved = await display.resolve.rootImage(rootRef, { relativePath, ...(isNativePlacedImageArtifact(node.data.artifactId) ? { artifactId: node.data.artifactId } : {}), ...named });
+        else if (storage) resolved = await display.resolve(rootRef, { relativePath, ...named, storage });
+        else resolved = await display.resolve.archive(rootRef, { relativePath, ...named });
+        data = storage === 'project-root-image-v1'
+          ? { ...node.data, ...nativeRootImageRenamePatch(node.data, resolved) }
+          : { ...node.data, [projection]: resolved.url, output: resolved.url, sourceUrl: resolved.url,
+            ...(projection !== 'audioUrl' ? { thumbnailUrl: resolved.url } : {}), filePath: resolved.filePath };
         delete data.__nativeUnavailableMediaFields;
       } catch {
         // 摘要文件缺失/根归属不符时只保留原身份；不能借索引或另一根的同名文件冒充。
         data = { ...node.data, [projection]: undefined, output: undefined, sourceUrl: undefined, thumbnailUrl: undefined,
           filePath: undefined, __nativeUnavailableMediaFields: [projection, 'output', 'sourceUrl', 'thumbnailUrl'] };
       }
-    } else data = await restoreAssetReferenceSafely(node.data, projectId, projectDir, lookup, projection);
+    } else data = await restoreReference(node.data, projection);
     if (getNativeProjectOwner(projectId) && data.relativePath && !data.filePath) {
-      const missing = NODE_MEDIA_URL_KEYS.filter((key) => data[key] === data.relativePath);
+      const missing = NODE_MEDIA_URL_KEYS.filter((key) => data[key] === data.relativePath || node.data?.[key] === data.relativePath);
       if (missing.length) {
-        data = { ...data, __nativeUnavailableMediaFields: missing };
+        const previous = data.__nativeUnavailableMediaFields;
+        const unavailable = Array.isArray(previous) ? [...new Set([...previous, ...missing])] : missing;
+        data = { ...data, __nativeUnavailableMediaFields: unavailable };
         for (const key of missing) data = { ...data, [key]: undefined };
       }
     }
     if (getNativeProjectOwner(projectId) && data.filePath && data.relativePath) {
       const url = await getAssetUrlFromPath(data.filePath);
       for (const key of NODE_MEDIA_URL_KEYS) {
+        if (key === 'mattingMask' || key === 'annotation') continue;
         if (data[key] === data.relativePath) data = { ...data, [key]: url };
+      }
+    }
+    if (getNativeProjectOwner(projectId)) {
+      for (const [field, relativeField, rootField] of NODE_OVERLAY_FIELDS) {
+        const relativePath = typeof data[relativeField] === 'string' ? data[relativeField] : undefined;
+        if (!relativePath) continue;
+        if (!nativePortablePath(relativePath)) throw new Error('项目素材路径无效');
+        try {
+          if (canvasDisplay === null) throw new Error('画布素材根不可用');
+          const rootRef = canvasDisplay
+            ? readAssetRootRef(data[rootField]) ?? readAssetRootRef(data.storageRootRef) ?? canvasDisplay.defaultRootRef
+            : undefined;
+          const directory = canvasDisplay && rootRef !== undefined && rootRef !== canvasDisplay.primaryRootRef
+            ? await canvasDisplay.resolve.directory(rootRef) : projectDir;
+          const fullPath = joinPath(directory, relativePath);
+          if (await projectFileExists(fullPath, lookup).catch(() => false)) {
+            data = { ...data, [field]: await getAssetUrlFromPath(fullPath) };
+          } else if (data[field] === relativePath) {
+            data = { ...data, [field]: undefined };
+          }
+        } catch {
+          if (data[field] === relativePath || localPathFromMediaValue(data[field])) {
+            data = { ...data, [field]: undefined };
+          }
+        }
       }
     }
     if (data.outpaintInput) {
@@ -886,7 +1182,7 @@ async function restoreProjectNodes(nodes: unknown, projectId: string, lookup: Pr
     }
     if (Array.isArray(data.storyboardOverrides)) {
       const storyboardOverrides = await mapWithConcurrency(data.storyboardOverrides, 4, async (override) => (
-        override ? restoreAssetReferenceSafely(override, projectId, projectDir, lookup, 'url') : null
+        override ? restoreReference(override, 'url') : null
       ));
       data = { ...data, storyboardOverrides };
     }
@@ -894,17 +1190,17 @@ async function restoreProjectNodes(nodes: unknown, projectId: string, lookup: Pr
       const shotlistRows = await mapWithConcurrency(data.shotlistRows, 4, async (row) => ({
         ...row,
         frame: row.frame
-          ? await restoreAssetReferenceSafely(row.frame, projectId, projectDir, lookup, 'url')
+          ? await restoreReference(row.frame, 'url')
           : row.frame,
         video: row.video
-          ? await restoreAssetReferenceSafely(row.video, projectId, projectDir, lookup, 'url')
+          ? await restoreReference(row.video, 'url')
           : row.video,
       }));
       data = { ...data, shotlistRows };
     }
     if (Array.isArray(data.videoReferences)) {
       const videoReferences = await mapWithConcurrency(data.videoReferences, 4, (reference) => (
-        restoreAssetReferenceSafely(reference, projectId, projectDir, lookup, 'url')
+        restoreReference(reference, 'url')
       ));
       data = { ...data, videoReferences };
     }
@@ -912,13 +1208,13 @@ async function restoreProjectNodes(nodes: unknown, projectId: string, lookup: Pr
       const outputs = data[field];
       if (Array.isArray(outputs)) {
         data = { ...data, [field]: await mapWithConcurrency(outputs, 4, (output) => (
-          restoreAssetReferenceSafely(output, projectId, projectDir, lookup, 'url')
+          restoreReference(output, 'url')
         )) };
       }
     }
     if (Array.isArray(data.directorCaptureRelativePaths)) {
       const captures = await mapWithConcurrency(data.directorCaptureRelativePaths, 2, async (relativePath) => {
-        const restored = await restoreAssetReferenceSafely({ relativePath } as AssetReferenceLike, projectId, projectDir, lookup);
+        const restored = await restoreReference({ relativePath } as AssetReferenceLike);
         return { filePath: restored.filePath ?? '', url: restored.filePath ? await getAssetUrlFromPath(restored.filePath) : '' };
       });
       if (getNativeProjectOwner(projectId) && captures.some((capture) => !capture.filePath)) {
@@ -944,7 +1240,8 @@ async function restoreProjectNodes(nodes: unknown, projectId: string, lookup: Pr
   const restored = await mapWithConcurrency(nodes as PersistedNodeLike[], 4, restoreNode);
   // ponytail: 节点全都就位就不扫目录了 —— 只有解析失败（外部重命名/移动）才刷新索引再试一轮，
   // 省掉每次切画布对整个项目目录的两轮 stat + 索引写。
-  if (!refreshIndex || !restored.some(hasUnresolvedAsset)) return restored;
+  const native = Boolean(getNativeProjectOwner(projectId));
+  if (!refreshIndex || !restored.some((node) => hasUnresolvedAsset(node, native))) return restored;
   await refreshProjectAssetIndex(projectId, projectDir);
   // 恢复阶段可能重新找到文件，重试不能复用第一轮的缺失或权限失败结果。
   lookup.existsByPath.clear();
@@ -975,9 +1272,8 @@ async function restoreProjectSettings(
     const relativePath = reference.filePath;
     if (!nativePortablePath(relativePath)) throw new Error('风格参考图路径无效');
     const restored = await restoreAssetReferenceSafely<AssetReferenceLike>({ relativePath, imageUrl: reference.imageUrl }, projectId, projectDir, lookup, 'imageUrl');
-    const styleReference = restored.filePath
-      ? { filePath: restored.filePath, imageUrl: restored.imageUrl, fileName: reference.fileName, enabled: reference.enabled }
-      : { __nativeMissingStylePath: relativePath, fileName: reference.fileName, enabled: reference.enabled };
+    const styleReference = { filePath: restored.filePath ?? relativePath, imageUrl: restored.imageUrl,
+      fileName: reference.fileName, enabled: reference.enabled };
     return { ...settings, visualStyle: { ...settings.visualStyle, styleReference } };
   }
   const styleReference = await restoreAssetReferenceSafely(reference, projectId, projectDir, lookup, 'imageUrl');
@@ -1013,9 +1309,48 @@ async function serializeProjectDramaAssets(
   context: MediaSerializationContext,
 ): Promise<DramaAssetLibrary | undefined> {
   if (!library) return library;
+  const native = Boolean(getNativeProjectOwner(context.projectId));
+  const needsDisplay = native && isNativeCanvasId(context.projectId);
   const serializeReference = async <T extends AssetReferenceLike>(reference: T): Promise<T> => {
     const materialized = await materializeAssetReference(reference, context);
-    return serializeAssetReference(materialized, context);
+    if (!native) return serializeAssetReference(materialized, context);
+    let rootRef = readAssetRootRef(materialized.storageRootRef);
+    let directory = context.projectDir;
+    const rawPath = materialized.filePath ?? ASSET_REFERENCE_URL_KEYS.map((key) => localPathFromMediaValue(materialized[key])).find(Boolean);
+    const display = needsDisplay && (rootRef || (rawPath && extractNativeSubrootPath(getRelativeAssetPath(rawPath, context.projectDir))))
+      ? await nativeMediaDisplayContext(context.projectId, context).catch(() => undefined) : undefined;
+    if (display) {
+      const primaryRef = display.primaryRootRef;
+      if (rootRef && rootRef !== primaryRef) {
+        directory = await display.resolve.directory(rootRef);
+      }
+      if (rawPath && getRelativeAssetPath(rawPath, directory) === undefined) {
+        const nested = extractNativeSubrootPath(getRelativeAssetPath(rawPath, context.projectDir));
+        if (nested) {
+          const subDir = await display.resolve.directory(nested.rootRef).catch(() => undefined);
+          if (subDir && getRelativeAssetPath(rawPath, subDir) !== undefined) {
+            rootRef = nested.rootRef;
+            directory = subDir;
+          }
+        } else if (rootRef && rootRef !== primaryRef && getRelativeAssetPath(rawPath, context.projectDir) !== undefined) {
+          const primaryRel = getRelativeAssetPath(rawPath, context.projectDir);
+          if (primaryRel && !/^roots(?:\/|$)/i.test(primaryRel)) {
+            rootRef = primaryRef;
+            directory = context.projectDir;
+          }
+        }
+      }
+    }
+    const stored = await serializeAssetReference(materialized, { ...context, projectDir: directory });
+    if (display && rootRef && rootRef !== display.primaryRootRef && stored.relativePath) {
+      return { ...stored, storageRootRef: rootRef };
+    }
+    if (stored.storageRootRef && (!display || stored.storageRootRef === display.primaryRootRef)) {
+      const cleaned = { ...stored };
+      delete (cleaned as AssetReferenceLike).storageRootRef;
+      return cleaned;
+    }
+    return stored;
   };
   const characters = await mapWithConcurrency(library.characters, 2, async (character) => {
     const topLevel = await serializeReference(character);
@@ -1032,7 +1367,7 @@ async function serializeProjectDramaAssets(
     const primaryReference = referenceImages.find(
       (reference) => reference.id === character.primaryReferenceImageId,
     ) ?? referenceImages[0];
-    return {
+    const nextCharacter = {
       ...topLevel,
       referenceImages,
       voiceClips,
@@ -1040,12 +1375,22 @@ async function serializeProjectDramaAssets(
       // 新提取的人物可缺少参考包；只补缺省空集合，异常值仍交给仓储严格校验。
       refmods: character.refmods === undefined ? [] : character.refmods,
       imageUrl: primaryReference?.imageUrl ?? topLevel.imageUrl,
+      ...(primaryReference?.relativePath !== undefined ? { relativePath: primaryReference.relativePath } : {}),
+      ...(primaryReference?.assetId !== undefined ? { assetId: primaryReference.assetId } : {}),
+      ...(primaryReference?.storageRootRef ? { storageRootRef: primaryReference.storageRootRef } : {}),
     };
+    if (native && primaryReference && !primaryReference.filePath) {
+      delete (nextCharacter as AssetReferenceLike).filePath;
+    }
+    if (primaryReference && !primaryReference.storageRootRef) {
+      delete (nextCharacter as AssetReferenceLike).storageRootRef;
+    }
+    return nextCharacter;
   });
   const serializeVisual = async <T extends DramaScene | DramaProp>(asset: T): Promise<T> => {
     const normalized = normalizeDramaVisualAsset(asset);
     const referenceImages = await mapWithConcurrency(normalized.referenceImages ?? [], 2,
-      (reference) => resolveVisualAssetReference(reference, context, serializeReference, Boolean(getNativeProjectOwner(context.projectId))));
+      (reference) => resolveVisualAssetReference(reference, context, serializeReference, native));
     return syncDramaVisualAssetPrimary({ ...normalized, referenceImages });
   };
   const scenes = await mapWithConcurrency(library.scenes, 2, (asset) => serializeVisual(asset));
@@ -1053,7 +1398,10 @@ async function serializeProjectDramaAssets(
   return { ...library, characters, scenes, props };
 }
 
-export async function serializeProjectRecord(data: ProjectSaveData): Promise<ProjectSaveData> {
+export async function serializeProjectRecord(
+  data: ProjectSaveData,
+  { includeDramaAssets = true }: { includeDramaAssets?: boolean } = {},
+): Promise<ProjectSaveData> {
   if (data.episodeScriptFile !== undefined) data = { ...data, episodeScriptFile: normalizeProjectTextFileReference(data.episodeScriptFile) };
   if (data.series !== undefined) {
     const series = normalizeProjectSeriesInfo(data.series);
@@ -1068,18 +1416,20 @@ export async function serializeProjectRecord(data: ProjectSaveData): Promise<Pro
     if (projectRecordContainsInlineMedia(data)) {
       throw new Error('当前环境没有项目目录，无法将内嵌媒体写入 IndexedDB');
     }
-    return data;
+    return includeDramaAssets ? data : { ...data, dramaAssets: undefined };
   }
   const context: MediaSerializationContext = {
     projectId: data.id,
     projectDir,
     cache: new Map(),
     existsByPath: new Map(),
+    allowUnindexedProjectPath: true,
   };
   const referencedNodes = await recoverVideoReferenceIdentities(data.nodes, data.dramaAssets, data.parentId);
   const nodes = await serializeProjectNodes(referencedNodes, context);
   const settings = await serializeProjectSettings(data.settings, context);
-  const dramaAssets = await serializeProjectDramaAssets(data.dramaAssets, context);
+  // 只保存画布时，旧视频引用仍可从素材库找回身份，素材库本身不用再转换一次。
+  const dramaAssets = includeDramaAssets ? await serializeProjectDramaAssets(data.dramaAssets, context) : undefined;
   return { ...data, nodes, settings, dramaAssets };
 }
 
@@ -1090,9 +1440,26 @@ async function restoreProjectDramaAssets(
 ): Promise<DramaAssetLibrary> {
   const projectDir = await getProjectDataDir(projectId);
   if (!projectDir) return library;
-  const restoreReference = <T extends AssetReferenceLike>(reference: T, projection: AssetReferenceUrlKey): Promise<T> => (
-    restoreAssetReferenceSafely(reference, projectId, projectDir, lookup, projection)
-  );
+  const native = Boolean(getNativeProjectOwner(projectId)) && isNativeCanvasId(projectId);
+  const restoreReference = async <T extends AssetReferenceLike>(reference: T, projection: AssetReferenceUrlKey): Promise<T> => {
+    let directory = projectDir;
+    const rootRef = readAssetRootRef(reference.storageRootRef);
+    if (native && rootRef) {
+      try {
+        const display = await nativeMediaDisplayContext(projectId, lookup);
+        if (rootRef !== display.primaryRootRef) directory = await display.resolve.directory(rootRef);
+      } catch {
+        const unavailable = { ...reference, filePath: undefined };
+        for (const mediaKey of ASSET_REFERENCE_URL_KEYS) {
+          if (unavailable[mediaKey] === reference.relativePath || localPathFromMediaValue(unavailable[mediaKey])) {
+            unavailable[mediaKey] = undefined;
+          }
+        }
+        return unavailable;
+      }
+    }
+    return restoreAssetReferenceSafely(reference, projectId, directory, lookup, projection);
+  };
   const characters = await mapWithConcurrency(library.characters, 2, async (character) => {
     const topLevel = await restoreReference(character, 'imageUrl');
     const referenceImages = await mapWithConcurrency(
@@ -1184,13 +1551,14 @@ export async function loadProjectsList(): Promise<ProjectSummaryData[]> {
   }
 }
 
-async function recoverStagedProjectMedia(record: ProjectSaveData, root: string, assertCurrent?: () => void): Promise<void> {
+async function collectProjectTrashReferences(record: ProjectSaveData, root: string) {
   const references = new Set<string>();
   const add = (value: string) => {
     const path = localMediaUrlToPath(value) ?? value;
     if (isPathInsideDir(path, root)) references.add(path);
   };
-  const relativeFields = new Set(['filePath', 'imageFilePath', 'relativePath', 'imageRelativePath', 'directorCaptureFilePaths', 'directorCaptureRelativePaths']);
+  const relativeFields = new Set(['filePath', 'imageFilePath', 'relativePath', 'imageRelativePath',
+    'mattingMaskRelativePath', 'annotationRelativePath', 'directorCaptureFilePaths', 'directorCaptureRelativePaths']);
   let nativeDisplay: ProjectFileLookup['nativeMediaDisplay'];
   const inputRoots = new Map<string, string>();
   if (getNativeProjectOwner(record.id) && Array.isArray(record.nodes)) {
@@ -1224,7 +1592,7 @@ async function recoverStagedProjectMedia(record: ProjectSaveData, root: string, 
     }
   }
   const groupNames = Array.isArray(record.groups) ? record.groups.flatMap((group) => typeof group?.name === 'string' ? [group.name] : []) : [];
-  await recoverUndoTrashReferences(root, references, groupNames, assertCurrent);
+  return { references, groupNames };
 }
 
 interface ProjectRestoreOptions {
@@ -1241,7 +1609,9 @@ export async function restoreProjectRecord(persistedRecord: ProjectSaveData, opt
       try {
         options.assertCurrent?.();
         const root = await getProjectDataDir(id);
-        if (root) await recoverStagedProjectMedia(persistedRecord, root, options.assertCurrent);
+        if (root) {
+          await recoverUndoTrashReferences(root, () => collectProjectTrashReferences(persistedRecord, root), options.assertCurrent);
+        }
       } catch {
         console.warn('[项目加载] 节点暂存记录暂不可用，已保留暂存文件');
       }
@@ -1256,7 +1626,9 @@ export async function restoreProjectRecord(persistedRecord: ProjectSaveData, opt
     let settings = persistedRecord.settings;
     if (projectDir) {
       try {
-        settings = await restoreProjectSettings(settings, id, projectDir, lookup);
+        const styleDirectory = settings?.visualStyle?.styleReference?.filePath
+          ? await styleReferenceDirectory(id, projectDir, lookup) : projectDir;
+        settings = await restoreProjectSettings(settings, id, styleDirectory, lookup);
       } catch {
         console.warn('[项目加载] 项目风格参考图恢复失败，已保留原始设置', { projectId: id });
       }
@@ -1336,331 +1708,6 @@ export async function deleteWorkflow(id: string): Promise<void> {
   } catch (error) {
     console.error('Delete workflow failed:', error);
     throw error;
-  }
-}
-
-/**
- * 保存应用配置到 IndexedDB。
- * 凭据先摘进 Rust 侧凭据存储，数据库里只留引用；存储失败也不落明文。
- * 桌面凭据保存失败时拒绝整份配置回写，保留原数据库记录。
- * @returns 未能写入凭据存储、仅本次会话有效的连接 ID
- */
-export interface ConfigSaveOptions {
-  baseline: unknown;
-  changes: ConfigChange[];
-  /** 连接 ID → 本次凭据变更的随机版本，只在明确编辑凭据时提供。 */
-  secretChanges?: Record<string, string>;
-  onCommitted?: (config: unknown) => void;
-}
-
-export class ConfigCleanupError extends Error {
-  constructor() { super('设置已保存，但旧渠道凭据清理失败，请重试'); this.name = 'ConfigCleanupError'; }
-}
-
-/**
- * 删除整条连接时，凭据版本可能刚被同一应用的另一保存任务推进。
- * 版本只用于防止旧 Key 回写，不属于用户可编辑配置；普通字段一致时以最新版本为删除基线。
- */
-function rebaseDeletedProviderRevisions(
-  baseline: Record<string, unknown>,
-  current: Record<string, unknown>,
-  next: Record<string, unknown>,
-): Record<string, unknown> {
-  const baselineProviders = baseline.providers;
-  const currentProviders = current.providers;
-  const nextProviders = next.providers;
-  if (!baselineProviders || typeof baselineProviders !== 'object' || Array.isArray(baselineProviders)
-    || !currentProviders || typeof currentProviders !== 'object' || Array.isArray(currentProviders)
-    || !nextProviders || typeof nextProviders !== 'object' || Array.isArray(nextProviders)) return baseline;
-
-  let rebased: Record<string, unknown> | undefined;
-  const providers = baselineProviders as Record<string, unknown>;
-  for (const [id, originalProvider] of Object.entries(providers)) {
-    if (id in nextProviders) continue;
-    const currentProvider = (currentProviders as Record<string, unknown>)[id];
-    if (!originalProvider || typeof originalProvider !== 'object' || Array.isArray(originalProvider)
-      || !currentProvider || typeof currentProvider !== 'object' || Array.isArray(currentProvider)) continue;
-    const { apiKeyRevision: _originalRevision, ...originalOrdinary } = originalProvider as Record<string, unknown>;
-    const { apiKeyRevision: _currentRevision, ...currentOrdinary } = currentProvider as Record<string, unknown>;
-    if (!configValuesEqual(originalOrdinary, currentOrdinary)) continue;
-    rebased ??= structuredClone(baseline);
-    (rebased.providers as Record<string, unknown>)[id] = structuredClone(currentProvider);
-  }
-  return rebased ?? baseline;
-}
-
-function configItemIdentity(item: unknown): string | null {
-  if (typeof item === 'string') return `string:${item}`;
-  if (typeof item === 'number' && Number.isFinite(item)) return `number:${item}`;
-  if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
-  const id = Reflect.get(item, 'id');
-  return typeof id === 'string' && id ? `id:${id}` : null;
-}
-
-function identifiedItems(value: unknown): Map<string, unknown> | null {
-  if (!Array.isArray(value)) return null;
-  const items = new Map<string, unknown>();
-  for (const item of value) {
-    const identity = configItemIdentity(item);
-    if (identity === null || items.has(identity)) return null;
-    items.set(identity, item);
-  }
-  return items;
-}
-
-function configValueAtPath(root: Record<string, unknown>, path: string[]): unknown {
-  let value: unknown = root;
-  for (const key of path) {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
-    value = Reflect.get(value, key);
-  }
-  return value;
-}
-
-/**
- * 带稳定身份的配置列表允许合并纯删除：删除目标以调用时基线为准，
- * 同时发生的其他条目编辑和新增从最新持久化值保留。
- */
-function rebaseIdentifiedArrayRemovals(
-  baseline: Record<string, unknown>,
-  current: Record<string, unknown>,
-  next: Record<string, unknown>,
-  changes: ConfigChange[],
-): { baseline: Record<string, unknown>; next: Record<string, unknown> } {
-  let rebasedBaseline = baseline;
-  let rebasedNext = next;
-  for (const change of changes) {
-    const beforeItems = identifiedItems(change.before);
-    const afterItems = identifiedItems(change.after);
-    if (!beforeItems || !afterItems || beforeItems.size <= afterItems.size) continue;
-    const beforeOrder = [...beforeItems.keys()];
-    let previousIndex = -1;
-    const pureRemoval = [...afterItems].every(([id, item]) => {
-      const index = beforeOrder.indexOf(id);
-      if (index <= previousIndex || !configValuesEqual(beforeItems.get(id), item)) return false;
-      previousIndex = index;
-      return true;
-    });
-    if (!pureRemoval) continue;
-    const currentValue = configValueAtPath(current, change.path);
-    const currentItems = identifiedItems(currentValue);
-    if (!currentItems) continue;
-    const removedIds = new Set([...beforeItems.keys()].filter((id) => !afterItems.has(id)));
-    const merged = (currentValue as unknown[]).filter((item) => {
-      const identity = configItemIdentity(item);
-      return identity !== null && !removedIds.has(identity);
-    });
-    rebasedBaseline = applyConfigPatch(rebasedBaseline, [{
-      path: change.path,
-      before: configValueAtPath(rebasedBaseline, change.path),
-      after: currentValue,
-    }], false);
-    rebasedNext = applyConfigPatch(rebasedNext, [{
-      path: change.path,
-      before: configValueAtPath(rebasedNext, change.path),
-      after: merged,
-    }], false);
-  }
-  return { baseline: rebasedBaseline, next: rebasedNext };
-}
-
-/** 与连接删除同事务持久化；仅含指纹，重启后仍可完成清理。必须在配置队列内调用。 */
-async function completeSecretCleanup(raw: unknown): Promise<unknown> {
-  const config = raw as { providers?: Record<string, unknown>; _pendingSecretCleanup?: Record<string, string> } | null;
-  const pending = config?._pendingSecretCleanup;
-  if (pending === undefined) return raw;
-  if (!pending || typeof pending !== 'object' || Array.isArray(pending)) throw new ConfigCleanupError();
-  let committed = raw;
-  for (const [id, fingerprint] of Object.entries(pending)) {
-    if (typeof fingerprint !== 'string' || !/^[0-9a-f]{64}$/.test(fingerprint)) throw new ConfigCleanupError();
-    try {
-      // 已重新出现的连接不能作为旧删除任务清理；条件删除也不能删掉已换值的条目。
-      if (!config?.providers?.[id]) await deleteProviderSecretIfUnchanged(id, fingerprint);
-      committed = await patchConfigToDb([{ path: ['_pendingSecretCleanup', id], before: fingerprint, after: undefined }]);
-    } catch (error) {
-      if (classifyStorageError(error) === 'conflict') {
-        // 原生值已变化，旧清理意图作废，保留新凭据。
-        committed = await patchConfigToDb([{ path: ['_pendingSecretCleanup', id], before: fingerprint, after: undefined }]);
-      } else { throw new ConfigCleanupError(); }
-    }
-  }
-  return committed;
-}
-
-export async function saveConfig(data: unknown, options?: ConfigSaveOptions): Promise<string[]> {
-  try {
-    // 入队前捕获快照，异步凭据操作期间调用方修改对象不能改变本次保存内容。
-    const snapshot: unknown = structuredClone(data);
-    const intent = options ? structuredClone({ baseline: options.baseline, changes: options.changes, secretChanges: options.secretChanges }) : undefined;
-    return await enqueueConfigPersistence(async () => {
-      // 先读已保存记录，确认既有引用；读取失败时不触碰任何凭据。
-      const previous = await completeSecretCleanup(await readStorageWithRetry('config-read', loadConfigFromDb));
-      if (intent) {
-        let baseline = configWithoutSecrets(intent.baseline);
-        let next = applyConfigPatch(baseline, intent.changes, false);
-        const sourceProviders = (snapshot as { providers?: Record<string, Record<string, unknown>> })?.providers ?? {};
-        const providers = (next.providers ?? {}) as Record<string, Record<string, unknown>>;
-        const changedProviders: Record<string, Record<string, unknown>> = {};
-        for (const [id, revision] of Object.entries(intent.secretChanges ?? {})) {
-          const provider = sourceProviders[id];
-          if (!provider || typeof provider.apiKey !== 'string' || !provider.apiKey) continue;
-          providers[id] = { ...providers[id], apiKeyRevision: revision };
-          changedProviders[id] = provider;
-        }
-        if (next.providers || Object.keys(changedProviders).length) next.providers = providers;
-        const current = configWithoutSecrets(previous);
-        ({ baseline, next } = rebaseIdentifiedArrayRemovals(
-          baseline,
-          current,
-          next,
-          intent.changes,
-        ));
-        baseline = rebaseDeletedProviderRevisions(baseline, current, next);
-        // 先检查普通字段与凭据版本冲突，拒绝后不触碰原生凭据。
-        applyConfigPatch(current, createConfigPatch(baseline, next));
-        const deleted = Object.keys((baseline.providers ?? {}) as Record<string, unknown>).filter((id) => !providers[id]);
-        const cleanup: Record<string, string> = {};
-        for (const id of deleted) {
-          const fingerprint = await readProviderSecretFingerprint(id);
-          if (fingerprint) cleanup[id] = fingerprint;
-        }
-        if (Object.keys(cleanup).length) next._pendingSecretCleanup = cleanup;
-        let unstored: string[] = [];
-        if (Object.keys(changedProviders).length) {
-          const result = await stripConfigSecrets({ providers: changedProviders }, previous);
-          unstored = result.unstored;
-          if (result.failedExistingSecrets.length || (isTauriEnv() && unstored.length)) throw new Error('渠道凭据保存未完成');
-          const storedProviders = (result.config as { providers: Record<string, Record<string, unknown>> }).providers;
-          for (const [id, provider] of Object.entries(storedProviders)) {
-            if (provider.apiKeyRef) providers[id].apiKeyRef = provider.apiKeyRef;
-          }
-          next = configWithoutSecrets(next);
-        }
-        const committed = await patchConfigToDb(createConfigPatch(baseline, next));
-        options?.onCommitted?.(committed);
-        const cleaned = await completeSecretCleanup(committed);
-        options?.onCommitted?.(cleaned);
-        return unstored;
-      }
-      const { config, unstored, failedExistingSecrets } = await stripConfigSecrets(snapshot, previous);
-      if (failedExistingSecrets.length > 0) throw new Error('既有配置凭据保存未完成');
-      // 桌面新渠道也必须确认 Key 已持久化，不能降级为重启后丢 Key 的会话配置。
-      if (isTauriEnv() && unstored.length > 0) throw new Error('渠道凭据保存未完成');
-      await saveConfigToDb(config);
-      console.log('Config saved to IndexedDB');
-      return unstored;
-    });
-  } catch (error) {
-    if (error instanceof ConfigCleanupError) throw error;
-    if (error instanceof ConfigConflictError || classifyStorageError(error) === 'conflict') throw new ConfigConflictError();
-    console.error('[storage] 配置保存失败，未确认配置持久化');
-    // eslint-disable-next-line preserve-caught-error -- 原始存储错误可能包含凭据或路径。
-    throw new Error('保存应用配置失败，请重试或检查存储状态');
-  }
-}
-
-export interface LoadedConfig {
-  config: unknown | null;
-  /** 引用存在但凭据存储里读不到的连接 ID，需要用户重新输入 */
-  missingSecrets: string[];
-  /** 只有凭据读取失败；普通配置已经读到，允许无关设置继续保存。 */
-  unreadSecrets?: string[];
-  persistedConfig?: unknown;
-  cleanupPending?: boolean;
-}
-
-/** 保留版本不兼容分类供启动层提示，不传播存储路径或原始错误正文。 */
-function configLoadError(error: unknown): Error {
-  const failure = new Error('读取应用配置失败，请重试或检查存储状态');
-  if (classifyStorageError(error) === 'version') failure.name = 'VersionError';
-  console.error('[storage] 配置加载失败:', failure.name);
-  return failure;
-}
-
-/**
- * 从 IndexedDB 加载应用配置，并按引用从凭据存储补回凭据。
- * 遇到旧版明文或丢失的凭据引用会恢复并立刻回写不含明文的记录。
- * 只有配置记录不存在才返回 null；读取或迁移失败必须阻止上层保存默认配置。
- */
-export async function loadConfigWithSecrets(options?: {
-  allowSecretReadFailure?: boolean;
-  /** 旧模型到渠道的纯转换必须在凭据迁移和数据库清理之前执行。 */
-  normalize?: (config: unknown) => unknown;
-}): Promise<LoadedConfig> {
-  try {
-    return await enqueueConfigPersistence(async () => {
-      const stored = await readStorageWithRetry('config-read', loadConfigFromDb);
-      let raw = stored;
-      let cleanupPending = false;
-      try { raw = await completeSecretCleanup(stored); }
-      catch (error) {
-        if (!options?.allowSecretReadFailure || !(error instanceof ConfigCleanupError)) throw error;
-        // 删除已提交但后续清理失败，不影响已有普通设置的读取；由 Store 提供重试状态。
-        cleanupPending = true;
-      }
-      if (raw === null || raw === undefined) return { config: null, missingSecrets: [] };
-      const normalized = options?.normalize ? options.normalize(structuredClone(raw)) : raw;
-      const normalizationChanged = createConfigPatch(raw, normalized).length > 0;
-      const legacyModels = (raw as { generalModels?: Array<{ apiKey?: unknown }> }).generalModels;
-      const hasLegacyKey = Array.isArray(legacyModels) && legacyModels.some((model) => !!model?.apiKey);
-
-      if (options?.allowSecretReadFailure && !hasPlaintextSecret(normalized)
-        && !hasPlaintextSecret(raw) && !hasLegacyKey) {
-        const config = structuredClone(normalized) as { providers?: Record<string, unknown> };
-        const providers = config.providers ?? {};
-        const unreadSecrets: string[] = [];
-        const missingSecrets: string[] = [];
-        for (const [id, provider] of Object.entries(providers)) {
-          try {
-            const restored = await restoreConfigSecrets({ providers: { [id]: provider } });
-            providers[id] = (restored.config as { providers: Record<string, unknown> }).providers[id];
-            missingSecrets.push(...restored.missing);
-          } catch { unreadSecrets.push(id); }
-        }
-        let persistedConfig: unknown = raw;
-        // 空 Key 等旧字段也必须从实际记录中移除，否则整条连接删除时，
-        // 数据库对象与不含凭据的比较基线不同，会被误判为并发修改。
-        const migrationChanges = createConfigPatch(raw, configWithoutSecrets(config));
-        if (migrationChanges.length) {
-          persistedConfig = await patchConfigToDb(migrationChanges);
-        }
-        return { config, persistedConfig, missingSecrets, unreadSecrets, ...(cleanupPending ? { cleanupPending } : {}) };
-      }
-
-      const { config, migrated, missing } = await restoreConfigSecrets(normalized);
-      // 旧凭据全部迁移失败时不能开放保存，否则后续保存可能清掉尚未迁出的唯一副本。
-      if (hasPlaintextSecret(normalized) && !migrated) throw new Error('配置凭据迁移未完成');
-      if (migrated || normalizationChanged) {
-        // 在同一持久化锁内确认凭据可用，再清理数据库中的旧明文。
-        const { config: scrubbed, unstored } = await stripConfigSecrets(config, raw);
-        if (unstored.length > 0) throw new Error('配置凭据迁移未完成');
-        await saveConfigToDb(scrubbed);
-        console.log('[storage] 已更新配置中的凭据引用并清理明文字段');
-      }
-      return { config, missingSecrets: missing,
-        ...(cleanupPending ? { cleanupPending } : {}),
-        ...(options?.allowSecretReadFailure ? { persistedConfig: configWithoutSecrets(config) } : {}) };
-    });
-  } catch (error) {
-    throw configLoadError(error);
-  }
-}
-
-/** 从 IndexedDB 加载应用配置（凭据已补回）。 */
-export async function loadConfig(): Promise<unknown | null> {
-  return (await loadConfigWithSecrets()).config;
-}
-
-/**
- * 只读取配置本体，不触碰凭据存储。
- * 供只关心主题、窗口尺寸这类非凭据字段的早期启动路径使用，省掉无谓的凭据读取。
- */
-export async function loadConfigWithoutSecrets(): Promise<unknown | null> {
-  try {
-    const raw = await readStorageWithRetry('config-read', loadConfigFromDb);
-    return raw == null ? null : configWithoutSecrets(raw);
-  } catch (error) {
-    throw configLoadError(error);
   }
 }
 

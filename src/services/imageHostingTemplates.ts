@@ -17,13 +17,9 @@ export const IMAGE_HOSTING_TEMPLATES: ReadonlyArray<{ id: string; label: string;
     auth: 'bearer', credentialSource: 'connection', maxFileBytes: 50 * 1024 * 1024,
     allowedExtensions: ['jpg', 'png', 'webp', 'gif', 'heic'],
   } },
-  { id: 'uguu', label: 'Uguu 公共图床格式', config: {
-    enabled: true, uploadUrl: 'https://uguu.se/upload', fileField: 'files[]', responseUrlPath: 'files[0].url',
-    auth: 'none', successPath: 'success', successValue: 'true',
-  } },
 ];
 
-/** 内置项支持图片、视频和音频；自定义项由用户确认接口能力，缺省仍为 Uguu。 */
+/** 内置项支持图片、视频和音频，自定义项由用户确认接口能力。 */
 export const PUBLIC_IMAGE_HOSTING_TEMPLATES: ReadonlyArray<{
   id: PublicImageHostingProvider;
   label: string;
@@ -37,10 +33,6 @@ export const PUBLIC_IMAGE_HOSTING_TEMPLATES: ReadonlyArray<{
       auth: 'form', authField: 'api_token', formFields: [{ name: 'upload_format', value: 'file' }],
       successPath: 'status', successValue: 'success', maxFileBytes: 30_000_000,
     } },
-  { id: 'uguu', label: 'Uguu', description: '免费且无需密钥；支持图片、视频和音频，单文件 128 MiB，约 3 小时后过期。', docsUrl: 'https://uguu.se/api/', config: {
-    enabled: true, uploadUrl: 'https://uguu.se/upload', fileField: 'files[]', responseUrlPath: 'files[0].url',
-    auth: 'none', successPath: 'success', successValue: 'true', maxFileBytes: 128 * 1024 * 1024,
-  } },
   { id: 'catbox', label: 'Catbox', description: '支持图片、视频和音频，可免费匿名上传；GIF 最高 20 MB，其他文件最高 200 MB。商业服务外链须事先获许可。',
     docsUrl: 'https://catbox.moe/tools.php', config: {
       enabled: true, uploadUrl: 'https://catbox.moe/user/api.php', fileField: 'fileToUpload', responseUrlPath: '',
@@ -65,7 +57,7 @@ export const PUBLIC_IMAGE_HOSTING_TEMPLATES: ReadonlyArray<{
   } },
 ];
 
-/** 只兼容已知 Cloudinary 图片旧入口，不改第三方端点，也不原地修改保存的配置。 */
+/** 只替换已知的内置服务旧地址，保留用户填写的地址和原配置对象。 */
 export function normalizeGlobalImageHostingConfig(provider: PublicImageHostingProvider, config: ImageHostingConfig): ImageHostingConfig {
   const next = { ...config };
   if (provider !== 'cloudinary') return next;
@@ -81,12 +73,14 @@ export function normalizeGlobalImageHostingConfig(provider: PublicImageHostingPr
   return next;
 }
 
-/** 没有全局配置时保持 Uguu；损坏或停用的已选配置必须显式报错。 */
+/** 只有用户选择并启用的全局托管服务才可用于上传。 */
 export function resolveGlobalImageHosting(config?: GlobalImageHostingConfig): ImageHostingConfig {
-  const provider = config?.provider ?? 'uguu';
+  if (!config) throw new Error('未配置全局图床，请在设置 → API Key 中选择并保存图床');
+  const { provider } = config;
+  if (provider === 'uguu') throw new Error('Uguu 已从应用移除，请在设置 → API Key 中重新选择图床');
   const template = PUBLIC_IMAGE_HOSTING_TEMPLATES.find((item) => item.id === provider);
   if (!template) throw new Error('当前图床不支持图片、视频和音频通用上传，请在 API Key 设置中重新选择');
-  const resolved = normalizeGlobalImageHostingConfig(provider, structuredClone({ ...template.config, ...config?.configs?.[provider] }));
+  const resolved = normalizeGlobalImageHostingConfig(provider, structuredClone({ ...template.config, ...config.configs?.[provider] }));
   if (!resolved.enabled) throw new Error('全局图床已停用，请在 API Key 设置中重新配置');
   if (resolved.credentialSource === 'connection') throw new Error('全局图床只能使用自己的密钥');
   return resolved;

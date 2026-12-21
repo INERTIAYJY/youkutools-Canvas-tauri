@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { GENERAL_ASSISTANT_SCOPE_ID } from '../../src/services/chat/assistantScope';
 import type { AssetUsageTarget } from '../../src/types/assetUsage';
 const io = vi.hoisted(() => ({ projects: vi.fn(), project: vi.fn(), globals: vi.fn(), details: vi.fn(), nativeCapture: vi.fn(), retired: vi.fn(), history: vi.fn(),
-  conversations: vi.fn(), trashConversations: vi.fn(), messages: vi.fn(), tasks: vi.fn(),
+  conversations: vi.fn(), messages: vi.fn(), tasks: vi.fn(), recoveries: vi.fn(), editorIndex: vi.fn(), editors: vi.fn(),
   nativeCatalog: [] as unknown[],
   state: { value: {} as Record<string, unknown> } }));
 vi.mock('@tauri-apps/api/core', async (importOriginal) => ({
@@ -15,22 +15,27 @@ vi.mock('../../src/services/projectModelRouter', () => ({ listProjectCatalog: as
   ...(await io.projects()).map((project: unknown) => ({ dataModel: 'legacy', project })), ...io.nativeCatalog,
 ] }));
 vi.mock('../../src/services/indexedDb/nativeProjectRepository', () => ({ readNativeProjectCapture: io.nativeCapture, listNativeRetiredCanvasIds: io.retired }));
+vi.mock('../../src/services/indexedDb/nativeVideoEditorRepository', () => ({ indexNativeVideoEditorProjectsByCanvas: io.editorIndex }));
+vi.mock('../../src/services/indexedDb/projectImportRepository', () => ({ visitProjectImportRecoveries: io.recoveries }));
 vi.mock('../../src/services/fileService', () => ({ getBaseDir: async () => '/base', getProjectDataDir: async (id: string) => `/data/${id}`,
   joinPath: (...parts: string[]) => parts.join('/') }));
 vi.mock('../../src/store/useAppStore', () => ({ useAppStore: { getState: () => io.state.value } }));
 vi.mock('../../src/services/indexedDbService', () => ({
   getAllProjects: io.projects, getProjectById: io.project, getAllGlobalCharacters: io.globals,
   getAllGlobalDramaAssets: async () => [], getHistoryEntriesPage: io.history,
-  getProjectConversations: io.conversations, getTrashConversations: io.trashConversations, getConversationMessages: io.messages,
-  getProjectAgentTasks: io.tasks, listVideoEditorProjectsByProject: async () => [], getAllWorkflows: async () => [], getAllPresets: async () => [], getAssetImageRecords: io.details,
+  getProjectConversations: io.conversations, getConversationMessages: io.messages,
+  getProjectAgentTasks: io.tasks, listVideoEditorProjectsByProject: io.editors, getAllWorkflows: async () => [], getAllPresets: async () => [],
+  getAssetImageRecords: async (_signal: AbortSignal | undefined, matches: (record: unknown) => boolean) => (await io.details()).filter(matches),
 }));
 import { assetUsageFileTreesOverlap, loadAssetDirectoryUsage, loadAssetUsage, matchesAssetUsage } from '../../src/services/assetUsageService';
 const file: AssetUsageTarget = { kind: 'file', path: 'D:/media/a b.png', assetId: 'file-a', name: '图' };
 beforeEach(() => {
   vi.clearAllMocks(); io.projects.mockResolvedValue([{ id: 'project', name: '项目' }]); io.globals.mockResolvedValue([]); io.details.mockResolvedValue([]);
   io.nativeCatalog = []; io.retired.mockResolvedValue([]); io.history.mockResolvedValue({ records: [], hasMore: false });
-  io.conversations.mockResolvedValue([]); io.trashConversations.mockResolvedValue([]); io.messages.mockResolvedValue({ messages: [], total: 0 });
+  io.conversations.mockResolvedValue([]); io.messages.mockResolvedValue({ messages: [], total: 0 });
   io.tasks.mockResolvedValue([]);
+  io.editorIndex.mockResolvedValue(() => []); io.editors.mockResolvedValue([]);
+  io.recoveries.mockResolvedValue(undefined);
   io.state.value = { currentProjectId: 'project', projects: [{ id: 'project', name: '项目' }], projectName: '项目', nodes: [],
     dramaAssets: { characters: [], scenes: [], props: [] }, globalCharacters: [], globalScenes: [], globalProps: [], history: [], messages: [], workflows: [], userPresets: [] };
 });
@@ -49,18 +54,31 @@ describe('asset usage identity matching', () => {
   it('protects persisted general assistant messages and tasks when checking a directory for recycling', async () => {
     io.projects.mockResolvedValue([]);
     Object.assign(io.state.value, { currentProjectId: null, projects: [], projectLoadStatus: 'ready', edges: [], groups: [], conversations: [] });
-    io.conversations.mockResolvedValue([{ id: 'general' }]);
-    io.trashConversations.mockResolvedValue([{ id: 'general-trash' }]);
+    io.conversations.mockImplementation(async (_id: string, options?: { includeDeleted?: boolean }) =>
+      options?.includeDeleted ? [{ id: 'general' }, { id: 'general-trash', deletedAt: 1 }] : [{ id: 'general' }]);
     io.messages.mockImplementation(async (id: string) => ({ messages: [{ id, content: `@asset{${encodeURIComponent(file.path)}}` }], total: 1 }));
     io.tasks.mockResolvedValue([{ id: 'general-task', input: { assetId: 'owned' } }]);
 
     expect((await loadAssetUsage(file)).locations).toEqual([]);
     expect(io.conversations).not.toHaveBeenCalled();
     const report = await loadAssetDirectoryUsage('D:/media', new Set(['owned']), new Set());
-    expect(io.conversations).toHaveBeenCalledWith(GENERAL_ASSISTANT_SCOPE_ID);
-    expect(io.trashConversations).toHaveBeenCalledWith(GENERAL_ASSISTANT_SCOPE_ID);
+    expect(io.conversations).toHaveBeenCalledTimes(1);
+    expect(io.conversations).toHaveBeenCalledWith(GENERAL_ASSISTANT_SCOPE_ID, { includeDeleted: true });
     expect(io.tasks).toHaveBeenCalledWith(GENERAL_ASSISTANT_SCOPE_ID);
     expect(report.locations.map(({ key }) => key)).toEqual(['chat:general', 'chat:general-trash', 'task:general-task']);
+  });
+
+  it('目录回收一次读取多个旧作品的恢复点，只报告所属主作品', async () => {
+    const projects = [{ id: 'a', name: '甲' }, { id: 'e', name: '分集', parentId: 'a' }, { id: 'b', name: '乙' }];
+    io.projects.mockResolvedValue(projects);
+    io.project.mockImplementation(async (id: string) => ({ ...projects.find((p) => p.id === id), nodes: [] }));
+    Object.assign(io.state.value, { currentProjectId: null, projects, projectLoadStatus: 'ready', edges: [], groups: [], conversations: [] });
+    io.recoveries.mockImplementation(async (visit) => {
+      for (const ownerId of ['b', 'e', 'missing', 'b']) visit({ ownerId, records: [{ filePath: file.path }] });
+    });
+    const report = await loadAssetDirectoryUsage('D:/media', new Set(), new Set());
+    expect(io.recoveries).toHaveBeenCalledTimes(1);
+    expect(report.locations.map(({ key }) => key)).toEqual(['legacy-content:b']);
   });
 
   it('matches encoded asset tokens and exact local identities without matching names or partial paths', () => {
@@ -147,6 +165,27 @@ describe('asset usage identity matching', () => {
     expect(io.project).not.toHaveBeenCalledWith(canvas.id);
     expect(io.project).not.toHaveBeenCalledWith(root.id);
   });
+  it('已打开分集的正文版本不阻断引用查询，实际元数据版本冲突仍拒绝', async () => {
+    const root = { id: 'native-series', name: '新剧集', kind: 'series', createdAt: 1, updatedAt: 2, epoch: 1,
+      dataFolder: 'folder', storageRootRef: 'root', storageBindings: [{ rootRef: 'root' }] };
+    const episode = { id: 'episode', projectId: root.id, canvasId: 'native-canvas', name: '第一集',
+      orderRank: 0, revision: 2, createdAt: 1, updatedAt: 2, epoch: 1, settingsPolicy: { mode: 'inherit', overrides: {} } };
+    const nodes = [{ id: 'used', data: { relativePath: 'media.png', label: '分集引用的图' } }];
+    const canvas = { id: episode.canvasId, projectId: root.id, episodeId: episode.id, storageRootRef: root.storageRootRef, nodes, edges: [], groups: [] };
+    const binding = { projectId: root.id, episodeId: episode.id, canvasId: canvas.id, orderRank: 0, episodeRevision: 2, episodeContentRevision: 4 };
+    const view = { id: canvas.id, parentId: root.id, name: episode.name, nativeView: binding };
+    io.projects.mockResolvedValue([]);
+    io.nativeCatalog = [{ dataModel: 'native', project: root, episodes: [episode], episodeIds: [episode.id], canvasIds: [canvas.id] }];
+    io.nativeCapture.mockResolvedValue({ changeRevision: 10, aggregate: { project: root, content: { projectId: root.id },
+      episodes: [episode], episodeContents: [{ episodeId: episode.id, storageRootRef: root.storageRootRef, revision: 4 }], canvases: [canvas] } });
+    Object.assign(io.state.value, { currentProjectId: canvas.id, projects: [view], nodes });
+    const target = { kind: 'file' as const, path: '/data/native-series/media.png', name: '媒体' };
+
+    const report = await loadAssetUsage(target);
+    expect(report.locations).toContainEqual(expect.objectContaining({ kind: 'node', projectId: canvas.id, nodeId: 'used', live: true }));
+    io.state.value.projects = [{ ...view, nativeView: { ...binding, episodeRevision: 1 } }];
+    await expect(loadAssetUsage(target)).rejects.toThrow('读取不完整');
+  });
   it('新项目聚合读取失败或扫描期间发生变化时不生成可用于删除的报告', async () => {
     const root = { id: 'native-root', name: '新项目', kind: 'standalone', createdAt: 1, updatedAt: 2, epoch: 1,
       dataFolder: 'folder', storageRootRef: 'root', storageBindings: [{ rootRef: 'root' }] };
@@ -165,12 +204,20 @@ describe('asset usage identity matching', () => {
     io.nativeCatalog = [{ dataModel: 'native', project: root, episodes: [], episodeIds: [], canvasIds: [] }];
     io.nativeCapture.mockResolvedValue({ changeRevision: 1, aggregate: { project: root, content: { projectId: root.id },
       episodes: [], episodeContents: [], canvases: [] } });
-    io.retired.mockResolvedValue(['retired-canvas']);
+    io.retired.mockResolvedValue(['retired-canvas', 'empty-canvas']);
+    const lookup = (_owner: string, canvas: string) => canvas === 'retired-canvas' ? [{ id: 'old-editor', filePath: file.path }] : [];
+    io.editorIndex.mockResolvedValue(lookup);
+    io.editors.mockImplementation(async (canvas: string, getEditors: typeof lookup) => getEditors(root.id, canvas));
     io.history.mockImplementation(async (id: string) => ({ records: id === 'retired-canvas' ? [{ id: 'old-history',
       nodeId: 'old-node', nodeLabel: '旧历史', filePath: file.path }] : [], hasMore: false }));
     io.project.mockResolvedValue({ id: 'project', name: '项目', nodes: [] });
     const report = await loadAssetUsage(file);
     expect(report.locations).toContainEqual(expect.objectContaining({ kind: 'history', key: 'history:old-history' }));
+    expect(report.locations).toContainEqual(expect.objectContaining({ kind: 'video-editor', key: 'video-editor:old-editor', projectId: root.id }));
+    expect(io.editorIndex).toHaveBeenCalledTimes(1);
+    expect(io.editorIndex).toHaveBeenCalledWith(new Set([root.id]), { signal: undefined });
+    expect(io.editors).toHaveBeenCalledWith('retired-canvas', lookup);
+    expect(io.editors).toHaveBeenCalledWith('empty-canvas', lookup);
     io.history.mockImplementation(async (id: string) => ({ records: id === 'retired-canvas' ? [{ id: 'old-history',
       nodeId: 'old-node', nodeLabel: '旧历史', prompt: '@{removed-node:引用}' }] : [], hasMore: false }));
     await expect(loadAssetUsage(file)).rejects.toThrow('历史引用无法确认');

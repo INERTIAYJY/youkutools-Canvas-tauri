@@ -9,8 +9,17 @@ describe('万象媒体新地址与旧官方来源兼容', () => {
       { model_name: 'gpt-6.1-sol', enable_groups: ['GPTpro号池'] },
       { model_name: 'claude-fable-5-1', enable_groups: ['Claudekiro号池'] },
     ] };
-    expect(getRelayonGroupPresetModels(RELAYON_MODEL_MANIFEST, group).map((model) => model.id)).toEqual(['claude-opus-5-5']);
-    expect(filterRelayonGroupPricing(RELAYON_MODEL_MANIFEST, group, payload).map((model) => model.id)).toEqual(['claude-opus-5-5']);
+    expect(getRelayonGroupPresetModels(RELAYON_MODEL_MANIFEST, group).map((model) => model.id)).toEqual([
+      'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-fable-5-1', 'claude-haiku-5-5',
+    ]);
+    expect(filterRelayonGroupPricing(RELAYON_MODEL_MANIFEST, group, payload).map((model) => model.id)).toEqual([
+      'claude-opus-5-5', 'claude-fable-5-1',
+    ]);
+  });
+
+  it('空白分组不匹配价格目录中的空分组名', () => {
+    const payload = { success: true, data: [{ model_name: 'claude-opus-5-5', enable_groups: [''] }] };
+    expect(filterRelayonGroupPricing(RELAYON_MODEL_MANIFEST, ' \t ', payload)).toEqual([]);
   });
 
   it('两款2.6格式变体只进入image分组，不扩大其他分组权限', () => {

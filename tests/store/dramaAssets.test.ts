@@ -8,10 +8,12 @@ import {
   countUnreadDramaAssets,
   isEligibleCharacterReferenceNode,
   isEligibleCharacterVoiceNode,
+  readWsagentCreativeAsset,
 } from '../../src/store/store.dramaAssets';
 import { filterHiddenCanvasElements } from '../../src/store/store.nodes';
 import type { CharacterActionMedia, DramaAsset, DramaCharacter, DramaProp, DramaScene } from '../../src/types/dramaAssets';
-import { emptyDramaAssetLibrary } from '../../src/types/dramaAssets';
+import { emptyDramaAssetLibrary, normalizeDramaAssetLibrary } from '../../src/types/dramaAssets';
+import { projectModelSourceToken } from '../../src/services/indexedDb/projectModelStagingRepository';
 import { sortCharactersForLibrary } from '../../src/services/characterOrder';
 import type { BaseNodeData } from '../../src/types';
 
@@ -75,6 +77,59 @@ function deferred<T>() {
   const promise = new Promise<T>((next) => { resolve = next; });
   return { promise, resolve };
 }
+
+describe('WSAGENT 创作资产投影', () => {
+  it.each(['character', 'scene', 'prop'] as const)('按身份同步 %s 文本而不吞并同名卡片', async (kind) => {
+    const original = sampleCharacter({ name: '同名卡片' });
+    useAppStore.setState({ dramaAssets: { ...emptyDramaAssetLibrary(), characters: [original] } });
+    const store = useAppStore.getState();
+    const remote = await store.applyWsagentCreativeAsset('p1', 'wsagent-card-1', kind, null,
+      { name: ' 同名卡片 ', description: '项目简介\r\n\r\n### 视觉说明\r\n\r\n外观细节 ' });
+    expect(remote).toMatchObject({ id: 'wsagent-card-1', kind, summary: '项目简介', visualNotes: '外观细节' });
+    expect(readWsagentCreativeAsset(remote, [])).toMatchObject({ name: '同名卡片', description: '项目简介\n\n### 视觉说明\n\n外观细节' });
+    expect(useAppStore.getState().dramaAssets.characters[0]).toBe(original);
+    const repeated = await store.applyWsagentCreativeAsset('p1', remote.id, kind, remote,
+      { name: remote.name, description: '项目简介\n\n### 视觉说明\n\n外观细节' });
+    expect(repeated).toBe(remote);
+    expect(store.saveCurrentProjectSilent).toHaveBeenCalledOnce();
+  });
+
+  it('变更同步主图时保留本地参考，清空时回到现有本地图', async () => {
+    const reference = { id: 'local', kind: 'primary' as const, imageUrl: 'asset://local.png',
+      relativePath: 'local.png', prompt: '本地参考', createdAt: 1, updatedAt: 1 };
+    const original = sampleCharacter({ referenceImages: [reference], primaryReferenceImageId: reference.id,
+      voiceNotes: '本地音色', imageUrl: reference.imageUrl });
+    useAppStore.setState({ dramaAssets: { ...emptyDramaAssetLibrary(), characters: [original] } });
+    const { applyWsagentCreativeAsset } = useAppStore.getState();
+    const payload = { name: '跨端编辑', description: '新简介\n\n### 视觉说明\n\n新外观' };
+    const remote = await applyWsagentCreativeAsset('p1', original.id, 'character', original, { ...payload, image: {
+      sourceId: 'peer-123', fileName: 'imported.png', filePath: '/project/imported.png', relativePath: 'imported.png',
+      imageUrl: 'asset://imported.png',
+    } });
+    expect(remote).toMatchObject({ voiceNotes: '本地音色', primaryReferenceImageId: 'wsagent-image-peer-123',
+      imageUrl: 'asset://imported.png', referenceImages: [reference, expect.objectContaining({ id: 'wsagent-image-peer-123' })] });
+    expect(readWsagentCreativeAsset(remote, []).image?.relativePath).toBe('imported.png');
+    const cleared = await applyWsagentCreativeAsset('p1', original.id, 'character', remote, { ...payload, image: null });
+    expect(cleared).toMatchObject({ voiceNotes: '本地音色', primaryReferenceImageId: 'local',
+      imageUrl: reference.imageUrl, referenceImages: [reference] });
+  });
+
+  it('保留保存期间的新编辑，并拒绝把旧回执覆盖到当前卡片', async () => {
+    const original = sampleCharacter();
+    const wait = deferred<void>();
+    useAppStore.setState({ dramaAssets: { ...emptyDramaAssetLibrary(), characters: [original] },
+      saveCurrentProjectSilent: async (assertCurrent) => { await wait.promise; assertCurrent?.(); return 'p1'; } });
+    const { applyWsagentCreativeAsset } = useAppStore.getState();
+    const promise = applyWsagentCreativeAsset('p1', original.id, 'character', original, { name: '远端编辑', description: '' });
+    const local = sampleCharacter({ name: '保存期间的最新本地编辑' });
+    useAppStore.setState({ dramaAssets: { ...emptyDramaAssetLibrary(), characters: [local] } });
+    wait.resolve();
+    await expect(promise).rejects.toThrow('已变化');
+    expect(useAppStore.getState().dramaAssets.characters[0]).toBe(local);
+    await expect(applyWsagentCreativeAsset('p2', original.id, 'character', local, { name: '旧项目', description: '' }))
+      .rejects.toThrow('已变化');
+  });
+});
 
 it('does not commit a project character save cancelled before the queued write', async () => {
   const original = sampleCharacter();
@@ -334,6 +389,76 @@ describe('项目创作资产主图身份同步', () => {
     expect(current.imageAssetId).toBeUndefined();
   });
 
+  it('打开总览画布时批量补绑已出图的场景/道具/换装，母图优先不让变体抢占主图且不重复导入同路径图', () => {
+    const existingCharRef = {
+      id: 'ref-char-main', kind: 'primary' as const, prompt: '',
+      imageUrl: 'asset://localhost/char-001.png', relativePath: 'media/media-img-char-001.png',
+      createdAt: 1, updatedAt: 1,
+    };
+    const char1 = sampleCharacter({
+      id: 'char-001', name: '陆拾', imageUrl: existingCharRef.imageUrl, relativePath: existingCharRef.relativePath,
+      referenceImages: [existingCharRef], primaryReferenceImageId: existingCharRef.id, avatarReferenceImageId: existingCharRef.id,
+    });
+    const scene1: DramaScene = {
+      kind: 'scene', id: 'scene-001', name: '凶宅客厅', key: '凶宅客厅', summary: '', visualNotes: '',
+      importance: 'main', source: 'ai', confirmed: true, createdAt: 1, updatedAt: 1, referenceImages: [],
+    };
+    const prop1: DramaProp = {
+      kind: 'prop', id: 'prop-001', name: '超大号保温杯', key: '超大号保温杯', summary: '', visualNotes: '',
+      importance: 'main', source: 'ai', confirmed: true, createdAt: 1, updatedAt: 1, referenceImages: [],
+    };
+    useAppStore.setState({
+      dramaAssets: normalizeDramaAssetLibrary({ ...emptyDramaAssetLibrary(), characters: [char1], scenes: [scene1], props: [prop1] }),
+      nodes: [
+        // 故意把变体节点排在母场景节点前面，验证母图优先成为主图
+        { id: 'node-setup-scenevar-scene-001-01', type: 'ai-image', position: { x: 0, y: 0 }, data: {
+          type: 'ai-image', label: '【同景变化】凶宅客厅·入夜胶带布防态', status: 'success',
+          imageUrl: 'asset://localhost/scene-var.png', relativePath: 'imports/scene-var.png',
+          dramaAssetId: 'scene-001', dramaAssetKind: 'scene',
+        } },
+        { id: 'node-setup-scene-001', type: 'ai-image', position: { x: 0, y: 0 }, data: {
+          type: 'ai-image', label: '【场景四视图】凶宅客厅', status: 'success',
+          imageUrl: 'asset://localhost/scene-main.png', relativePath: 'imports/scene-main.png',
+          dramaAssetId: 'scene-001', dramaAssetKind: 'scene',
+        } },
+        { id: 'node-setup-prop-001', type: 'ai-image', position: { x: 0, y: 0 }, data: {
+          type: 'ai-image', label: '【道具定妆】超大号保温杯', status: 'success',
+          imageUrl: 'asset://localhost/prop-1.png', relativePath: 'imports/prop-1.png',
+          dramaAssetId: 'prop-001', dramaAssetKind: 'prop',
+        } },
+        { id: 'node-setup-char-001', type: 'ai-image', position: { x: 0, y: 0 }, data: {
+          type: 'ai-image', label: '【人物定妆】陆拾', status: 'success',
+          imageUrl: 'asset://localhost/char-001.png', relativePath: 'media/media-img-char-001.png',
+          dramaAssetId: 'char-001', dramaAssetKind: 'character',
+        } },
+        { id: 'node-setup-outfit-char-001-01', type: 'ai-image', position: { x: 0, y: 0 }, data: {
+          type: 'ai-image', label: '【同人换装】陆拾·试睡全副武装', status: 'success',
+          imageUrl: 'asset://localhost/outfit-1.png', relativePath: 'imports/outfit-1.png',
+          dramaAssetId: 'char-001', dramaAssetKind: 'character',
+        } },
+      ],
+    });
+    useAppStore.getState().syncAllDramaAssetImagesFromNodes();
+    const { characters, scenes, props } = useAppStore.getState().dramaAssets;
+    expect(scenes[0].referenceImages).toHaveLength(2);
+    expect(scenes[0].imageNodeId).toBe('node-setup-scene-001');
+    expect(scenes[0].relativePath).toBe('imports/scene-main.png');
+    expect(props[0].referenceImages).toHaveLength(1);
+    expect(props[0].relativePath).toBe('imports/prop-1.png');
+    expect(characters[0].referenceImages).toHaveLength(2);
+    expect(characters[0].primaryReferenceImageId).toBe('ref-char-main');
+    expect(characters[0].referenceImages?.[1]).toMatchObject({ sourceNodeId: 'node-setup-outfit-char-001-01', relativePath: 'imports/outfit-1.png' });
+    // 回写后的库必须严格满足原生保存的 sameNormalized(normalizeDramaAssetLibrary) 等价校验（不触发 invalid-drama-assets）
+    const afterSync = useAppStore.getState().dramaAssets;
+    expect(projectModelSourceToken(JSON.parse(JSON.stringify(afterSync)))).toBe(
+      projectModelSourceToken(JSON.parse(JSON.stringify(normalizeDramaAssetLibrary(afterSync)))),
+    );
+    expect(useAppStore.getState().saveCurrentProjectSilent).toHaveBeenCalledOnce();
+    // 二次调用幂等不重复保存
+    useAppStore.getState().syncAllDramaAssetImagesFromNodes();
+    expect(useAppStore.getState().saveCurrentProjectSilent).toHaveBeenCalledOnce();
+  });
+
   it('新增次参考不改变导入主图，替换当前参考或编辑主视觉同步完整身份', async () => {
     const first = { id: 'first', kind: 'primary' as const, imageUrl: 'asset://localhost/first.png', assetId: 'first-index',
       relativePath: 'first.png', filePath: '/project/first.png', prompt: '', createdAt: 1, updatedAt: 1 };
@@ -574,6 +699,29 @@ describe('角色声音移除与画布来源', () => {
     const edge = state.edges.find((item) => item.target === id);
     expect(edge).toBeDefined();
     expect(state.nodes.find((node) => node.id === edge?.source)?.data.audioUrl).toBe('https://cdn/voice.wav');
+  });
+
+  it.each([
+    { preference: 'general/recent', expectedModel: 'general/recent', expectedProvider: 'general' },
+    { preference: 'legacy::group/voice', expectedModel: 'group/voice', expectedProvider: 'legacy' },
+    { preference: 'general/recent', projectAudio: 'comfyui/dub', expectedModel: 'comfyui/workflow',
+      expectedProvider: 'comfyui', workflowId: 'dub' },
+  ])('配音使用项目默认或最近的音频模型 $expectedModel', ({ preference, projectAudio, expectedModel, expectedProvider, workflowId }) => {
+    setupVoice();
+    const [project] = useAppStore.getState().projects;
+    useAppStore.setState({ projects: [{ ...project, settings: { defaultModels: { audio: projectAudio } } }] });
+    localStorage.setItem('canvas-model-prefs', JSON.stringify({ 'ai-audio': preference }));
+    const id = useAppStore.getState().createVoiceOverNodeFromCharacterVoice('project', 'char_1', 'voice');
+    const { nodes, edges } = useAppStore.getState();
+    const voiceOver = nodes.find((node) => node.id === id);
+    expect(voiceOver?.data).toMatchObject({ role: 'generator', audioPurpose: 'speech',
+      model: expectedModel, provider: expectedProvider });
+    expect(voiceOver?.data.workflowId).toBe(workflowId);
+    const edge = edges.find((item) => item.target === id);
+    expect(edge).toMatchObject({ sourceHandle: 'right', targetHandle: 'left' });
+    const source = nodes.find((node) => node.id === edge?.source);
+    expect(source?.data).toMatchObject({ role: 'source', audioUrl: 'https://cdn/voice.wav' });
+    expect(source?.data.model).toBeUndefined();
   });
 
   it('原关联节点已删除时可移除声音，不创建替代节点', async () => {
@@ -1102,31 +1250,6 @@ describe('dramaAssets store', () => {
     expect(globalId).toBeTruthy();
     expect(globalId).not.toBe('char_1');
     expect(useAppStore.getState().globalCharacters[0].id).toBe(globalId);
-  });
-
-  it('createImageNodeFromDramaAsset creates node, fills prompt, binds', () => {
-    useAppStore.setState({
-      dramaAssets: {
-        ...emptyDramaAssetLibrary(),
-        characters: [sampleCharacter()],
-      },
-      nodes: [],
-    });
-
-    const nodeId = useAppStore.getState().createImageNodeFromDramaAsset('character', 'char_1');
-    expect(nodeId).toBeTruthy();
-
-    const nodes = useAppStore.getState().nodes;
-    expect(nodes).toHaveLength(1);
-    const node = nodes[0];
-    expect(node.type).toBe('ai-image');
-    expect(node.data.dramaAssetId).toBe('char_1');
-    expect(node.data.prompt).toContain('定妆');
-    expect(node.data.prompt).toContain('主角');
-    expect(node.data.aspectRatio).toBe('3:4');
-
-    const asset = useAppStore.getState().dramaAssets.characters[0];
-    expect(asset.imageNodeId).toBe(nodeId);
   });
 
   it('confirm and delete asset', () => {

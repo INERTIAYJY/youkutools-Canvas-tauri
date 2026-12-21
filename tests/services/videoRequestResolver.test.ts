@@ -31,6 +31,20 @@ describe('resolveVideoSubmissionControls', () => {
     });
   });
 
+  it('keeps the selected GRSAI model duration until the adapter can validate it', () => {
+    const wan = { provider: 'grsai', model: 'grsai/wan-3.0' };
+    expect(resolveVideoSubmissionControls({ ...wan, seedanceDuration: 30, videoFrames: 361 }))
+      .toMatchObject({ seedanceDuration: 30, videoFrames: undefined });
+    expect(resolveVideoSubmissionControls({ ...wan, seedanceDuration: 31 }))
+      .toMatchObject({ seedanceDuration: 31 });
+    expect(resolveVideoSubmissionControls({ ...wan, videoFrames: 721 }))
+      .toMatchObject({ seedanceDuration: 30 });
+    expect(resolveVideoSubmissionControls({ provider: 'grsai', model: 'agnes-video-2.5', seedanceDuration: 3.5 }))
+      .toMatchObject({ seedanceDuration: 3.5 });
+    expect(resolveVideoSubmissionControls({ provider: 'grsai', model: 'grsai/minimax-h3', seedanceDuration: 30 }))
+      .toMatchObject({ seedanceDuration: 15, videoFrames: 361 });
+  });
+
   it.each([19, 30, -1, undefined])('defers official duration %s to model-aware normalization', (duration) => {
     expect(resolveVideoSubmissionControls({
       provider: 'volcengine',
@@ -71,6 +85,16 @@ function params(overrides: Partial<AIVideoGenParams> = {}): AIVideoGenParams {
     ...overrides,
   };
 }
+
+it('视频提示词按最终 Unicode 码点上限校验，并允许声明的长时长', () => {
+  const capability: VideoModelCapability = { promptMaxCharacters: 10, minDuration: 4, maxDuration: 120 };
+  expect(() => resolveCanonicalVideoRequest(params({ prompt: '🎥'.repeat(10), seedanceDuration: 120 }), { capability })).not.toThrow();
+  expect(() => resolveCanonicalVideoRequest(params({ prompt: '🎥'.repeat(11) }), { capability })).toThrow('最多支持 10');
+  expect(() => resolveCanonicalVideoRequest(params(), { capability: { promptMaxCharacters: 0 } })).toThrow('必须是正整数');
+  expect(() => resolveCanonicalVideoRequest(params(), { capability: {
+    promptMaxCharacters: 3, inputConstraints: { promptMinCharacters: 4 },
+  } })).toThrow('不小于最少字符数');
+});
 
 function reference(
   kind: MediaReference['kind'],

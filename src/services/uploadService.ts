@@ -3,13 +3,13 @@
  * 将 asset://localhost/... 或 data:... 等本地媒体转为模型可读取的 URL
  *
  * 上传策略：
- *  - APIMart 连接 → /uploads/images（仅图片，需 API Key）
+ *  - APIMart 连接 → /uploads/images、/uploads/audios、/uploads/videos（需 API Key）
  *  - ToAPIs 连接 → 当前站点 /uploads/{images,videos,audios}（仅使用该连接 Key）
  *  - LibAPI 连接 → /v1/files（仅使用该连接 Key）
  *  - MiniMax 官方连接 → /v1/files/upload（返回当前连接的 mm_file 素材引用）
  *  - 火山方舟官方连接 → 私有北京 TOS 公网上传、内网预签名链接（只在内存缓存）
  *  - 内置中转站 → 优先专用上传或随模型请求传文件，不改传图床
- *  - 其他连接 → 启用的连接图片图床或全局公共托管（默认 Uguu）
+ *  - 其他连接 → 启用的连接图片图床或用户选定的全局公共托管
  *
  * 缓存策略：
  *  - 内存缓存：同一进程内即时复用
@@ -28,7 +28,6 @@ import {
   type MediaDataUrlBudget,
   type MediaDataUrlKind,
 } from './fileService';
-import { invoke } from '@tauri-apps/api/core';
 import { lstat } from '@tauri-apps/plugin-fs';
 import { prepareReferenceImageUpload, prepareApimartImageUpload } from './ai/referenceImageUpload';
 import { corsSafeFetch } from './ai/httpTransport';
@@ -36,19 +35,16 @@ import { getProviderPolicy, resolveProviderCatalogId, type ProviderPolicy } from
 import { sha256BytesHex } from './mediaDataUrl';
 import { redactModelProtocolError, redactModelProtocolErrorText } from './ai/modelProtocolHttp';
 import { assertMinimaxResponse, resolveMinimaxBaseUrl } from './ai/providers/minimaxModelManifest';
+import { assertMetasoBaseUrl, METASO_BASE_URL } from './ai/providers/metasoModelManifest';
 import type { ApiProviderConfig } from '../types';
-import { uploadCustomImage } from './imageHostingService';
-import { startUploadDiagnostics, logUploadFailureResponse, logUploadNetworkFailure, logUploadTransport } from './uploadDiagnostics';
+import { assertImageHostingEndpointAvailable, uploadCustomImage } from './imageHostingService';
 import { resolveGlobalImageHosting } from './imageHostingTemplates';
 import type { ImageHostingConfig, PublicImageHostingProvider } from '../types/imageHosting';
 import { assertVolcengineTosEndpoint, assertVolcengineTosMediaSize, uploadVolcengineTosReference } from './ai/providers/volcengineTosUpload';
 
 const DEFAULT_UPLOAD_BASE = APIMART_BASE_URL;
 
-/** uguu.se 免费图床上传地址 */
-const UGUU_UPLOAD_URL = 'https://uguu.se/upload';
-
-/** 上传缓存 TTL：2.5 小时，给图床地址失效预留半小时安全窗口 */
+/** 上传缓存 TTL：2.5 小时。 */
 const UPLOAD_TTL_MS = 150 * 60 * 1000;
 
 /** localStorage key */
@@ -71,6 +67,7 @@ interface UploadIdentity {
 }
 
 type MinimaxFilePurpose = 'video_generation_input' | 'image_generation_input';
+type MetasoVideoUploadMode = 'h3' | 'seedance-mini';
 
 type UploadConnection = Readonly<Pick<ApiProviderConfig, 'catalogId' | 'baseUrl' | 'apiKey' | 'imageHosting' | 'tosUpload'> & {
   kind: MediaDataUrlKind;
@@ -78,7 +75,7 @@ type UploadConnection = Readonly<Pick<ApiProviderConfig, 'catalogId' | 'baseUrl'
 }>;
 
 function dedicatedUploadForKind(policy: Readonly<ProviderPolicy>, kind: MediaDataUrlKind): ProviderPolicy['upload'] {
-  return policy.upload === 'apimart' && kind !== 'image' ? undefined : policy.upload;
+  return policy.upload === 'apimart' && kind === 'other' ? undefined : policy.upload;
 }
 
 function captureUploadConnection(provider: string, kind: MediaDataUrlKind = 'image'): UploadConnection {
@@ -89,22 +86,34 @@ function captureUploadConnection(provider: string, kind: MediaDataUrlKind = 'ima
   // 专用上传及禁止公共托管的连接忽略无效图床配置，也不把它纳入缓存与换配置检查。
   const allowsHosting = !upload && policy.publicUploadFallback !== 'deny';
   const imageHosting = allowsHosting ? connection?.imageHosting : undefined;
-  const useGlobalHosting = allowsHosting && kind !== 'other' && !(kind === 'image' && imageHosting?.enabled);
+  const connectionHosting = kind === 'image' && imageHosting?.enabled ? imageHosting : undefined;
+  const globalConfig = allowsHosting && kind !== 'other' && !connectionHosting
+    ? resolveGlobalImageHosting(config.imageHosting)
+    : undefined;
+  if (connectionHosting) assertImageHostingEndpointAvailable(connectionHosting, connection?.baseUrl);
+  if (globalConfig) assertImageHostingEndpointAvailable(globalConfig);
   return { catalogId: connection?.catalogId, baseUrl: connection?.baseUrl, apiKey: connection?.apiKey?.trim() ?? '',
     imageHosting: imageHosting ? structuredClone(imageHosting) : undefined, kind,
     tosUpload: upload === 'volcengine-tos' && connection?.tosUpload ? structuredClone(connection.tosUpload) : undefined,
-    globalImageHosting: useGlobalHosting ? {
-      provider: config.imageHosting?.provider ?? 'uguu', config: resolveGlobalImageHosting(config.imageHosting),
+    globalImageHosting: globalConfig && config.imageHosting ? {
+      provider: config.imageHosting.provider, config: globalConfig,
     } : undefined };
 }
 
 function assertUploadConnection(provider: string, expected: UploadConnection): void {
-  const current = captureUploadConnection(provider, expected.kind);
+  const changed = '参考素材上传期间连接配置已变化（含图床设置），请重新发起';
+  let current: UploadConnection;
+  try {
+    current = captureUploadConnection(provider, expected.kind);
+  } catch (cause) {
+    // 上传前已验证配置。现在缺少图床或地址失效，同样属于配置变化。
+    throw new Error(changed, { cause });
+  }
   if (current.catalogId !== expected.catalogId || current.baseUrl !== expected.baseUrl || current.apiKey !== expected.apiKey
     || JSON.stringify(current.imageHosting) !== JSON.stringify(expected.imageHosting)
     || JSON.stringify(current.tosUpload) !== JSON.stringify(expected.tosUpload)
     || JSON.stringify(current.globalImageHosting) !== JSON.stringify(expected.globalImageHosting)) {
-    throw new Error('参考素材上传期间连接配置已变化（含图床设置），请重新发起');
+    throw new Error(changed);
   }
 }
 
@@ -674,62 +683,100 @@ async function readMinimaxUploadResponse(response: Response, signal?: AbortSigna
 
 /** 官方素材直传失败不回退公共图床；私有引用只交付给本次连接及上传用途。 */
 async function uploadToMinimax(url: string, connection: UploadConnection, kind: MediaDataUrlKind,
-  purpose: MinimaxFilePurpose, signal?: AbortSignal, source?: UploadIdentity['source']): Promise<string> {
+  purpose: MinimaxFilePurpose, signal?: AbortSignal, source?: UploadIdentity['source'],
+  metaso?: { connectionId: string; mode: MetasoVideoUploadMode }): Promise<string> {
+  const metasoConnectionId = metaso?.connectionId;
   const apiKey = connection.apiKey?.trim();
-  if (!apiKey) throw new Error('MiniMax 素材上传失败：请在「设置 → API Key → MiniMax 官方」填写当前连接的 Key');
-  const baseUrl = resolveMinimaxBaseUrl(connection.baseUrl);
+  const providerName = metasoConnectionId ? '秘塔' : 'MiniMax';
+  if (!apiKey) throw new Error(metasoConnectionId ? '秘塔素材上传失败，请填写当前连接的 API Key'
+    : 'MiniMax 素材上传失败：请在「设置 → API Key → MiniMax 官方」填写当前连接的 Key');
+  const baseUrl = metasoConnectionId
+    ? assertMetasoBaseUrl(connection.baseUrl?.trim() || METASO_BASE_URL)
+    : resolveMinimaxBaseUrl(connection.baseUrl);
   const { blob, ext } = await urlToBlob(url, kind, undefined, signal, source);
   const limitMb = purpose === 'image_generation_input' ? 64
     : kind === 'image' ? 30 : kind === 'video' ? 50 : kind === 'audio' ? 15 : 0;
   if (!limitMb) throw new Error('MiniMax 官方上传仅支持图片、视频或音频参考');
-  if (!blob.size || blob.size > limitMb * 1024 * 1024) throw new Error(`MiniMax ${mediaKindLabel(kind)}必须为非空文件，单个文件不能超过 ${limitMb} MB`);
+  if (!blob.size || blob.size > limitMb * 1024 * 1024) throw new Error(`${providerName} ${mediaKindLabel(kind)}必须为非空文件，单个文件不能超过 ${limitMb} MB`);
   const mimeExtension = ext.toLowerCase().split(';')[0];
   const pathExtension = localMediaUrlToPath(url)?.match(/\.([a-z0-9]+)$/i)?.[1]?.toLowerCase();
   const extension = mimeExtension === 'octet-stream' && pathExtension ? pathExtension : mimeExtension;
   const aliases: Record<string, string> = { jpeg: 'jpg', quicktime: 'mov', mpeg: 'mp3', 'x-wav': 'wav', wave: 'wav', 'vnd.wave': 'wav' };
   const filenameExt = aliases[extension] ?? extension;
   const allowed = kind === 'image' ? ['jpg', 'png', 'webp', 'heic', 'heif'] : kind === 'video' ? ['mp4', 'mov'] : ['mp3', 'wav'];
-  if (!allowed.includes(filenameExt)) throw new Error(`MiniMax ${mediaKindLabel(kind)}格式不支持，请改用${kind === 'image' ? ' JPG / PNG / WebP / HEIC / HEIF' : kind === 'video' ? ' MP4 / MOV' : ' MP3 / WAV'}`);
+  if (!allowed.includes(filenameExt)) throw new Error(`${providerName} ${mediaKindLabel(kind)}格式不支持，请改用${kind === 'image' ? ' JPG / PNG / WebP / HEIC / HEIF' : kind === 'video' ? ' MP4 / MOV' : ' MP3 / WAV'}`);
   const form = new FormData();
   form.append('purpose', purpose);
   form.append('file', blob, `reference.${filenameExt}`);
+  if (metasoConnectionId) assertUploadConnection(metasoConnectionId, connection);
   const response = await corsSafeFetch(`${baseUrl}/v1/files/upload`, {
     method: 'POST', headers: { Authorization: `Bearer ${apiKey}` }, body: form, signal,
   }).catch((error: unknown) => {
     signal?.throwIfAborted();
     if (error instanceof Error && error.name === 'AbortError') throw error;
-    throw new Error('MiniMax 官方参考素材上传失败，本轮尚未提交生成请求。请检查连接后重试。', { cause: error });
+    throw new Error(`${metasoConnectionId ? '秘塔' : 'MiniMax 官方'}参考素材上传失败，本轮尚未提交生成请求。请检查连接后重试。`, { cause: error });
   });
   const payload = await readMinimaxUploadResponse(response, signal);
   assertMinimaxResponse(payload);
-  if (!response.ok) throw new Error(`MiniMax ${mediaKindLabel(kind)}上传失败（HTTP ${response.status}），请核对当前连接与文件限制`);
-  const result = payload as { base_resp?: { status_code?: unknown }; file?: { file_id?: unknown } } | null;
+  if (!response.ok) throw new Error(`${providerName} ${mediaKindLabel(kind)}上传失败（HTTP ${response.status}），请核对当前连接与文件限制`);
+  const result = payload as { base_resp?: { status_code?: unknown }; file?: { file_id?: unknown; download_url?: unknown } } | null;
   const fileId = result?.file?.file_id;
-  if (result?.base_resp?.status_code !== 0 || typeof fileId !== 'string' || !/^[1-9]\d{0,19}$/.test(fileId)) {
-    throw new Error('MiniMax 上传未返回有效文件 ID，本次尚未提交生成请求');
+  if ((metasoConnectionId || result?.base_resp?.status_code === 0) && typeof fileId === 'string' && /^[1-9]\d{0,19}$/.test(fileId)) {
+    return `mm_file://${fileId}`;
   }
-  return `mm_file://${fileId}`;
+  const download = result?.file?.download_url;
+  if (metaso?.mode === 'h3' && typeof download === 'string' && isRemoteMediaUrl(download)) {
+    const url = new URL(download);
+    if (url.protocol === 'https:' && !url.username && !url.password) return download;
+  }
+  throw new Error(`${providerName} 上传未返回有效文件 ID，本次尚未提交生成请求`);
 }
 
 // ── APIMart 上传 ──
 
-async function uploadToApimart(url: string, apimartConfig: UploadConnection, signal?: AbortSignal, source?: UploadIdentity['source']): Promise<string> {
-  const apiKey = apimartConfig?.apiKey?.trim() || '';
-  const uploadBaseUrl = (apimartConfig?.baseUrl || DEFAULT_UPLOAD_BASE).trim().replace(/\/+$/, '');
+const APIMART_UPLOAD_PATHS = {
+  image: '/uploads/images',
+  audio: '/uploads/audios?retention_days=3',
+  video: '/uploads/videos?retention_days=3',
+} as const;
+
+async function uploadToApimart(
+  url: string,
+  connection: UploadConnection,
+  signal: AbortSignal,
+  source: UploadIdentity['source'],
+  beforeUpload: () => void,
+): Promise<string> {
+  const { kind, apiKey } = connection;
+  if (kind === 'other') throw new Error('APIMart 参考素材上传仅支持图片、音频和视频');
+  const label = kind === 'image' ? '图片' : mediaKindLabel(kind);
+  const uploadBaseUrl = (connection.baseUrl || DEFAULT_UPLOAD_BASE).trim().replace(/\/+$/, '');
 
   if (!apiKey) {
-    throw new Error('未配置 APIMart 的 API Key，无法上传图片\n请在「设置 → API Key → APIMart」中配置');
+    throw new Error(`未配置 APIMart 的 API Key，无法上传${label}\n请在「设置 → API Key → APIMart」中配置`);
   }
 
-  const original = await urlToBlob(url, 'image', undefined, signal, source, false);
-  const blob = await prepareApimartImageUpload(original.blob, signal);
-  const ext = blob.type === 'image/png' ? 'png' : blob.type === 'image/jpeg' ? 'jpg' : original.ext;
-  signal?.throwIfAborted();
+  const original = await urlToBlob(url, kind, undefined, signal, source, false);
+  let blob = original.blob;
+  let ext = original.ext;
+  if (kind === 'image') {
+    blob = await prepareApimartImageUpload(blob, signal);
+    ext = blob.type === 'image/png' ? 'png' : blob.type === 'image/jpeg' ? 'jpg' : ext;
+  } else {
+    const limitMiB = kind === 'audio' ? 15 : 50;
+    if (!blob.size) throw new Error(`APIMart ${label}文件为空`);
+    if (blob.size > limitMiB * 1024 * 1024) {
+      throw new Error(`APIMart ${label}单个文件不能超过 ${limitMiB} MiB`);
+    }
+    ext = publicUploadExtension(url, kind, ext);
+  }
 
   const formData = new FormData();
   formData.append('file', blob, `canvas-upload-${Date.now()}.${ext}`);
 
-  const resp = await corsSafeFetch(`${uploadBaseUrl}/uploads/images`, {
+  signal.throwIfAborted();
+  beforeUpload();
+  const resp = await corsSafeFetch(`${uploadBaseUrl}${APIMART_UPLOAD_PATHS[kind]}`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${apiKey}` },
     body: formData,
@@ -738,138 +785,16 @@ async function uploadToApimart(url: string, apimartConfig: UploadConnection, sig
 
   if (!resp.ok) {
     const errBody = await resp.text().catch(() => '');
-    throw new Error(`图片上传失败 (${resp.status}): ${redactModelProtocolErrorText(errBody, apiKey).slice(0, 200)}`);
+    throw new Error(`${label}上传失败 (${resp.status}): ${redactModelProtocolErrorText(errBody, apiKey).slice(0, 200)}`);
   }
 
-  const result = (await resp.json()) as { url?: unknown };
-  signal?.throwIfAborted();
-  if (typeof result.url !== 'string' || !isRemoteMediaUrl(result.url)) {
-    throw new Error('图片上传失败: 未返回有效公网 URL');
+  const result = (await resp.json()) as { url?: unknown } | null;
+  signal.throwIfAborted();
+  if (typeof result?.url !== 'string' || !isRemoteMediaUrl(result.url)) {
+    throw new Error(`${label}上传失败: 未返回有效公网 URL`);
   }
 
   return result.url;
-}
-
-// ── uguu.se 免费图床上传 ──
-
-/** 将单文件 FormData 序列化为 base64 multipart；调用前已执行严格字节预算。 */
-async function formDataToBase64(
-  formData: FormData,
-  kind: MediaDataUrlKind,
-  signal?: AbortSignal,
-): Promise<{ body: string; contentType: string }> {
-  if (signal?.aborted) throw abortReason(signal);
-  const boundary = '----WebKitFormBoundary' + Math.random().toString(36).substring(2);
-  const encoder = new TextEncoder();
-
-  // uploadToUguu 只 append 了一个 files[] 字段，直接用 get 取值
-  const file = formData.get('files[]');
-  if (!(file instanceof Blob)) throw new Error('FormData 中未找到文件');
-  assertMediaDataUrlSize(file.size, kind, mediaKindLabel(kind));
-
-  const filename = (file as File).name || 'blob';
-  let header = `--${boundary}\r\n`;
-  header += `Content-Disposition: form-data; name="files[]"; filename="${filename}"\r\n`;
-  header += `Content-Type: ${file.type || 'application/octet-stream'}\r\n\r\n`;
-  const fileBytes = new Uint8Array(await file.arrayBuffer());
-  if (signal?.aborted) throw abortReason(signal);
-  const body = await bytePartsToBase64Async([
-    encoder.encode(header),
-    fileBytes,
-    encoder.encode(`\r\n--${boundary}--\r\n`),
-  ], signal);
-  return { body, contentType: `multipart/form-data; boundary=${boundary}` };
-}
-
-let uploadRequestSequence = 0;
-
-async function uploadToUguu(
-  url: string,
-  kind: MediaDataUrlKind,
-  signal?: AbortSignal,
-  source?: UploadIdentity['source'],
-): Promise<string> {
-  const { blob, ext } = await urlToBlob(url, kind, undefined, signal, source);
-
-  const formData = new FormData();
-  formData.append('files[]', blob, `canvas-upload-${Date.now()}.${publicUploadExtension(url, kind, ext)}`);
-  const diagnostic = startUploadDiagnostics('uguu', UGUU_UPLOAD_URL, formData);
-
-  // Tauri 环境：走 Rust proxy_fetch 绕过浏览器 CORS
-  if (isTauriEnv()) {
-    const { body, contentType } = await formDataToBase64(formData, kind, signal);
-    const requestId = `media-upload-${Date.now()}-${uploadRequestSequence += 1}`;
-    const cancelNativeRequest = () => {
-      void invoke('cancel_proxy_fetch', { requestId }).catch((error) => {
-        console.warn('[uploadService] 取消原生上传失败:', error);
-      });
-    };
-    signal?.addEventListener('abort', cancelNativeRequest, { once: true });
-    let result: { status: number; body: string; headers?: [string, string][]; uploadDiagnostics?: unknown };
-    const headers: [string, string][] = [
-      ['Content-Type', contentType],
-      ['User-Agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'],
-      ['Accept', '*/*'],
-      ['Accept-Language', 'zh-CN,zh;q=0.9,en;q=0.8'],
-    ];
-    logUploadTransport(diagnostic, { transport: 'tauri-buffered', requestId, contentType, headers,
-      wireBytes: body.length * 3 / 4 - (body.endsWith('==') ? 2 : body.endsWith('=') ? 1 : 0) });
-    try {
-      if (signal?.aborted) throw abortReason(signal);
-      result = await invoke<typeof result>('proxy_fetch', {
-        req: {
-          requestId,
-          url: UGUU_UPLOAD_URL,
-          method: 'POST',
-          headers,
-          body,
-          ...(diagnostic ? { uploadDiagnosticId: diagnostic.id } : {}),
-        },
-      });
-      if (signal?.aborted) throw abortReason(signal);
-      logUploadTransport(diagnostic, { transport: 'tauri-buffered', requestId, native: result.uploadDiagnostics });
-    } catch (cause) {
-      logUploadNetworkFailure(diagnostic, cause);
-      throw cause;
-    } finally {
-      signal?.removeEventListener('abort', cancelNativeRequest);
-    }
-
-    if (result.status < 200 || result.status >= 300) {
-      if (diagnostic) {
-        try {
-          const bytes = Uint8Array.from(atob(result.body), (char) => char.charCodeAt(0));
-          await logUploadFailureResponse(diagnostic, new Response(bytes, { status: result.status, headers: result.headers }), signal);
-        } catch { /* 诊断解码失败也必须保留下面的原始 HTTP 错误。 */ }
-      }
-      const errBody = (() => { try { return atob(result.body); } catch { return result.body; } })();
-      throw new Error(`Uguu 上传失败 (${result.status}): ${errBody.slice(0, 200)}`);
-    }
-
-    const json = JSON.parse(atob(result.body)) as { success: boolean; files?: Array<{ url: string }> };
-    const publicUrl = json?.files?.[0]?.url;
-    if (!publicUrl) throw new Error('Uguu 未返回图片 URL');
-    return publicUrl;
-  }
-
-  // 浏览器开发模式：直接 fetch（ugu.se 无 CORS 头，仅在开发代理下可用）
-  logUploadTransport(diagnostic, { transport: 'browser-fetch' });
-  let resp: Response;
-  try { resp = await fetch(UGUU_UPLOAD_URL, { method: 'POST', body: formData, signal }); }
-  catch (cause) { logUploadNetworkFailure(diagnostic, cause); throw cause; }
-
-  if (!resp.ok) {
-    const errBody = await resp.text().catch(() => '');
-    if (diagnostic) await logUploadFailureResponse(diagnostic,
-      new Response(errBody, { status: resp.status, headers: resp.headers }), signal).catch(() => undefined);
-    throw new Error(`Uguu 上传失败 (${resp.status}): ${errBody.slice(0, 200)}`);
-  }
-
-  const result = (await resp.json()) as { success: boolean; files?: Array<{ url: string }> };
-  const publicUrl = result?.files?.[0]?.url;
-  if (!publicUrl) throw new Error('Uguu 未返回图片 URL');
-
-  return publicUrl;
 }
 
 // ── 缓存查/写 ──
@@ -932,15 +857,29 @@ export function uploadMinimaxImageReference(url: string, provider: string, signa
   return uploadReference(url, provider, 'image', signal, 'image_generation_input');
 }
 
+/** 使用当前秘塔连接直传视频参考素材。Seedance Mini 要求返回私有文件 ID。 */
+export function uploadMetasoVideoReference(
+  url: string, provider: string, kind: 'image' | 'video' | 'audio', signal?: AbortSignal,
+  mode: MetasoVideoUploadMode = 'h3',
+): Promise<string> {
+  return uploadReference(url, provider, kind, signal, 'video_generation_input', mode);
+}
+
 async function uploadReference(
   url: string,
   provider: string,
   kind: MediaDataUrlKind,
   signal?: AbortSignal,
   minimaxPurpose: MinimaxFilePurpose = 'video_generation_input',
+  metasoVideo?: MetasoVideoUploadMode,
 ): Promise<string> {
   const providerConfig = useAppStore.getState().config.providers[provider];
-  const policy = getProviderPolicy(resolveProviderCatalogId(provider, providerConfig));
+  const catalogId = resolveProviderCatalogId(provider, providerConfig);
+  const policy = getProviderPolicy(catalogId);
+  if (metasoVideo) {
+    if (catalogId !== 'metaso' || !providerConfig || !isLocalImageUrl(url)) throw new Error('秘塔上传仅接收当前连接的本机素材');
+    assertMetasoBaseUrl(providerConfig.baseUrl?.trim() || METASO_BASE_URL);
+  }
   const usesTos = policy.upload === 'volcengine-tos';
   const isMinimaxImage = minimaxPurpose === 'image_generation_input';
   if (isMinimaxImage) {
@@ -964,8 +903,11 @@ async function uploadReference(
   if (policy.referenceTransport === 'request-files') {
     throw new Error('万象本地参考素材须随模型请求提交文件；当前调用路径仅接收公网 URL，请配置该模型支持的文件或内联传输协议，不会改传全局图床');
   }
-  if (policy.publicUploadFallback === 'deny' && !dedicatedUploadForKind(policy, kind)) {
+  if (policy.publicUploadFallback === 'deny' && !metasoVideo && !dedicatedUploadForKind(policy, kind)) {
     throw new Error(`当前内置连接尚未接入${mediaKindLabel(kind)}独立文件上传，请使用模型支持的文件或内联传输协议，或公开可访问的 HTTPS 素材地址；不会改传图床`);
+  }
+  if (kind === 'other' && !dedicatedUploadForKind(policy, kind)) {
+    throw new Error('公共图床仅支持图片、视频和音频参考素材');
   }
   if (uploadQueueQuarantine) throw new UploadQueueQuarantinedError();
   const connection = captureUploadConnection(provider, kind);
@@ -975,10 +917,13 @@ async function uploadReference(
   }
   const identity = await cacheKey(url, provider, kind, connection, signal);
   assertUploadConnection(provider, connection);
-  const key = isMinimaxImage ? `${identity.key}:image_generation_input` : identity.key;
+  const key = isMinimaxImage ? `${identity.key}:image_generation_input`
+    : metasoVideo === 'seedance-mini' ? `${identity.key}:metaso-seedance-mini`
+    : identity.key;
 
   // 查缓存（内存 → localStorage），命中且未过期则直接返回
-  const cached = identity.cacheable ? getCachedUrl(key, !usesTos) : null;
+  const persistCache = !usesTos && !metasoVideo;
+  const cached = identity.cacheable ? getCachedUrl(key, persistCache) : null;
   if (cached) return cached;
 
   const existing = pendingUploads.get(key);
@@ -995,12 +940,12 @@ async function uploadReference(
   const pending = runUploadSerially(async (operationSignal) => {
     assertUploadConnection(provider, connection);
     // 排队期间另一个调用可能已完成上传，再查一次缓存避免重复传输。
-    const queuedCached = identity.cacheable ? getCachedUrl(key, !usesTos) : null;
+    const queuedCached = identity.cacheable ? getCachedUrl(key, persistCache) : null;
     if (queuedCached) return queuedCached;
 
-    const upload = dedicatedUploadForKind(getProviderPolicy(resolveProviderCatalogId(provider, connection)), kind);
+    const upload = metasoVideo ? 'minimax' : dedicatedUploadForKind(getProviderPolicy(resolveProviderCatalogId(provider, connection)), kind);
     const customImageHosting = upload ? undefined : kind === 'image' && connection.imageHosting?.enabled ? connection.imageHosting
-      : connection.globalImageHosting?.provider !== 'uguu' ? connection.globalImageHosting?.config : undefined;
+      : connection.globalImageHosting?.config;
     let customUrl: string | undefined;
     if (customImageHosting && kind !== 'other') {
       const { blob, ext } = await urlToBlob(url, kind, undefined, operationSignal, identity.source);
@@ -1016,15 +961,18 @@ async function uploadReference(
       : upload === 'libapi'
       ? await uploadToLibapi(url, connection, kind, operationSignal, identity.source)
       : upload === 'minimax'
-      ? await uploadToMinimax(url, connection, kind, minimaxPurpose, operationSignal, identity.source)
+      ? await uploadToMinimax(url, connection, kind, minimaxPurpose, operationSignal, identity.source,
+        metasoVideo ? { connectionId: provider, mode: metasoVideo } : undefined)
       : upload === 'apimart'
-      ? await uploadToApimart(url, connection, operationSignal, identity.source)
-      : await uploadToUguu(url, kind, operationSignal, identity.source));
+      ? await uploadToApimart(url, connection, operationSignal, identity.source,
+        () => assertUploadConnection(provider, connection))
+      : undefined);
+    if (!publicUrl) throw new Error('当前连接没有可用的参考素材上传方式');
 
     // 写入双层缓存（2.5 小时有效期）
     operationSignal.throwIfAborted();
     assertUploadConnection(provider, connection);
-    if (identity.cacheable) setCachedUrl(key, publicUrl, !usesTos);
+    if (identity.cacheable) setCachedUrl(key, publicUrl, persistCache);
     return publicUrl;
   }, controller.signal).catch((err) => {
     const sourceType = isMediaDataUrl(url) ? 'data' : url.split(':', 1)[0] || 'unknown';
@@ -1052,7 +1000,7 @@ async function uploadReference(
  *
  * @param url     原始 URL（方舟统一经 TOS；其他连接公网原样返回）
  * @param options.provider 提供商标识，决定上传图床
- * @param options.mode     目标形态：'publicUrl'（默认）| 'dataUrl'
+ * @param options.mode     可显式指定 'publicUrl' 或 'dataUrl'。省略时按当前连接的素材传输方式处理。
  * @param options.kind     媒体类型（image / video / audio），用于 apimart 图床分流
  */
 export async function resolveMediaReferenceUrl(
@@ -1066,14 +1014,16 @@ export async function resolveMediaReferenceUrl(
   } = {},
 ): Promise<string> {
   const {
-    provider = '', mode = 'publicUrl', kind = 'image', signal, dataUrlBudget,
+    provider = '', kind = 'image', signal, dataUrlBudget,
   } = options;
   if (signal?.aborted) throw abortReason(signal);
   // 方舟本地与远端参考统一经 TOS；内联只作受限原生传输，不向上游发送 Base64。
   const providerConfig = useAppStore.getState().config.providers[provider];
-  if (getProviderPolicy(resolveProviderCatalogId(provider, providerConfig)).upload === 'volcengine-tos') {
+  const policy = getProviderPolicy(resolveProviderCatalogId(provider, providerConfig));
+  if (policy.upload === 'volcengine-tos') {
     return uploadToRemote(url, provider, kind, signal);
   }
+  const mode = options.mode ?? (policy.referenceTransport === 'inline-data' ? 'dataUrl' : 'publicUrl');
   // Windows 的 Tauri asset URL 也使用 HTTP，仍需读取并上传本地素材。
   if (isRemoteMediaUrl(url)) return url;
   if (isMediaDataUrl(url) && mode === 'dataUrl') {

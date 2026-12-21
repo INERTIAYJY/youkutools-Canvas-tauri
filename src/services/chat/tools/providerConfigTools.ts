@@ -17,6 +17,7 @@ import { describeWebReadStatus } from '../../webPageService';
 import { normalizeBaseUrl } from '../../ai/providerBaseUrl';
 import { SEEDANCE_QUICK_ADAPT_OPTIONS } from '../../ai/seedanceModelCapabilities';
 import { H3_QUICK_ADAPT_OPTIONS } from '../../ai/h3ModelCapabilities';
+import { REFERENCE_MEDIA_PROTOCOL_GUIDANCE } from '../../ai/modelProtocolVariables';
 import {
   CHAT_API_PROTOCOL_LABELS,
   resolveChatApiProtocol,
@@ -41,6 +42,7 @@ import {
   listProviderDocGrants,
   releaseProviderDocRead,
 } from '../providerDocsGrantService';
+import type { AgentToolSchema } from '../agentToolSchemas';
 import {
   registerAgentTool,
   type AgentToolContext,
@@ -80,6 +82,41 @@ const IMAGE_REFERENCE_REQUEST_MODES: ImageReferenceRequestMode[] = [
   'generation-json-image-data-urls',
   'edits-multipart',
 ];
+
+function numberRangeInputSchema(): AgentToolSchema {
+  return {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      min: { type: 'number' },
+      max: { type: 'number' },
+      minExclusive: { type: 'boolean' },
+      maxExclusive: { type: 'boolean' },
+    },
+  };
+}
+
+function videoCapabilityOverridesInputSchema(keys: readonly string[]): AgentToolSchema {
+  return {
+    type: 'object',
+    additionalProperties: false,
+    properties: Object.fromEntries(
+      keys.map((key) => [key, {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ratios: {
+            type: 'array', minItems: 1, maxItems: 12,
+            items: { type: 'string', minLength: 1, maxLength: 24 },
+          },
+          defaultRatio: { type: 'string', minLength: 1, maxLength: 24 },
+          requiresRatio: { type: 'boolean' },
+          automaticDurationOnly: { type: 'boolean' },
+        },
+      }]),
+    ),
+  };
+}
 
 function providerDocsError(error: unknown) {
   // Tauri invoke 的拒绝是纯字符串而非 Error，直接丢弃会把真实原因（如域名解析、
@@ -455,6 +492,7 @@ export function registerProviderConfigAgentTools(): Array<() => void> {
         '把已读取厂商文档中的请求和响应示例，或已经逐字段核对过的声明式执行协议，分析为配置草稿。',
         '缺省 protocolSource=examples：每个模型必须提供准确的 modelId、提交请求和提交响应；异步接口还要同时提供轮询请求和轮询响应。',
         'Seedance 2.0/2.5 与 MiniMax H3/H3-Max 可只提供 connection baseUrl 与 modelId：已验证网关会自动匹配内置模板；也可通过 templateId 显式选择对应传输。H3 Context-IR 和 Regeneration 不是普通视频生成模型，不会自动匹配。显式 videoCapability 和协议示例优先，未知网关不会猜请求协议。',
+        ...REFERENCE_MEDIA_PROTOCOL_GUIDANCE,
         '只有示例推断无法安全表达文档结构时才使用 protocolSource=declarative，并直接提供 executionProtocol JSON 对象；此模式必须显式提供连接 baseUrl、模型 modelId 和 category，且不得再传 submitRequest、submitResponse、pollRequest、pollResponse。',
         'declarative 模板只能引用所选模型分类会提供的受信变量：通用 {{model}}、{{prompt}}；视频还可使用 imageUrls/firstImage/lastImage/imageWithRoles/referenceImageUrls、videoUrls/referenceVideoUrl/referenceVideoUrls、audioUrls/audioUrl/referenceAudioUrls、referenceUrls/inlineReferences，以及分辨率、时长、比例和 videoOperation/videoInputMode 等受信控制变量。禁止表达式、动态键、任意路径或自定义变量。',
         '可选数组项必须写成 {"$whenPresent":"{{imageUrls.0}}","$value":{...}}：只能作为请求体数组元素、对象只能有这两个键，条件必须是完整受信变量模板。多参考素材展开必须写成 {"$forEach":"{{referenceImageUrls}}","$value":{"image_url":"{{referenceImageUrls}}"}}：也只能作为 JSON 请求体数组元素，根变量只允许 referenceImageUrls/referenceVideoUrls/referenceAudioUrls，$value 必须是对象并用同一个完整根变量代表当前 URL；不得用于 query、请求体根、form/multipart 或任意表达式。',
@@ -566,42 +604,8 @@ export function registerProviderConfigAgentTools(): Array<() => void> {
                     defaultResolution: { type: 'string', maxLength: 24 },
                     ratios: { type: 'array', items: { type: 'string' }, maxItems: 12 },
                     defaultRatio: { type: 'string', maxLength: 24 },
-                    inputModeCapabilities: {
-                      type: 'object',
-                      additionalProperties: false,
-                      properties: Object.fromEntries(
-                        ['text', 'keyframe', 'reference', 'mixed'].map((mode) => [mode, {
-                          type: 'object',
-                          additionalProperties: false,
-                          properties: {
-                            ratios: {
-                              type: 'array',
-                              minItems: 1,
-                              maxItems: 12,
-                              items: { type: 'string', minLength: 1, maxLength: 24 },
-                            },
-                            defaultRatio: { type: 'string', minLength: 1, maxLength: 24 },
-                            requiresRatio: { type: 'boolean' },
-                            automaticDurationOnly: { type: 'boolean' },
-                          },
-                        }]),
-                      ),
-                    },
-                    operationCapabilities: {
-                      type: 'object', additionalProperties: false,
-                      properties: Object.fromEntries(
-                        ['text-to-video', 'image-to-video', 'video-to-video'].map((operation) => [operation, {
-                          type: 'object', additionalProperties: false,
-                          properties: {
-                            ratios: { type: 'array', minItems: 1, maxItems: 12,
-                              items: { type: 'string', minLength: 1, maxLength: 24 } },
-                            defaultRatio: { type: 'string', minLength: 1, maxLength: 24 },
-                            requiresRatio: { type: 'boolean' },
-                            automaticDurationOnly: { type: 'boolean' },
-                          },
-                        }]),
-                      ),
-                    },
+                    inputModeCapabilities: videoCapabilityOverridesInputSchema(['text', 'keyframe', 'reference', 'mixed']),
+                    operationCapabilities: videoCapabilityOverridesInputSchema(['text-to-video', 'image-to-video', 'video-to-video']),
                     frameRates: {
                       type: 'array',
                       items: { type: 'number', minimum: 1, maximum: 240 },
@@ -630,62 +634,17 @@ export function registerProviderConfigAgentTools(): Array<() => void> {
                           type: 'object',
                           additionalProperties: false,
                           properties: {
-                            width: {
-                              type: 'object',
-                              additionalProperties: false,
-                              properties: {
-                                min: { type: 'number' },
-                                max: { type: 'number' },
-                                minExclusive: { type: 'boolean' },
-                                maxExclusive: { type: 'boolean' },
-                              },
-                            },
-                            durationSeconds: {
-                              type: 'object',
-                              additionalProperties: false,
-                              properties: {
-                                min: { type: 'number' },
-                                max: { type: 'number' },
-                                minExclusive: { type: 'boolean' },
-                                maxExclusive: { type: 'boolean' },
-                              },
-                            },
-                            totalDurationSeconds: {
-                              type: 'object',
-                              additionalProperties: false,
-                              properties: {
-                                min: { type: 'number' },
-                                max: { type: 'number' },
-                                minExclusive: { type: 'boolean' },
-                                maxExclusive: { type: 'boolean' },
-                              },
-                            },
+                            width: numberRangeInputSchema(),
+                            durationSeconds: numberRangeInputSchema(),
+                            totalDurationSeconds: numberRangeInputSchema(),
                           },
                         },
                         referenceAudio: {
                           type: 'object',
                           additionalProperties: false,
                           properties: {
-                            durationSeconds: {
-                              type: 'object',
-                              additionalProperties: false,
-                              properties: {
-                                min: { type: 'number' },
-                                max: { type: 'number' },
-                                minExclusive: { type: 'boolean' },
-                                maxExclusive: { type: 'boolean' },
-                              },
-                            },
-                            totalDurationSeconds: {
-                              type: 'object',
-                              additionalProperties: false,
-                              properties: {
-                                min: { type: 'number' },
-                                max: { type: 'number' },
-                                minExclusive: { type: 'boolean' },
-                                maxExclusive: { type: 'boolean' },
-                              },
-                            },
+                            durationSeconds: numberRangeInputSchema(),
+                            totalDurationSeconds: numberRangeInputSchema(),
                           },
                         },
                       },

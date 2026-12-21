@@ -5,7 +5,9 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { Node } from '@xyflow/react';
 import { useAppStore } from '../store/useAppStore';
-import { getProjectDataDir, watchFilePaths, type FileWatchEvent } from '../services/fileService';
+import { getNativeProjectOwner, getProjectDataDir, watchFilePaths, type FileWatchEvent } from '../services/fileService';
+import { isNativePlacedImagePath } from '../services/ai/nativeMedia/nativeMediaContentPath';
+import { nativeRootImageRenamePatch, resolveRenamedNativeCanvasImages } from '../services/ai/nativeMedia/nativeMediaDisplay';
 import type { BaseNodeData, StoryboardCellOverride } from '../types';
 
 export const REFERENCED_IMAGE_CHANGED_EVENT = 'referenced-image-changed';
@@ -103,9 +105,14 @@ function effectiveOverridePath(override: StoryboardCellOverride | null | undefin
   return override?.url ? override.filePath : undefined;
 }
 
+function hasNamedRootImage(data: BaseNodeData): boolean {
+  return Boolean(data.nativeRootImage && isNativePlacedImagePath(data.relativePath));
+}
+
 function referencedImageFieldsEqual(current: BaseNodeData, previous: BaseNodeData): boolean {
   if (current === previous) return true;
   if (effectiveMainImagePath(current) !== effectiveMainImagePath(previous)) return false;
+  if (hasNamedRootImage(current) !== hasNamedRootImage(previous)) return false;
 
   const currentOverrides = current.storyboardOverrides;
   const previousOverrides = previous.storyboardOverrides;
@@ -119,7 +126,7 @@ function referencedImageFieldsEqual(current: BaseNodeData, previous: BaseNodeDat
 }
 
 function hasReferencedImage(data: BaseNodeData): boolean {
-  if (effectiveMainImagePath(data)) return true;
+  if (effectiveMainImagePath(data) || hasNamedRootImage(data)) return true;
   return data.storyboardOverrides?.some((override) => !!effectiveOverridePath(override)) ?? false;
 }
 
@@ -168,34 +175,91 @@ function isAccessEvent(event: FileWatchEvent): boolean {
   return typeof event.type === 'object' && event.type !== null && 'access' in event.type;
 }
 
+function mayChangeFileNames({ type }: FileWatchEvent): boolean {
+  if (typeof type !== 'object' || type === null) return type === 'any' || type === 'other';
+  const modification = 'modify' in type ? type.modify.kind : undefined;
+  return 'create' in type || 'remove' in type || modification === 'rename' || modification === 'any';
+}
+
+function isSameNamedImage(current: BaseNodeData, before: BaseNodeData): boolean {
+  return current.type === before.type && current.artifactId === before.artifactId
+    && current.storageRootRef === before.storageRootRef && current.relativePath === before.relativePath
+    && current.nativeRootImage?.bytes === before.nativeRootImage?.bytes
+    && current.nativeRootImage?.sha256 === before.nativeRootImage?.sha256
+    && current.mediaVersion === before.mediaVersion && current.filePath === before.filePath
+    && current.imageUrl === before.imageUrl && current.thumbnailUrl === before.thumbnailUrl
+    && current.sourceUrl === before.sourceUrl && current.output === before.output;
+}
+
 export function useReferencedImageWatcher(): void {
   useEffect(() => {
     if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;
 
     let disposed = false;
     let generation = 0;
+    let projectChange = 0;
     let unwatch: (() => void) | undefined;
     let signature = '';
     let syncFrame: number | undefined;
 
-    const rebuildWatcher = async (paths: string[], projectId: string | null) => {
+    const rebuildWatcher = async (paths: string[], projectId: string | null, watchNamedRoot: boolean) => {
       const currentGeneration = ++generation;
       unwatch?.();
       unwatch = undefined;
-      if (paths.length === 0) return;
-
-      const directories = [...new Set(paths.map(parentDirectory).filter(Boolean))];
-      if (directories.length === 0) return;
+      if (paths.length === 0 && !watchNamedRoot) return;
 
       try {
-        // 与缩略图写入共用实际项目目录映射；每次重建只解析一次，事件回调不做 IPC。
+        // 与缩略图写入共用实际项目目录映射，原件暂不可用时也监听项目根目录。
         const projectDir = projectId ? await getProjectDataDir(projectId).catch(() => null) : null;
         if (disposed || currentGeneration !== generation) return;
+        const directories = [...new Set(paths.map(parentDirectory).filter(Boolean))];
+        if (watchNamedRoot && projectDir && !directories.some((path) => normalizeWatchedPath(path) === normalizeWatchedPath(projectDir))) {
+          directories.push(projectDir);
+        }
+        if (directories.length === 0) return;
         const cacheDirectory = projectDir ? `${normalizeWatchedPath(projectDir)}/.thumbnail` : undefined;
+        const namedRoot = watchNamedRoot && projectDir ? normalizeWatchedPath(projectDir) : undefined;
+        let rootEventRevision = 0;
+        let reconciling = false;
+        const reconcile = async (canvasId: string) => {
+          reconciling = true;
+          const initialProjectChange = projectChange;
+          const isCurrent = () => !disposed && currentGeneration === generation && projectChange === initialProjectChange
+            && useAppStore.getState().currentProjectId === canvasId;
+          try {
+            let revision: number;
+            do {
+              revision = rootEventRevision;
+              if (!isCurrent()) return;
+              const matches = await resolveRenamedNativeCanvasImages(canvasId, useAppStore.getState().nodes).catch(() => []);
+              if (!isCurrent()) return;
+              // 内容摘要读取期间又有磁盘事件时，以最新磁盘状态重新核对。
+              if (revision !== rootEventRevision) continue;
+              for (const { id, before, media } of matches) {
+                if (!isCurrent()) return;
+                const state = useAppStore.getState();
+                const current = state.nodes.find((node) => node.id === id)?.data;
+                if (current && isSameNamedImage(current, before)) state.updateNodeDataTransient(id, nativeRootImageRenamePatch(current, media));
+              }
+            } while (revision !== rootEventRevision);
+          } finally {
+            reconciling = false;
+          }
+        };
+        // 每代监听只建一次文件和父目录的反向索引。原子替换与目录事件可以同时到达。
+        const references = new Map<string, number[]>();
+        const normalizedPaths = paths.map(normalizeWatchedPath);
+        paths.forEach((path, i) => {
+          for (const key of [normalizedPaths[i], normalizeWatchedPath(parentDirectory(path))]) {
+            const matches = references.get(key);
+            if (matches) matches.push(i);
+            else references.set(key, [i]);
+          }
+        });
         const stop = await watchFilePaths(
           directories,
           (event) => {
-            if (disposed || currentGeneration !== generation || isAccessEvent(event)) return;
+            if (disposed || currentGeneration !== generation || useAppStore.getState().currentProjectId !== projectId || isAccessEvent(event)) return;
 
             const changedPaths = new Set(
               event.paths.flatMap((eventPath) => {
@@ -207,24 +271,36 @@ export function useReferencedImageWatcher(): void {
                 return [normalized];
               }),
             );
-            const affected = paths.filter((path) => {
-              const normalized = normalizeWatchedPath(path);
-              const directory = normalizeWatchedPath(parentDirectory(path));
-              return changedPaths.has(normalized) || changedPaths.has(directory);
-            });
-            if (affected.length === 0) return;
+            if (projectId && namedRoot && [...changedPaths].some((path) => path === namedRoot || (
+              path.startsWith(namedRoot + '/') && isNativePlacedImagePath(path.slice(namedRoot.length + 1))
+            ))) {
+              rootEventRevision++;
+              if (!reconciling && (changedPaths.has(namedRoot) || mayChangeFileNames(event))) void reconcile(projectId);
+            }
+            const affected = new Set<number>();
+            for (const path of changedPaths) {
+              for (const index of references.get(path) ?? []) affected.add(index);
+            }
+            if (!affected.size) return;
+            const ordered = [...affected].sort((a, b) => a - b).map((index) => normalizedPaths[index]);
 
             window.dispatchEvent(new CustomEvent<ReferencedImageChangedDetail>(
               REFERENCED_IMAGE_CHANGED_EVENT,
-              { detail: { paths: affected.map(normalizeWatchedPath), revision: Date.now() } },
+              { detail: { paths: ordered, revision: Date.now() } },
             ));
           },
           { recursive: false, delayMs: 350 },
         );
 
         if (disposed || currentGeneration !== generation) stop();
-        else unwatch = stop;
+        else {
+          unwatch = stop;
+          // 补上监听注册前已发生的改名，避免只能等下一次磁盘事件才恢复。
+          if (projectId && namedRoot && !reconciling) void reconcile(projectId);
+        }
       } catch (error) {
+        if (disposed || currentGeneration !== generation) return;
+        signature = '';
         console.warn('[imageWatcher] 无法监听节点引用的图像文件:', error);
       }
     };
@@ -232,10 +308,12 @@ export function useReferencedImageWatcher(): void {
     const syncWatcher = () => {
       const state = useAppStore.getState();
       const paths = collectReferencedImagePaths(state.nodes);
-      const nextSignature = JSON.stringify([state.currentProjectId, paths.map(normalizeWatchedPath)]);
+      const watchNamedRoot = Boolean(state.currentProjectId && state.nodes.some((node) => hasNamedRootImage(node.data))
+        && getNativeProjectOwner(state.currentProjectId));
+      const nextSignature = JSON.stringify([state.currentProjectId, watchNamedRoot, paths.map(normalizeWatchedPath)]);
       if (nextSignature === signature) return;
       signature = nextSignature;
-      void rebuildWatcher(paths, state.currentProjectId);
+      void rebuildWatcher(paths, state.currentProjectId, watchNamedRoot);
     };
 
     const scheduleSync = () => {
@@ -248,8 +326,9 @@ export function useReferencedImageWatcher(): void {
 
     syncWatcher();
     const unsubscribe = useAppStore.subscribe((state, previousState) => {
-      if (state.currentProjectId !== previousState.currentProjectId
-        || haveReferencedImageFieldsChanged(state.nodes, previousState.nodes)) scheduleSync();
+      const changedProject = state.currentProjectId !== previousState.currentProjectId;
+      if (changedProject) projectChange++;
+      if (changedProject || haveReferencedImageFieldsChanged(state.nodes, previousState.nodes)) scheduleSync();
     });
     return () => {
       disposed = true;

@@ -17,8 +17,8 @@ import { saveRunningHubOutputs, RunningHubTaskFailed, type RunningHubReferences 
 import { getRunningHubModel, isLegacyRunningHubModel, parseRunningHubModelParameter, runningHubFrameRole, type RunningHubModelDefinition, type RunningHubModelValue } from './runninghubModelManifest';
 import { parseRunningHubModelOutputs, readRunningHubModelStatus } from './runninghubModelResult';
 import { mapImageDimensions } from '../../aiDimensions';
-import { isNativeWorkflowExecution, nativeWorkflowDigest } from '../../nativeWorkflowExecution';
-import { isSafeNativeProtocolTaskId } from '../../nativeProtocolContext';
+import { isNativeWorkflowExecution, nativeWorkflowDigest } from '../nativeMedia/nativeWorkflowExecution';
+import { isSafeNativeProtocolTaskId } from '../nativeMedia/nativeProtocolContext';
 export type { RunningHubConnection } from '../../../types/runninghub';
 export { parseRunningHubModelOutputs } from './runninghubModelResult';
 
@@ -56,6 +56,13 @@ async function modelRequest(connection: RunningHubConnection, endpoint: string, 
       typeof parsed.code === 'number' && Number.isFinite(parsed.code), 'RunningHub 模型请求未成功，请核对账户或任务状态');
   }
   const result = record(parsed.data) ? parsed.data : parsed;
+  if (endpoint === 'query') {
+    const sameTask = (value: unknown) => (typeof value === 'string' && value === body.taskId)
+      || (typeof value === 'number' && Number.isSafeInteger(value) && String(value) === body.taskId);
+    if (!sameTask(result.taskId) || (result !== parsed && parsed.taskId !== undefined && !sameTask(parsed.taskId))) {
+      throw new Error('RunningHub 查询响应未确认原任务 ID，任务已保留，请继续查询原任务');
+    }
+  }
   if (endpoint !== 'query' && !result.taskId) {
     throwIfDefinitiveModelResponseFailure(parsed, response.status, undefined, connection.apiKey);
   }
@@ -173,7 +180,40 @@ export async function buildRunningHubModelRequest(
   }
   // 标准模型的流式/内联 Base64 产物不能冒充统一 URL 异步合同。
   if (body.stream === true || body.enable_base64_output === true) throw new Error('当前节点使用异步 URL 结果，请关闭流式和 Base64 输出');
-  if (model.id.includes('doubao-seed-audio') && body.audio_url && body.image_url) throw new Error('豆包音频的图片参考与音频参考不能同时使用');
+  if (/^alibaba\/happywan-(?:standard|prime)\//.test(model.id)) {
+    if (model.operation === 'image-to-video' && !body.firstFrameUrl && !body.lastFrameUrl) {
+      throw new Error('HappyWan 图生视频需要至少一张首帧或尾帧图片');
+    }
+    if (model.operation === 'reference-to-video') {
+      const hasVideo = Array.isArray(body.videoUrls) && body.videoUrls.length > 0;
+      const hasMedia = [body.imageUrls, body.videoUrls, body.audioUrls].some((value) => Array.isArray(value) && value.length > 0);
+      if (!hasMedia) throw new Error('HappyWan 参考生视频需要至少一份参考素材');
+      if ((body.referenceTaskType === 'edit' || body.referenceTaskType === 'extend') && !hasVideo) {
+        throw new Error('HappyWan 编辑或续写需要参考视频');
+      }
+    }
+  }
+  if (model.id === 'kling-v4/omni-video') {
+    const count = [body.imageUrls, body.videoUrl].reduce<number>((sum, value) => sum + (Array.isArray(value) ? value.length : 0), 0);
+    if (count > 15) throw new Error('可灵 4.0 全能视频最多接收 15 份参考素材');
+  }
+  if (model.id.includes('doubao-seed-audio')
+    && (body.image_url || body.imageUrl)
+    && (body.audio_url || (Array.isArray(body.audioUrls) && body.audioUrls.length > 0))) {
+    throw new Error('豆包音频的图片参考与音频参考不能同时使用');
+  }
+  if (/^(?:seedream-v5\.5|dola-Seedream-5\.5)\//.test(model.id)) {
+    if (body.outputFormat === 'jpeg' && body.background === 'transparent') {
+      throw new Error('Seedream 5.5 的透明背景需要 PNG 输出');
+    }
+    if (body.resolution === undefined && (body.width !== undefined || body.height !== undefined)) {
+      const { width = 1024, height = 1024 } = body;
+      if (typeof width !== 'number' || typeof height !== 'number' || width * height < 921600 || width * height > 8294400
+        || width / height < 1 / 16 || width / height > 16) {
+        throw new Error('Seedream 5.5 自定义尺寸需为 921600–8294400 像素，宽高比在 1:16–16:1 内');
+      }
+    }
+  }
   if (model.id.includes('qwen-image-3') && typeof body.size === 'string') {
     const match = /^(\d+)\*(\d+)$/.exec(body.size);
     if (!match || Number(match[1]) * Number(match[2]) < 512 * 512 || Number(match[1]) * Number(match[2]) > 2048 * 2048) throw new Error('Qwen Image 3 尺寸需为宽*高，总像素在 512²–2048² 内');
@@ -267,7 +307,7 @@ export async function executeRunningHubModel(params: ModelParams, kind: RunningH
     if (beforeSubmit) await beforeSubmit();
     if (!fresh()) throw new Error('画布已变化，未提交任务');
     if (nativeMode) {
-      const { submitNativeWorkflowTask } = await import('../../nativeWorkflowTasks');
+      const { submitNativeWorkflowTask } = await import('../nativeMedia/nativeWorkflowTasks');
       const selected = definition;
       return await submitNativeWorkflowTask({ nodeId: trackingId, signal, beforeSubmit, count, secretValues: [connection.apiKey],
         descriptor: { adapter: 'runninghub-model', modelId: selected.id, connectionId: 'runninghub-model', providerBase: connection.baseUrl,

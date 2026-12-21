@@ -18,10 +18,15 @@ import { buildShotlistRowMentionId, parseShotlistRowMentionId } from '../../../t
 import { buildComfyRefmodMention, parseComfyRefmodMentions } from '../../../utils/comfyRefmodMention';
 import { comfyRefmodKey } from '../../../utils/comfyRefmod';
 import { resolveVideoThumbnailPoster } from '../../shared/videoThumbnailSource';
+import {
+  decodeAssetMentionPayload,
+  displayNameFromAssetMention,
+  encodeAssetMentionPayload,
+} from '../../../utils/projectAssetMention';
 
 const IS_TAURI = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 export const ZWSP = '\u200B';
-const CHIP_STYLE: Record<string, string> = {
+export const NODE_CHIP_STYLE: Readonly<Record<string, string>> = {
   'ai-text': 'chip-text',
   'ai-image': 'chip-image',
   'ai-video': 'chip-video',
@@ -42,13 +47,13 @@ export function getNodeChipIconPath(nodeType: string): string | undefined {
   return NODE_CHIP_ICON_PATHS[type];
 }
 
-const WF_IO_STYLE: Record<string, string> = {
+export const WORKFLOW_CHIP_STYLE: Readonly<Record<string, string>> = {
   prompt: 'chip-workflow-prompt',
   image: 'chip-workflow-image',
   video: 'chip-workflow-video',
   audio: 'chip-workflow-audio',
 };
-const WF_IO_ICON: Record<string, string> = {
+export const WORKFLOW_CHIP_ICON: Readonly<Record<string, string>> = {
   prompt: 'T',
   image: 'I',
   video: 'V',
@@ -264,7 +269,10 @@ export function serializeDOM(root: HTMLElement): string {
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return;
     const element = node as HTMLElement;
-    if (element.hasAttribute('data-refmod-raw')) {
+    const originalMention = element.getAttribute('data-node-mention-raw');
+    if (originalMention !== null) {
+      result += originalMention;
+    } else if (element.hasAttribute('data-refmod-raw')) {
       const raw = element.getAttribute('data-refmod-raw') || '';
       try {
         const mention = parseComfyRefmodMentions(raw).mentions[0];
@@ -275,7 +283,7 @@ export function serializeDOM(root: HTMLElement): string {
     } else if (element.hasAttribute('data-drama-id')) {
       result += `@drama{${element.getAttribute('data-drama-id') || ''}:${element.getAttribute('data-drama-label') || ''}}`;
     } else if (element.hasAttribute('data-asset-path')) {
-      result += `@asset{${encodeURIComponent(element.getAttribute('data-asset-path') || '')}}`;
+      result += `@asset{${encodeAssetMentionPayload(element.getAttribute('data-asset-path') || '')}}`;
     } else if (element.hasAttribute('data-skill-id')) {
       result += `@skill{${element.getAttribute('data-skill-id') || ''}|${encodeURIComponent(element.getAttribute('data-skill-name') || '')}}`;
     } else if (element.hasAttribute('data-wf-id')) {
@@ -292,13 +300,15 @@ export function serializeDOM(root: HTMLElement): string {
     }
   };
   for (const child of Array.from(root.childNodes)) walk(child);
-  return result.split(ZWSP).join('').replace(/\n+$/, '');
+  const text = result.split(ZWSP).join('');
+  return root.hasAttribute?.('data-node-mention-document') || root.hasAttribute?.('data-node-body-mention-preview')
+    ? text : text.replace(/\n+$/, '');
 }
 
 function nodeChipPresentation(meta: NodeMeta | undefined): Pick<ReferenceChipOptions, 'kind' | 'iconPath' | 'thumbnailUrl'> {
   const nodeType = (meta?.type || 'ai-text').replace(/^source-/, 'ai-');
   return {
-    kind: (CHIP_STYLE[nodeType] || CHIP_STYLE['ai-text']).replace('chip-', '') as ReferenceChipOptions['kind'],
+    kind: (NODE_CHIP_STYLE[nodeType] || NODE_CHIP_STYLE['ai-text']).replace('chip-', '') as ReferenceChipOptions['kind'],
     iconPath: getNodeChipIconPath(nodeType),
     thumbnailUrl: ['ai-image', 'ai-video', 'ai-storyboard'].includes(nodeType) ? meta?.thumbnailUrl : undefined,
   };
@@ -364,16 +374,18 @@ export function syncShotlistReferenceChips(root: HTMLElement, metaMap: Map<strin
 }
 
 export function buildAssetChipEl(path: string, assetUrl?: string): HTMLSpanElement {
-  const name = path.split(/[\\/]/).pop() || 'asset';
-  const isImage = getFileCategory(name) === 'image';
+  const { fileName: name, missing } = displayNameFromAssetMention(path, { encoded: false });
+  const isImage = !missing && getFileCategory(name) === 'image';
+  const displayName = missing ? t('{name}（需重新选择）', { name }) : name;
   const span = document.createElement('span');
   span.className = 'prompt-chip chip-asset';
   span.contentEditable = 'false';
   span.setAttribute('data-asset-path', path);
-  span.title = name;
+  if (missing) span.setAttribute('data-asset-missing', 'true');
+  span.title = displayName;
   span.tabIndex = 0;
   span.setAttribute('role', 'button');
-  if (isImage) span.setAttribute('data-image-ref-key', `asset:${encodeURIComponent(path)}`);
+  if (isImage) span.setAttribute('data-image-ref-key', `asset:${encodeAssetMentionPayload(path)}`);
   const icon = document.createElement('span');
   icon.className = 'prompt-chip-icon';
   if (isImage && assetUrl) {
@@ -383,12 +395,12 @@ export function buildAssetChipEl(path: string, assetUrl?: string): HTMLSpanEleme
     image.alt = '';
     icon.appendChild(image);
   } else {
-    icon.textContent = isImage ? '🖼' : '📄';
+    icon.textContent = missing ? '⚠️' : isImage ? '🖼' : '📄';
   }
   span.appendChild(icon);
   const label = document.createElement('span');
   label.className = 'prompt-chip-id';
-  label.textContent = name.length > 18 ? `${name.slice(0, 16)}…` : name;
+  label.textContent = displayName.length > 18 ? `${displayName.slice(0, 16)}…` : displayName;
   span.appendChild(label);
   return span;
 }
@@ -614,7 +626,7 @@ export function buildWorkflowChipEl(
   ioNodeType: WorkflowIONodeType,
 ): HTMLSpanElement {
   const span = document.createElement('span');
-  span.className = `prompt-chip prompt-chip-wf ${WF_IO_STYLE[ioNodeType] || WF_IO_STYLE.prompt}`;
+  span.className = `prompt-chip prompt-chip-wf ${WORKFLOW_CHIP_STYLE[ioNodeType] || WORKFLOW_CHIP_STYLE.prompt}`;
   span.contentEditable = 'false';
   span.setAttribute('data-wf-id', ioNodeId);
   span.tabIndex = 0;
@@ -625,7 +637,7 @@ export function buildWorkflowChipEl(
   prefix.className = 'prompt-chip-wf-prefix';
   prefix.contentEditable = 'false';
   prefix.appendChild(buildWorkflowChipIconEl());
-  prefix.appendChild(buildChipTextEl('prompt-chip-icon', WF_IO_ICON[ioNodeType] || '?'));
+  prefix.appendChild(buildChipTextEl('prompt-chip-icon', WORKFLOW_CHIP_ICON[ioNodeType] || '?'));
   prefix.appendChild(buildChipTextEl('prompt-chip-wf-id', `#${ioNodeId}`));
   prefix.appendChild(buildChipTextEl('prompt-chip-wf-colon', ':'));
   span.appendChild(prefix);
@@ -645,32 +657,37 @@ function pushTextWithBreaks(nodes: Node[], text: string) {
   });
 }
 
-export function renderPromptToNodes(text: string, metaMap: Map<string, NodeMeta>): Node[] {
+export function renderPromptToNodes(text: string, metaMap: Map<string, NodeMeta>, documentBody = false): Node[] {
   const regex = /@asset\{([^}]+)\}|@drama\{([^:]+):([^}]+)\}|@\{([^:]+):([^}]+)\}|@wf\{([^|]+)\|([^|]+)\|([^|}]+)\}|@skill\{([^|}]+)\|([^}]+)\}|@refmod\{([^}]*)\}/g;
   const nodes: Node[] = [];
   let lastIndex = 0;
   let match: RegExpExecArray | null;
-  const pushChip = (chip: Node) => {
+  const pushText = (value: string) => {
+    if (documentBody) {
+      if (value) nodes.push(document.createTextNode(value));
+    } else pushTextWithBreaks(nodes, value);
+  };
+  const pushChip = (chip: HTMLElement, raw?: string) => {
     const previous = nodes[nodes.length - 1];
     if (!previous || isBrEl(previous) || isChipEl(previous)) nodes.push(document.createTextNode(ZWSP));
+    if (documentBody && raw) chip.setAttribute('data-node-mention-raw', raw);
     nodes.push(chip);
   };
 
   while ((match = regex.exec(text)) !== null) {
-    pushTextWithBreaks(nodes, text.slice(lastIndex, match.index));
+    pushText(text.slice(lastIndex, match.index));
     if (match[1] !== undefined) {
-      let path = match[1];
-      try { path = decodeURIComponent(match[1]); } catch { /* 保留原值 */ }
-      pushChip(buildAssetChipEl(path));
+      const path = decodeAssetMentionPayload(match[1]);
+      pushChip(buildAssetChipEl(path), match[0]);
       lastIndex = regex.lastIndex;
     } else if (match[2] !== undefined) {
       const dramaId = match[2];
       const dramaName = match[3];
       const { kind, thumb } = resolveDramaChipPresentation(dramaId);
-      pushChip(buildDramaChipEl(dramaId, dramaName, kind, thumb));
+      pushChip(buildDramaChipEl(dramaId, dramaName, kind, thumb), match[0]);
       lastIndex = regex.lastIndex;
     } else if (match[4] !== undefined) {
-      pushChip(buildChipEl(match[4], match[5], metaMap));
+      pushChip(buildChipEl(match[4], match[5], metaMap), match[0]);
       lastIndex = regex.lastIndex;
     } else if (match[6] !== undefined) {
       const chip = buildWorkflowChipEl(match[6], match[7], match[8] as WorkflowIONodeType);
@@ -702,15 +719,17 @@ export function renderPromptToNodes(text: string, metaMap: Map<string, NodeMeta>
     } else if (match[9] !== undefined) {
       let name = match[10];
       try { name = decodeURIComponent(match[10]); } catch { /* 保留原值 */ }
-      pushChip(buildSkillChipEl(match[9], name));
+      pushChip(buildSkillChipEl(match[9], name), match[0]);
       lastIndex = regex.lastIndex;
     } else if (match[11] !== undefined) {
-      try { pushChip(buildComfyRefmodChipEl(match[0], resolveComfyRefmodChipPresentation(match[0])?.thumbnailUrl)); }
-      catch { pushTextWithBreaks(nodes, match[0]); }
+      try { pushChip(buildComfyRefmodChipEl(match[0], resolveComfyRefmodChipPresentation(match[0])?.thumbnailUrl), match[0]); }
+      catch { pushText(match[0]); }
       lastIndex = regex.lastIndex;
     }
   }
-  pushTextWithBreaks(nodes, text.slice(lastIndex));
-  if (isChipEl(nodes[nodes.length - 1])) nodes.push(document.createTextNode(ZWSP));
+  pushText(text.slice(lastIndex));
+  if (isChipEl(nodes[nodes.length - 1]) || (documentBody && text.endsWith('\n'))) {
+    nodes.push(document.createTextNode(ZWSP));
+  }
   return nodes;
 }

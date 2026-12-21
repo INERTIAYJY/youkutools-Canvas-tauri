@@ -1,7 +1,7 @@
 /**
  * defaultModels — 回归测试：DeepSeek 文本模型的图片输入能力。
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   defaultModelGroups,
   findMediaModelOption,
@@ -13,12 +13,12 @@ import {
 } from '../../src/components/nodes/shared/defaultModels';
 import type { AppConfig, ProviderModelSelection } from '../../src/types';
 import { APIMART_OMNI_MODELS, replaceLegacyApimartOmni } from '../../src/services/ai/apimartVideoModels';
-import { getProviderDefinition, isProviderModelVisible } from '../../src/services/ai/providerCatalogService';
+import { fetchProviderModelCatalog, getProviderDefinition, isProviderModelVisible } from '../../src/services/ai/providerCatalogService';
 
 describe('Amam 图片与视频模型菜单', () => {
   it('默认目录不自动启用；勾选后使用当前连接的独立分组，并供对话媒体选择使用', () => {
     const candidates = getProviderDefinition('aigc-si')!.models!;
-    expect(candidates).toHaveLength(21);
+    expect(candidates).toHaveLength(31);
     const selected = ['image', 'video'].map((category) => candidates.find((item) => item.category === category)!);
     const config: AppConfig = { theme: 'dark', providers: {
       'my-amam': { name: '自己的 Amam', catalogId: 'aigc-si', apiKey: 'fixture', selectedModels: selected },
@@ -90,6 +90,61 @@ function createConfig(selectedModels: ProviderModelSelection[]): AppConfig {
 }
 
 describe('内置厂商动态模型目录', () => {
+  it('火山 Seedream 5.5 和 Seed Audio 1.5 勾选后只进入相应的节点与对话菜单', () => {
+    const models = getProviderDefinition('volcengine')!.models!;
+    const config: AppConfig = { theme: 'dark', providers: {
+      volcengine: { name: '火山方舟', apiKey: 'fixture', selectedModels: [] },
+    } };
+    expect(getMediaModelOptions([], config)).toEqual([]);
+    for (const [id, category, label] of [
+      ['doubao-seedream-5-5-261028', 'image', 'Seedream 5.5'],
+      ['doubao-seed-audio-1-5-261128', 'audio', 'Seed Audio 1.5'],
+    ] as const) {
+      const candidate = models.find((item) => item.id === id);
+      expect(candidate).toMatchObject({ category, name: label, provider: 'volcengine' });
+      expect(candidate?.executionProfile).toBeUndefined();
+      config.providers.volcengine.selectedModels = [candidate!];
+      const options = getConfiguredModelGroups(config, `ai-${category}`).flatMap((group) => group.models);
+      expect(options).toEqual([expect.objectContaining({ value: `volcengine/${id}`, label })]);
+      expect(options[0]?.audioPurpose).toBeUndefined();
+      expect(getMediaModelOptions([], config)).toEqual([expect.objectContaining({
+        value: `volcengine/${id}`, mediaKind: category,
+      })]);
+    }
+  });
+
+  it('火山远程目录保留其他模型，纠正已知型号分类并补充缺失候选，标记权限未验证', async () => {
+    const fetch = vi.fn().mockResolvedValue(Response.json({ data: [
+      { id: 'doubao-seedream-5-5-261028', name: 'unverified display name', category: 'text' },
+      { id: 'ark-remote-model', name: 'Ark Remote Model', category: 'text' },
+    ] }));
+    vi.stubGlobal('fetch', fetch);
+    const result = await fetchProviderModelCatalog({
+      providerId: 'volcengine', config: { name: '火山方舟', apiKey: 'fixture' },
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(result.source).toBe('remote');
+    expect(result.warning).toContain('未验证');
+    expect(result.models).toHaveLength(3);
+    expect(result.models).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: 'doubao-seedream-5-5-261028', name: 'Seedream 5.5', category: 'image' }),
+      expect.objectContaining({ id: 'doubao-seed-audio-1-5-261128', name: 'Seed Audio 1.5', category: 'audio' }),
+      expect.objectContaining({ id: 'ark-remote-model', name: 'Ark Remote Model', category: 'text' }),
+    ]));
+    expect(result.models.find((item) => item.id === 'doubao-seed-audio-1-5-261128')?.executionProfile).toBeUndefined();
+  });
+
+  it('火山目录拉取失败时保留内置新模型候选及权限提示', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => new Response(null, { status: 403 })));
+    const result = await fetchProviderModelCatalog({
+      providerId: 'volcengine', config: { name: '火山方舟', apiKey: 'fixture' },
+    });
+    expect(result.source).toBe('local-fallback');
+    expect(result.warning).toContain('未验证');
+    expect(result.models.map((model) => model.id).sort())
+      .toEqual(['doubao-seed-audio-1-5-261128', 'doubao-seedream-5-5-261028']);
+  });
+
   it('火山 Seedream 5.0 Flash 归类为图片，只有勾选后才进入节点与对话菜单', () => {
     const id = 'doubao-seedream-5-0-flash-260915';
     const option = defaultModelGroups.find((group) => group.id === 'volcengine')!.models
@@ -142,6 +197,19 @@ describe('内置厂商动态模型目录', () => {
       'apimart/qwen3.8-27b',
       'apimart/claude-opus-5-5',
       'apimart/glm-5.3-flash',
+      'apimart/gpt-6.2-astra',
+      'apimart/gpt-6.2-sol',
+      'apimart/gpt-6.1-terra',
+      'apimart/gpt-6-astra',
+      'apimart/gpt-6-sol',
+      'apimart/gpt-6-luna',
+      'apimart/gemini-4-neon',
+      'apimart/gemini-4-hydrogen',
+      'apimart/gemini-4-carbon',
+      'apimart/gemini-3.6-flash',
+      'apimart/gemini-3.5-flash-lite',
+      'apimart/minimax-m3',
+      'apimart/qwen3.8-max',
     ]);
     for (const [id, kind] of [['grok-imagine-image-2.0', 'image'], ['seedream-5-0-flash', 'image'], ['wan3.0-video', 'video'], ['seedance-2.5', 'video'], ['suno-v6-mini', 'audio'], ['flowmusic-lyria-3.5', 'audio']]) {
       expect(models.find((model) => model.value === `apimart/${id}`)?.nodeTypes).toContain(`ai-${kind}`);
@@ -151,6 +219,34 @@ describe('内置厂商动态模型目录', () => {
       .toEqual(['apimart/gpt-5.4']);
     expect(getConfiguredModelGroups(configured, 'ai-image')).toEqual([]);
     expect(getConfiguredModelGroups(configured, 'ai-audio')).toEqual([]);
+  });
+  it('APIMart 新候选也从没有勾选记录的旧连接运行菜单隐藏，保留历史默认模型', () => {
+    const config: AppConfig = { theme: 'dark', providers: { apimart: { name: 'APIMart', apiKey: 'fixture' } } };
+    const apimartText = getConfiguredModelGroups(config, 'ai-text').find((group) => group.id === 'apimart')!.models;
+    expect(apimartText.map((model) => model.value)).toContain('apimart/gemini-4-argon');
+    expect(apimartText.map((model) => model.value)).not.toContain('apimart/gpt-6.2-sol');
+    const mediaRefs = getMediaModelOptions([], config).map((model) => model.value);
+    expect(mediaRefs).toContain('apimart/gpt-image-2.6-flare');
+    expect(mediaRefs).toContain('apimart/gemini-omni-1.1-flash');
+    expect(mediaRefs).not.toContain('apimart/gemini-nano-banana-2.1');
+    expect(mediaRefs).not.toContain('apimart/gemini-omni-1.2-flash');
+  });
+  it.each([
+    ['MiniMax-H3-Lite', 'video'], ['MiniMax-H3-Max', 'video'], ['magi-2', 'video'], ['seedance-2-5-flash', 'video'],
+    ['happywan', 'video'], ['happywan-prime', 'video'],
+    ['minimax-h3-image', 'image'], ['minimax-h3-image-highspeed', 'image'],
+    ['mai-image-2.7', 'image'], ['mai-image-2.7-flash', 'image'], ['seedream-5-5', 'image'],
+  ] as const)('APIMart %s 已存在于旧连接的候选目录，保存勾选后才加入生成菜单', (id, category) => {
+    const nodeType = category === 'image' ? 'ai-image' : 'ai-video';
+    const value = `apimart/${id}`;
+    const emptySelection = createConfig([]);
+    expect(getConfiguredModelGroups(emptySelection, nodeType, defaultModelGroups, { filterSelectedModels: false })
+      .flatMap((group) => group.models.map((model) => model.value))).toContain(value);
+    expect(getMediaModelOptions([], emptySelection).map((model) => model.value)).not.toContain(value);
+    const withoutSavedSelection: AppConfig = { theme: 'dark', providers: { apimart: { name: 'APIMart', apiKey: 'fixture' } } };
+    expect(getMediaModelOptions([], withoutSavedSelection).map((model) => model.value)).not.toContain(value);
+    const selected = createConfig([{ id, name: id, category, provider: 'apimart' }]);
+    expect(getMediaModelOptions([], selected).find((model) => model.value === value)?.mediaKind).toBe(category);
   });
   it('云工作流进入媒体目录并保留指定连接，旧无参数合同的云 ID 不再作为可运行选项', () => {
     const config: AppConfig = { theme: 'dark', providers: { runninghub: { name: 'RH 工作流', apiKey: 'configured' } } };
@@ -211,18 +307,27 @@ describe('内置厂商动态模型目录', () => {
     const models = defaultModelGroups.find((group) => group.id === 'grsai')?.models ?? [];
 
     expect(models.map((model) => model.value)).toEqual([
+      'grsai/gpt-6.2-astra',
+      'grsai/gpt-6.2-sol',
+      'grsai/gpt-6.1-terra',
+      'grsai/gpt-6.1-sol',
       'grsai/gpt-6-astra',
       'grsai/gpt-5.6-sol',
       'grsai/gpt-5.6-terra',
       'grsai/gemini-3.5-flash-lite',
       'grsai/gemini-3.7-flash',
       'grsai/gemini-3.8-flash',
+      'grsai/nano-banana-3',
       'grsai/nano-banana-2.1',
       'grsai/gpt-image-2.5',
       'grsai/gpt-image-2.6',
+      'grsai/gpt-image-2.6-flare',
+      'grsai/gpt-image-2.6-sunburst',
       'grsai/gpt-image-2.5-flare',
       'grsai/gpt-image-2.5-sunburst',
       'grsai/minimax-h3',
+      'grsai/wan-3.0',
+      'grsai/agnes-video-2.5',
       'grsai/gpt-image-2',
       'grsai/gpt-image-2-vip',
       'grsai/nano-banana-pro',
@@ -245,9 +350,26 @@ describe('内置厂商动态模型目录', () => {
       'grsai/gemini-2.5-flash',
       'grsai/gemini-2.5-pro',
     ]);
-    expect(models.filter((model) => model.nodeTypes.includes('ai-image'))).toHaveLength(18);
-    expect(models.filter((model) => model.nodeTypes.includes('ai-text'))).toHaveLength(14);
-    expect(models.filter((model) => model.nodeTypes.includes('ai-video'))).toHaveLength(1);
+    expect(models.filter((model) => model.nodeTypes.includes('ai-image'))).toHaveLength(21);
+    expect(models.filter((model) => model.nodeTypes.includes('ai-text'))).toHaveLength(18);
+    expect(models.filter((model) => model.nodeTypes.includes('ai-video'))).toHaveLength(3);
+  });
+
+  it.each([
+    ['gpt-6.2-astra', 'text'], ['gpt-6.2-sol', 'text'], ['gpt-6.1-terra', 'text'], ['gpt-6.1-sol', 'text'],
+    ['gpt-image-2.6-flare', 'image'], ['gpt-image-2.6-sunburst', 'image'],
+    ['wan-3.0', 'video'], ['agnes-video-2.5', 'video'],
+  ] as const)('GRSAI %s 仅在该连接勾选后进入对应菜单', (id, category) => {
+    const model = getProviderDefinition('grsai')!.models!.find((entry) => entry.id === id)!;
+    expect(model.category).toBe(category);
+    if (category === 'text') expect(model.executionProfile).toEqual({ preset: 'openai-chat' });
+    const config: AppConfig = { theme: 'dark', providers: {
+      grsai: { name: 'GRSAI', apiKey: 'fixture', selectedModels: [] },
+    } };
+    expect(getConfiguredModelGroups(config, `ai-${category}`)).toEqual([]);
+    config.providers.grsai.selectedModels = [model];
+    const options = getConfiguredModelGroups(config, `ai-${category}`).flatMap((group) => group.models);
+    expect(options.map((option) => option.value)).toEqual([`grsai/${id}`]);
   });
 
   it('把已选的 GRSAI 旧版模型 ID 映射到当前官网模型', () => {
@@ -613,7 +735,10 @@ describe('MiniMax 官方语音模型菜单', () => {
 });
 
 describe('RelayOnAPI 模型分组', () => {
-  const textIds = ['gemini-3.8-flash', 'gemini-4-argon', 'gpt-6.1-sol', 'claude-opus-5-5'];
+  const textIds = ['gemini-3.8-flash', 'gemini-4-argon', 'gpt-6.1-sol', 'claude-opus-5-5',
+    'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-5.6-sol', 'gpt-5.6-terra',
+    'gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-3.1-pro',
+    'claude-sonnet-5-5', 'claude-fable-5-1', 'claude-haiku-5-5'];
   const selectedModels = (): ProviderModelSelection[] => getProviderDefinition('relayonapi')!.models!
     .filter((model) => model.category === 'text');
   const generalModels = (providerConfigId: string) => selectedModels().map((model, index) => ({
@@ -621,7 +746,7 @@ describe('RelayOnAPI 模型分组', () => {
     category: model.category, providerConfigId,
   }));
 
-  it.each(['', 'fixture'])('预置四个文本候选，未勾选时不自动注入节点模型（Key %s）', (apiKey) => {
+  it.each(['', 'fixture'])('预置十六个文本候选，未勾选时不自动注入节点模型（Key %s）', (apiKey) => {
     expect(selectedModels().map((model) => model.id)).toEqual(textIds);
     const config: AppConfig = { theme: 'dark', providers: {
       relayonapi: { name: '万象连接', catalogId: 'relayonapi', apiKey, selectedModels: [] },
@@ -651,7 +776,8 @@ describe('RelayOnAPI 模型分组', () => {
       expect(getGeneralModelGroups(models, config, category)).toEqual([]);
     }
     expect(getMediaModelOptions(models, config)).toEqual([]);
-    expect(models.map((model) => model.providerConfigId)).toEqual(['left', 'left', 'left', 'left', 'right', 'right', 'right', 'right']);
+    expect(models.map((model) => model.providerConfigId))
+      .toEqual(['left', 'right'].flatMap((connectionId) => textIds.map(() => connectionId)));
   });
 
   it('仅展示同步保留的勾选模型，关闭文本类别后隐藏整个连接', () => {

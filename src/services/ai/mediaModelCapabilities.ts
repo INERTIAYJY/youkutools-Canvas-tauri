@@ -10,8 +10,9 @@ import type { AudioModelCapability, ImageModelCapability, ModelExecutionProfile 
 import type { AppConfig } from '../../types';
 import { getRunningHubModel } from './providers/runninghubModelManifest';
 import { getGrsaiImageCapability } from './grsaiModels';
+import { relayLayerMode, relayLayerModel } from './imageLayerModels';
 import { MUSE_IMAGE_CAPABILITY, MUSE_IMAGE_MODEL } from './museModels';
-import { getProviderDefinition } from './providerCatalogService';
+import { getProviderDefinition, resolveKlingModelContract } from './providerCatalogService';
 import { isCccBananaModelId } from './cccProviderGroups';
 import { comparableProtocol, modelProtocolUsesVariable, resolveModelExecutionProfile } from './modelProtocol';
 import { resolveToapisImageModelContract } from './providers/toapisModelManifest';
@@ -21,6 +22,7 @@ import { getMinimaxAudioCapability, resolveMinimaxExecutionProfile, usesMinimaxM
 import { resolveConfiguredImageBackground, resolveConfiguredImageQuality } from './modelCapabilityValidation';
 import { getImageSizePresets, resolveImageDimensions } from './modelSizeProfiles';
 import { getImageCapabilityTemplate } from './modelCapabilityTemplates';
+import { resolveEffectivePromptLimits } from './imagePromptLimits';
 
 /* ── 生图能力表 ── */
 
@@ -64,6 +66,10 @@ export interface ImageCapability extends ImageModelCapability {
   /** 厂商公布的实际像素映射；未声明时沿用短边换算。 */
   dimensionPresets?: Record<string, Record<string, readonly [number, number]>>;
   ratioField?: 'size' | 'aspect_ratio';
+  /** 协议不接受 n；由适配器按单张任务执行。 */
+  omitNativeCount?: boolean;
+  /** 长图模式的高度随内容确定，不发送宽高比字段。 */
+  omitNativeRatio?: boolean;
   staticFields?: Record<string, unknown>;
   requestHeaders?: Record<string, string>;
   supportsIdempotency?: boolean;
@@ -82,26 +88,111 @@ const GPT_IMAGE_25_CAPABILITY: Omit<ImageCapability, 'modelId'> = {
   }),
 };
 
+// https://docs.apimart.ai/cn/api-reference/images/gemini-nano-banana-2.1/generation
+const APIMART_NANO_BANANA_21_EXTREME_RATIOS = ['1:4', '4:1', '1:8', '8:1'];
+const APIMART_NANO_BANANA_21_CAPABILITY: Omit<ImageCapability, 'modelId'> = {
+  ...getImageCapabilityTemplate('nano-banana-2.1', {
+    ratios: ['auto', ...COMMON_RATIOS, '4:5', '5:4', '21:9', ...APIMART_NANO_BANANA_21_EXTREME_RATIOS],
+    defaultRatio: 'auto',
+  }),
+  resolutionStyle: 'K',
+  dimensionPresets: getImageSizePresets('google-nano-banana-2.1'),
+};
+
+function createFlux2ImageCapability(modelId: string): ImageCapability {
+  return {
+    modelId,
+    resolutions: ['1MP', '2MP', '3MP', '4MP'],
+    defaultResolution: '2MP',
+    ratios: [...COMMON_RATIOS, '21:9', '9:21'],
+    defaultRatio: '1:1',
+    resolutionStyle: 'MP',
+    supportsBatch: false,
+    supportsImageReference: true,
+    maxImageReferences: 8,
+    supportsDataUrlReference: true,
+  };
+}
+
+function createQwenImageCapability(
+  modelId: string,
+  { maxImageReferences, supportsDataUrlReference }: { maxImageReferences: number; supportsDataUrlReference: boolean },
+): ImageCapability {
+  return {
+    modelId,
+    resolutions: ['1K', '2K'],
+    defaultResolution: '1K',
+    ratios: [...COMMON_RATIOS],
+    defaultRatio: '1:1',
+    resolutionStyle: 'K',
+    supportsBatch: true,
+    maxBatchCount: 6,
+    supportsImageReference: true,
+    maxImageReferences,
+    supportsDataUrlReference,
+  };
+}
+
+function createGrokImagineBaseCapability(modelId: string): ImageCapability {
+  return {
+    modelId,
+    resolutions: [],
+    ratios: ['1:1', '16:9', '9:16', '3:2', '2:3'],
+    defaultRatio: '1:1',
+    resolutionStyle: 'none',
+    supportsBatch: true,
+    maxBatchCount: 10,
+    supportsImageReference: true,
+    maxImageReferences: 1,
+    supportsDataUrlReference: true,
+  };
+}
+
+function createGeminiPreviewCapability(modelId: string, template: 'nano-banana-2' | 'nano-banana-pro'): ImageCapability {
+  return {
+    modelId,
+    resolutionStyle: 'K',
+    ...getImageCapabilityTemplate(template, {
+      resolutions: ['1K'], ratios: [...COMMON_RATIOS, '4:5', '5:4', '21:9'], maxBatchCount: undefined,
+    }),
+  };
+}
+
+function createGptImage1Capability(modelId: 'gpt-image-1' | 'gpt-image-1.5'): ImageCapability {
+  return {
+    modelId,
+    resolutionStyle: 'K',
+    ...getImageCapabilityTemplate(modelId, {
+      resolutions: ['1k', '2k', '4k'], defaultResolution: '1k', maxBatchCount: 4,
+      supportsDataUrlReference: false, qualities: undefined, defaultQuality: undefined,
+    }),
+  };
+}
+
+function createWan27ImageCapability(modelId: string, resolutions: string[]): ImageCapability {
+  return {
+    modelId,
+    resolutions,
+    defaultResolution: '2K',
+    ratios: [...COMMON_RATIOS],
+    defaultRatio: '1:1',
+    resolutionStyle: 'K',
+    supportsBatch: true,
+    maxBatchCount: 4,
+    supportsImageReference: true,
+    maxImageReferences: 9,
+    supportsDataUrlReference: true,
+  };
+}
+
 /**
  * 生图能力表。modelId 以各 Provider 文档为准；getImageCapability 用归一化 key 匹配，
  * 兼容 defaultModels 里旧的历史 ID（如 seedream-4.0 → doubao-seedream-4.0）。
  */
 const IMAGE_CAPABILITIES: Record<string, ImageCapability> = {
   // ── Nano Banana / Gemini 系列 ──
-  'gemini-3.1-flash-image-preview': {
-    modelId: 'gemini-3.1-flash-image-preview',
-    resolutionStyle: 'K',
-    ...getImageCapabilityTemplate('nano-banana-2', {
-      resolutions: ['1K'], ratios: [...COMMON_RATIOS, '4:5', '5:4', '21:9'], maxBatchCount: undefined,
-    }),
-  },
-  'gemini-3-pro-image-preview': {
-    modelId: 'gemini-3-pro-image-preview',
-    resolutionStyle: 'K',
-    ...getImageCapabilityTemplate('nano-banana-pro', {
-      resolutions: ['1K'], ratios: [...COMMON_RATIOS, '4:5', '5:4', '21:9'], maxBatchCount: undefined,
-    }),
-  },
+  'gemini-3.1-flash-image-preview': createGeminiPreviewCapability('gemini-3.1-flash-image-preview', 'nano-banana-2'),
+  'gemini-3-pro-image-preview': createGeminiPreviewCapability('gemini-3-pro-image-preview', 'nano-banana-pro'),
   'gemini-2.5-flash-image-preview': {
     modelId: 'gemini-2.5-flash-image-preview',
     resolutionStyle: 'K',
@@ -117,22 +208,8 @@ const IMAGE_CAPABILITIES: Record<string, ImageCapability> = {
     ...GPT_IMAGE_25_CAPABILITY,
     modelId: 'gpt-image-2.5-sunburst',
   },
-  'gpt-image-1': {
-    modelId: 'gpt-image-1',
-    resolutionStyle: 'K',
-    ...getImageCapabilityTemplate('gpt-image-1', {
-      resolutions: ['1k', '2k', '4k'], defaultResolution: '1k', maxBatchCount: 4,
-      supportsDataUrlReference: false, qualities: undefined, defaultQuality: undefined,
-    }),
-  },
-  'gpt-image-1.5': {
-    modelId: 'gpt-image-1.5',
-    resolutionStyle: 'K',
-    ...getImageCapabilityTemplate('gpt-image-1.5', {
-      resolutions: ['1k', '2k', '4k'], defaultResolution: '1k', maxBatchCount: 4,
-      supportsDataUrlReference: false, qualities: undefined, defaultQuality: undefined,
-    }),
-  },
+  'gpt-image-1': createGptImage1Capability('gpt-image-1'),
+  'gpt-image-1.5': createGptImage1Capability('gpt-image-1.5'),
   'gpt-image-2': {
     modelId: 'gpt-image-2',
     resolutionStyle: 'K',
@@ -156,96 +233,15 @@ const IMAGE_CAPABILITIES: Record<string, ImageCapability> = {
   },
 
   // ── FLUX.2 系列（分辨率用 MP，n 固定 1）──
-  'flux-2-pro': {
-    modelId: 'flux-2-pro',
-    resolutions: ['1MP', '2MP', '3MP', '4MP'],
-    defaultResolution: '2MP',
-    ratios: [...COMMON_RATIOS, '21:9', '9:21'],
-    defaultRatio: '1:1',
-    resolutionStyle: 'MP',
-    supportsBatch: false,
-    supportsImageReference: true,
-    maxImageReferences: 8,
-    supportsDataUrlReference: true,
-  },
-  'flux-2-flex': {
-    modelId: 'flux-2-flex',
-    resolutions: ['1MP', '2MP', '3MP', '4MP'],
-    defaultResolution: '2MP',
-    ratios: [...COMMON_RATIOS, '21:9', '9:21'],
-    defaultRatio: '1:1',
-    resolutionStyle: 'MP',
-    supportsBatch: false,
-    supportsImageReference: true,
-    maxImageReferences: 8,
-    supportsDataUrlReference: true,
-  },
-  'flux-2-max': {
-    modelId: 'flux-2-max',
-    resolutions: ['1MP', '2MP', '3MP', '4MP'],
-    defaultResolution: '2MP',
-    ratios: [...COMMON_RATIOS, '21:9', '9:21'],
-    defaultRatio: '1:1',
-    resolutionStyle: 'MP',
-    supportsBatch: false,
-    supportsImageReference: true,
-    maxImageReferences: 8,
-    supportsDataUrlReference: true,
-  },
+  'flux-2-pro': createFlux2ImageCapability('flux-2-pro'),
+  'flux-2-flex': createFlux2ImageCapability('flux-2-flex'),
+  'flux-2-max': createFlux2ImageCapability('flux-2-max'),
 
   // ── Qwen Image 系列 ──
-  'qwen-image-2.0': {
-    modelId: 'qwen-image-2.0',
-    resolutions: ['1K', '2K'],
-    defaultResolution: '1K',
-    ratios: [...COMMON_RATIOS],
-    defaultRatio: '1:1',
-    resolutionStyle: 'K',
-    supportsBatch: true,
-    maxBatchCount: 6,
-    supportsImageReference: true,
-    maxImageReferences: 9,
-    supportsDataUrlReference: false,
-  },
-  'qwen-image-2.0-pro': {
-    modelId: 'qwen-image-2.0-pro',
-    resolutions: ['1K', '2K'],
-    defaultResolution: '1K',
-    ratios: [...COMMON_RATIOS],
-    defaultRatio: '1:1',
-    resolutionStyle: 'K',
-    supportsBatch: true,
-    maxBatchCount: 6,
-    supportsImageReference: true,
-    maxImageReferences: 9,
-    supportsDataUrlReference: false,
-  },
-  'qwen-image-3.0': {
-    modelId: 'qwen-image-3.0',
-    resolutions: ['1K', '2K'],
-    defaultResolution: '1K',
-    ratios: [...COMMON_RATIOS],
-    defaultRatio: '1:1',
-    resolutionStyle: 'K',
-    supportsBatch: true,
-    maxBatchCount: 6,
-    supportsImageReference: true,
-    maxImageReferences: 3,
-    supportsDataUrlReference: true,
-  },
-  'qwen-image-3.0-pro': {
-    modelId: 'qwen-image-3.0-pro',
-    resolutions: ['1K', '2K'],
-    defaultResolution: '1K',
-    ratios: [...COMMON_RATIOS],
-    defaultRatio: '1:1',
-    resolutionStyle: 'K',
-    supportsBatch: true,
-    maxBatchCount: 6,
-    supportsImageReference: true,
-    maxImageReferences: 3,
-    supportsDataUrlReference: true,
-  },
+  'qwen-image-2.0': createQwenImageCapability('qwen-image-2.0', { maxImageReferences: 9, supportsDataUrlReference: false }),
+  'qwen-image-2.0-pro': createQwenImageCapability('qwen-image-2.0-pro', { maxImageReferences: 9, supportsDataUrlReference: false }),
+  'qwen-image-3.0': createQwenImageCapability('qwen-image-3.0', { maxImageReferences: 3, supportsDataUrlReference: true }),
+  'qwen-image-3.0-pro': createQwenImageCapability('qwen-image-3.0-pro', { maxImageReferences: 3, supportsDataUrlReference: true }),
 
   // ── Z-Image-Turbo（仅文生图，无 n）──
   'z-image-turbo': {
@@ -260,70 +256,13 @@ const IMAGE_CAPABILITIES: Record<string, ImageCapability> = {
   },
 
   // ── Grok Imagine 系列（无 resolution 字段）──
-  'grok-imagine-1.0-apimart': {
-    modelId: 'grok-imagine-1.0-apimart',
-    resolutions: [],
-    ratios: ['1:1', '16:9', '9:16', '3:2', '2:3'],
-    defaultRatio: '1:1',
-    resolutionStyle: 'none',
-    supportsBatch: true,
-    maxBatchCount: 10,
-    supportsImageReference: true,
-    maxImageReferences: 1,
-    supportsDataUrlReference: true,
-  },
-  'grok-imagine-1.5-apimart': {
-    modelId: 'grok-imagine-1.5-apimart',
-    resolutions: [],
-    ratios: ['1:1', '16:9', '9:16', '3:2', '2:3'],
-    defaultRatio: '1:1',
-    resolutionStyle: 'none',
-    supportsBatch: true,
-    maxBatchCount: 10,
-    supportsImageReference: true,
-    maxImageReferences: 1,
-    supportsDataUrlReference: true,
-  },
-  'grok-imagine-2.0-ext': {
-    modelId: 'grok-imagine-2.0-ext',
-    resolutions: [],
-    ratios: ['1:1', '16:9', '9:16', '3:2', '2:3'],
-    defaultRatio: '1:1',
-    resolutionStyle: 'none',
-    supportsBatch: true,
-    maxBatchCount: 10,
-    supportsImageReference: true,
-    maxImageReferences: 1,
-    supportsDataUrlReference: true,
-  },
+  'grok-imagine-1.0-apimart': createGrokImagineBaseCapability('grok-imagine-1.0-apimart'),
+  'grok-imagine-1.5-apimart': createGrokImagineBaseCapability('grok-imagine-1.5-apimart'),
+  'grok-imagine-2.0-ext': createGrokImagineBaseCapability('grok-imagine-2.0-ext'),
 
   // ── wan2.7 image（size 支持分辨率关键词，n 1-4）──
-  'wan2.7-image': {
-    modelId: 'wan2.7-image',
-    resolutions: ['1K', '2K'],
-    defaultResolution: '2K',
-    ratios: [...COMMON_RATIOS],
-    defaultRatio: '1:1',
-    resolutionStyle: 'K',
-    supportsBatch: true,
-    maxBatchCount: 4,
-    supportsImageReference: true,
-    maxImageReferences: 9,
-    supportsDataUrlReference: true,
-  },
-  'wan2.7-image-pro': {
-    modelId: 'wan2.7-image-pro',
-    resolutions: ['1K', '2K', '4K'],
-    defaultResolution: '2K',
-    ratios: [...COMMON_RATIOS],
-    defaultRatio: '1:1',
-    resolutionStyle: 'K',
-    supportsBatch: true,
-    maxBatchCount: 4,
-    supportsImageReference: true,
-    maxImageReferences: 9,
-    supportsDataUrlReference: true,
-  },
+  'wan2.7-image': createWan27ImageCapability('wan2.7-image', ['1K', '2K']),
+  'wan2.7-image-pro': createWan27ImageCapability('wan2.7-image-pro', ['1K', '2K', '4K']),
 
   // ── Seedream 系列（doubao-seedream-*）──
   'doubao-seedream-4.0': {
@@ -351,13 +290,73 @@ const IMAGE_CAPABILITIES: Record<string, ImageCapability> = {
     resolutionStyle: 'K',
     ...getImageCapabilityTemplate('seedream-5-pro', { dimensionPresets: getImageSizePresets('volcengine-seedream-5-pro') }),
   },
+  'doubao-seedream-5.5-261028': {
+    modelId: 'doubao-seedream-5-5-261028',
+    resolutionStyle: 'K',
+    ...getImageCapabilityTemplate('seedream-5-pro', { dimensionPresets: getImageSizePresets('volcengine-seedream-5-pro') }),
+  },
 };
 
-/**
- * 历史旧 ID → 文档新 ID 的归一化别名，兼容 defaultModels 中已保存的旧配置。
- */
+// https://docs.apimart.ai/cn/api-reference/images/mai-image-2.7/generation
+const APIMART_MAI_27_DIMENSIONS = {
+  '1K': {
+    '1:1': [1024, 1024], '4:3': [1152, 864], '3:4': [864, 1152],
+    '3:2': [1248, 832], '2:3': [832, 1248], '16:9': [1344, 768], '9:16': [768, 1344],
+    '2:1': [1536, 768], '1:2': [768, 1536], '21:9': [1792, 768], '9:21': [768, 1792],
+    '4:1': [3072, 768], '1:4': [768, 3072],
+  },
+  '2K': {
+    '1:1': [2048, 2048], '4:3': [2336, 1760], '3:4': [1760, 2336],
+    '3:2': [2496, 1664], '2:3': [1664, 2496], '16:9': [2720, 1536], '9:16': [1536, 2720],
+    '2:1': [2880, 1440], '1:2': [1440, 2880], '21:9': [3104, 1312], '9:21': [1312, 3104],
+    '4:1': [4096, 1024], '1:4': [1024, 4096],
+  },
+} as const;
+
 // APIMart 的同名中转模型合同独立于火山等直连能力，避免覆盖其像素表。
 const APIMART_IMAGE_CAPABILITIES: Record<string, ImageCapability> = {
+  // https://docs.apimart.ai/en/api-reference/images/kling-v4-image/generation
+  'kling-v4-image': {
+    modelId: 'kling-v4-image', resolutionStyle: 'K', resolutions: ['2K', '4K', '8K'], defaultResolution: '2K',
+    ratios: ['auto', ...COMMON_RATIOS, '21:9'], defaultRatio: 'auto',
+    supportsImageReference: true, maxImageReferences: 10, supportsDataUrlReference: false,
+    supportsBatch: true, maxBatchCount: 9,
+  },
+  // https://apimart.ai/model/kling-image-4-0-long-image
+  'kling-v4-long-image': {
+    modelId: 'kling-v4-long-image', resolutionStyle: 'K', resolutions: ['1K', '2K'], defaultResolution: '1K',
+    supportsImageReference: false, supportsBatch: false, maxBatchCount: 1,
+    omitNativeRatio: true, staticFields: { skill: 'webpage' },
+  },
+  // https://docs.apimart.ai/en/api-reference/images/gemini-nano-banana-3/generation
+  ...Object.fromEntries(['gemini-nano-banana-3', 'gemini-nano-banana-3-ext'].map((modelId) => [modelId, {
+    modelId, resolutionStyle: 'K', resolutions: ['1K', '2K', '4K', '8K'], defaultResolution: '1K',
+    ratios: ['auto', ...COMMON_RATIOS, '4:5', '5:4', '21:9', ...APIMART_NANO_BANANA_21_EXTREME_RATIOS], defaultRatio: 'auto',
+    supportsImageReference: true, maxImageReferences: 14, supportsDataUrlReference: true,
+    supportsBatch: false, maxBatchCount: 1, backgrounds: ['auto', 'opaque', 'transparent'],
+    ...(modelId.endsWith('-ext') ? { ratioField: 'aspect_ratio', omitNativeCount: true } : {}),
+  } satisfies ImageCapability])),
+  // https://apimart.ai/zh/model/seedream-5-5
+  'seedream-5-5': {
+    modelId: 'seedream-5-5', resolutionStyle: 'K', resolutions: ['1K', '1.5K', '2K'], defaultResolution: '2K',
+    ratios: [...COMMON_RATIOS, '2:1', '1:2', '21:9'], defaultRatio: '1:1',
+    supportsImageReference: true, maxImageReferences: 10, supportsDataUrlReference: true,
+    supportsBatch: false, maxBatchCount: 1, backgrounds: ['auto', 'opaque', 'transparent'],
+  },
+  // https://docs.apimart.ai/cn/api-reference/images/minimax-h3-image/generation
+  ...Object.fromEntries(['minimax-h3-image', 'minimax-h3-image-highspeed'].map((modelId) => [modelId, {
+    modelId, resolutionStyle: 'K', resolutions: ['1K', '2K', '4K'], defaultResolution: '4K',
+    ratios: ['auto', ...COMMON_RATIOS, '1:2', '2:1', '1:3', '3:1', '9:21', '21:9'], defaultRatio: 'auto',
+    supportsImageReference: true, maxImageReferences: 16, supportsDataUrlReference: true,
+    supportsBatch: true, maxBatchCount: 10, promptMaxCharacters: 32_000,
+  }])),
+  ...Object.fromEntries(['mai-image-2.7', 'mai-image-2.7-flash'].map((modelId) => [modelId, {
+    modelId, resolutionStyle: 'K', resolutions: ['1K', '2K'], defaultResolution: '1K',
+    ratios: Object.keys(APIMART_MAI_27_DIMENSIONS['1K']), defaultRatio: '1:1',
+    dimensionPresets: APIMART_MAI_27_DIMENSIONS,
+    supportsImageReference: true, maxImageReferences: 5, supportsDataUrlReference: true,
+    supportsBatch: false, maxBatchCount: 1, promptMaxCharacters: 20_000,
+  }])),
   // https://docs.apimart.ai/cn/api-reference/images/gpt-image-1/generation
   ...Object.fromEntries(['gpt-image-1-official', 'gpt-image-1.5-official'].map((modelId) => [modelId, {
     ...IMAGE_CAPABILITIES[modelId.replace('-official', '')], modelId,
@@ -384,6 +383,12 @@ const APIMART_IMAGE_CAPABILITIES: Record<string, ImageCapability> = {
     ...IMAGE_CAPABILITIES['gemini-3-pro-image-preview'], modelId,
     resolutions: ['1K', '2K', '4K'], ratios: ['auto', ...COMMON_RATIOS, '4:5', '5:4', '21:9'],
   }])),
+  'gemini-nano-banana-2.1': {
+    ...APIMART_NANO_BANANA_21_CAPABILITY, modelId: 'gemini-nano-banana-2.1', supportsBatch: true, maxBatchCount: 4,
+  },
+  'gemini-nano-banana-2.1-ext': {
+    ...APIMART_NANO_BANANA_21_CAPABILITY, modelId: 'gemini-nano-banana-2.1-ext',
+  },
   // https://docs.apimart.ai/cn/api-reference/images/gpt-image-2/official
   'gpt-image-2-official': { ...GPT_IMAGE_25_CAPABILITY, modelId: 'gpt-image-2-official', supportsDataUrlReference: true,
     dimensionPresets: undefined, qualities: ['auto', 'low', 'medium', 'high'], defaultQuality: 'auto' },
@@ -392,6 +397,14 @@ const APIMART_IMAGE_CAPABILITIES: Record<string, ImageCapability> = {
     resolutions: ['1K', '2K', '4K'], defaultResolution: '1K',
     ratios: ['auto', ...COMMON_RATIOS, '5:4', '4:5', '21:9'],
     dimensionPresets: undefined, supportsDataUrlReference: true,
+    staticFields: { version: 'flare' },
+  },
+  // https://docs.apimart.ai/cn/api-reference/images/gpt-image-2.6-ext/generation
+  'gpt-image-2.6-ext': {
+    ...GPT_IMAGE_25_CAPABILITY, modelId: 'gpt-image-2.6-ext',
+    ratios: ['auto', ...COMMON_RATIOS, '5:4', '4:5', '21:9'], defaultRatio: 'auto',
+    supportsBatch: false, maxBatchCount: 1, supportsDataUrlReference: true,
+    qualities: ['auto', 'low', 'medium', 'high', 'xhigh', 'max'],
     staticFields: { version: 'flare' },
   },
   ...Object.fromEntries(['seedream-5-0-pro', 'seedream-5-0-flash'].map((modelId) => [modelId, {
@@ -460,7 +473,9 @@ export function getImageCapability(model?: string): ImageCapability | undefined 
     const resolution = definition.parameters.find((field) => field.name === 'resolution');
     const ratio = definition.parameters.find((field) => ['aspectRatio', 'ratio'].includes(field.name));
     const references = definition.parameters.filter((field) => field.binding === 'image');
-    return { modelId: definition.id, resolutions: resolution?.schema.enum?.map(String) ?? [], defaultResolution: String(resolution?.defaultValue ?? ''),
+    const prompt = definition.parameters.find((field) => field.binding === 'prompt');
+    return { modelId: definition.id, promptMaxCharacters: prompt?.schema.maxLength,
+      resolutions: resolution?.schema.enum?.map(String) ?? [], defaultResolution: String(resolution?.defaultValue ?? ''),
       ratios: ratio?.schema.enum?.map(String) ?? [], defaultRatio: String(ratio?.defaultValue ?? ''), resolutionStyle: resolution ? 'K' : 'none',
       supportsBatch: true, maxBatchCount: 16, supportsImageReference: references.length > 0,
       maxImageReferences: references.length ? Math.max(...references.map((field) => field.schema.type === 'array' ? (field.schema.maxItems ?? 64) : (field.referenceIndex ?? 0) + 1)) : 0,
@@ -486,11 +501,20 @@ export function resolveImageOutputsPerJob(
   const generalModel = provider === 'general'
     ? config.generalModels?.find((item) => item.id === model.replace(/^general\//, '')) : undefined;
   const connectionId = generalModel?.providerConfigId ?? provider;
-  if (!connectionId || getProviderDefinition(connectionId, config.providers[connectionId])?.id !== 'relayonapi') return 1;
+  if (!connectionId) return 1;
+  const definition = getProviderDefinition(connectionId, config.providers[connectionId]);
   const modelId = generalModel?.modelId ?? (model.startsWith(`${connectionId}/`) ? model.slice(connectionId.length + 1) : model);
+  const layer = !generalModel && relayLayerMode(modelId);
+  if (layer && definition?.id === layer.channel) return layer.range.min;
   const profile = generalModel?.executionProfile
-    ?? config.providers[connectionId]?.selectedModels?.find((item) => item.id === modelId)?.executionProfile;
-  return getRelayonImageOutputsPerJob(modelId, profile);
+    ?? config.providers[connectionId]?.selectedModels?.find((item) => item.id === modelId)?.executionProfile
+    ?? (definition?.id === 'kling' ? definition.models?.find((item) => item.id === modelId)?.executionProfile : undefined);
+  const kling = definition?.id === 'kling' ? resolveKlingModelContract(modelId, profile) : undefined;
+  if (kling?.category === 'image' && modelId === 'kling-image-4.0-series') return 10;
+  const range = kling?.imageCapability?.outputCountRange ?? generalModel?.imageCapability?.outputCountRange
+    ?? (definition?.id === 'google' ? definition.models?.find((item) => item.id === modelId)?.imageCapability?.outputCountRange : undefined);
+  if (range) return range.min;
+  return definition?.id === 'relayonapi' ? getRelayonImageOutputsPerJob(modelId, profile) : 1;
 }
 
 /** 参数面板按生成入口相同的连接身份解析，兼容旧节点的原始 ID 和通用模型引用。 */
@@ -508,12 +532,16 @@ export function resolveImageParameterCapability(
   const modelId = generalModel?.modelId
     ?? (connectionId && model.startsWith(`${connectionId}/`) ? model.slice(connectionId.length + 1) : model);
   const selection = connectionId ? config.providers[connectionId]?.selectedModels?.find((item) => item.id === modelId) : undefined;
+  const layer = !generalModel && relayLayerMode(modelId);
+  if (layer && definition?.id === layer.channel) {
+    return { modelId, resolutionStyle: 'K', ...relayLayerModel(layer).imageCapability };
+  }
   const declared = generalModel?.imageCapability ?? selection?.imageCapability;
   const catalogModel = definition?.models?.find((item) => item.id === modelId && item.category === 'image');
   // CCC 已确认的原生 Images 合同在生成入口优先于旧连接协议，参数面板必须使用相同边界。
   const catalogStandard = definition?.id === 'cccapi' && catalogModel?.imageReferenceRequestMode === 'edits-multipart';
   const profile = catalogStandard ? undefined : generalModel?.executionProfile
-    ?? (definition?.id === 'cccapi' ? selection?.executionProfile : undefined);
+    ?? (definition?.id === 'cccapi' || definition?.id === 'kling' ? selection?.executionProfile ?? catalogModel?.executionProfile : undefined);
   if (definition?.id === 'grsai') {
     return getImageCapability(modelId.startsWith('grsai/') ? modelId : `grsai/${modelId}`);
   }
@@ -531,7 +559,8 @@ export function resolveImageParameterCapability(
       return { ...effective, resolutions: effective.resolutions ?? [], ratios: effective.ratios ?? [] };
     }
   }
-  if (generalModel) {
+  const klingContract = definition?.id === 'kling' ? resolveKlingModelContract(modelId, profile) : undefined;
+  if (generalModel && !klingContract) {
     // 自定义网关的同名模型不能继承其他厂商能力。
     if (definition?.id === 'custom-openai' || definition?.id !== 'cccapi' && profile?.preset === 'custom'
       && comparableProtocol(profile) !== comparableProtocol(catalogModel?.executionProfile)) {
@@ -542,10 +571,13 @@ export function resolveImageParameterCapability(
   }
   const fallback = definition ? getImageCapability(`${definition.id}/${modelId}`) : getImageCapability(model);
   const catalog = catalogModel?.imageCapability;
+  const verified = klingContract?.imageCapability;
   const parameterDeclaration = catalogStandard ? catalog : declared;
   const standard = !profile || profile.preset === 'openai-image' || profile.preset === 'openai-gpt-image';
   let capability = imageCapabilityForProtocol({ modelId, resolutionStyle: fallback?.resolutionStyle ?? 'none',
     ...fallback, ...catalog, ...declared,
+    ...(verified ? resolveEffectivePromptLimits(verified, declared) : {}),
+    ...(verified?.outputCountRange ? { outputCountRange: verified.outputCountRange } : {}),
     // 通用同名回退可能来自 APIMart；CCC 未声明精确像素时不得借用另一渠道的表。
     ...(definition?.id === 'cccapi' ? {
       dimensionPresets: catalogStandard ? catalog?.dimensionPresets : declared?.dimensionPresets ?? catalog?.dimensionPresets,
@@ -661,7 +693,8 @@ export function buildImageCapabilityRequest(
   const maxBatch = capability.supportsBatch === false
     ? 1
     : (capability.maxBatchCount ?? 1);
-  const requestedCount = Math.min(maxBatch, Math.max(1, Math.floor(params.count ?? 1)));
+  const minimum = capability.minBatchCount ?? 1;
+  const requestedCount = Math.min(maxBatch, Math.max(minimum, Math.floor(params.count ?? minimum)));
 
   // 分辨率未声明该档位时回退默认值；显式选择的比例不能被模型默认值覆盖。
   // 分辨率档位做大小写不敏感匹配（'2K' 与 '2k' 视为同一档），避免用户默认值被误判为不支持。
@@ -674,12 +707,22 @@ export function buildImageCapabilityRequest(
   }
   const ratio = requestedRatio ?? capability.defaultRatio ?? '1:1';
 
+  if (capability.modelId === 'gemini-nano-banana-2.1-ext' && resolution !== '1K'
+    && APIMART_NANO_BANANA_21_EXTREME_RATIOS.includes(ratio)) {
+    throw new Error(`Nano Banana 2.1 Ext 的比例 ${ratio} 仅支持 1K`);
+  }
+  // 仅检查显式声明的 Data URL MIME，公网图片格式由 APIMart 按实际文件校验。
+  if (capability.modelId === 'gpt-image-2.6-ext' && resolution !== '1k'
+    && imageUrls.some((url) => /^data:image\/(?:gif|bmp|x-ms-bmp)[;,]/i.test(url))) {
+    throw new Error('GPT Image 2.6 Ext 的 2K/4K 参考图不支持 GIF 或 BMP');
+  }
+
   const body: Record<string, unknown> = {
     ...capability.staticFields,
     model: capability.modelId,
     prompt,
-    n: requestedCount,
-    [capability.ratioField ?? 'size']: ratio,
+    ...(capability.omitNativeCount ? {} : { n: requestedCount }),
+    ...(capability.omitNativeRatio ? {} : { [capability.ratioField ?? 'size']: ratio }),
   };
   const imageQuality = resolveConfiguredImageQuality(capability, params.imageQuality);
   if (imageQuality !== undefined) body.quality = imageQuality;

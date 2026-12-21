@@ -2,11 +2,7 @@
  * store.dramaAssets — 管理项目与全局短剧资产及其画布关联。
  */
 import { t } from '../i18n';
-/**
- * 项目级短剧资产库（人物 / 场景 / 道具）
- */
 import type { StateCreator } from 'zustand';
-import type { Node } from '@xyflow/react';
 import type { AppState } from './useAppStore';
 import type {
   CharacterAction,
@@ -26,19 +22,18 @@ import type {
   DramaProp,
   DramaScene,
 } from '../types/dramaAssets';
-import { assertDramaAssetWriteCurrent, emptyDramaAssetLibrary, normalizeDramaCharacter, normalizeDramaVisualAsset, syncDramaVisualAssetPrimary, MAX_DRAMA_REFERENCE_IMAGES, MAX_CHARACTER_WEAPONS, normalizeCharacterWeaponIds } from '../types/dramaAssets';
+import {
+  assertDramaAssetWriteCurrent,
+  emptyDramaAssetLibrary,
+  normalizeDramaCharacter,
+  normalizeDramaVisualAsset,
+  syncDramaVisualAssetPrimary,
+  MAX_DRAMA_REFERENCE_IMAGES,
+} from '../types/dramaAssets';
 import type { DramaExtractParseResult } from '../services/dramaAssetExtract';
 import { mergeDramaExtractIntoLibrary, normalizeAssetKey } from '../services/dramaAssetExtract';
-import {
-  buildDramaAssetImagePrompt,
-  defaultAspectRatioForAsset,
-  defaultPurposeForKind,
-  findDramaAssetByKind,
-  purposeLabel,
-} from '../services/dramaAssetPrompt';
+import { findDramaAssetByKind } from '../services/dramaAssetPrompt';
 import { generateId, seriesOwnerId } from './store.utils';
-import { nodeHeightForAspectRatio } from '../utils/nodeBounds';
-import type { BaseNodeData, CharacterLibraryNodeLink } from '../types';
 import {
   registerCanvasDerivation,
   isCanvasDerivationFresh,
@@ -61,50 +56,55 @@ import {
 import { reorderCharacterSubset, sortCharactersForLibrary } from '../services/characterOrder';
 import { putGlobalCharacterWeapons } from '../services/indexedDbService';
 import { configValuesEqual } from '../services/configPatch';
+import {
+  findScopedCharacter,
+  isEligibleCharacterReferenceNode,
+  patchList,
+  mapKindList,
+  silentSave,
+  checkedCharacterWeapons,
+  removesBoundWeapon,
+  withoutCharacterWeapons,
+  mergeLoadedGlobalAssets,
+  sameCharacterContent,
+  syncCharacterPrimaryImage,
+  projectWsagentAsset,
+  sameImageIdentity,
+  upsertCharacterReference,
+  cloneCharacter,
+} from './dramaAssets/assetMutations';
+import { createCharacterMediaActions } from './dramaAssets/characterMediaActions';
+
+
+export {
+  isEligibleCharacterReferenceNode,
+  isEligibleCharacterVoiceNode,
+  countUnreadDramaAssets,
+  readWsagentCreativeAsset,
+} from './dramaAssets/assetMutations';
 
 const characterOrderSaves = new Set<string>();
 const dramaAssetImports = new Set<string>();
 
 export type CharacterLibraryScope = 'project' | 'global';
 
-function findScopedCharacter(
-  state: Pick<AppState, 'dramaAssets' | 'globalCharacters'>,
-  scope: CharacterLibraryScope,
-  characterId: string,
-): DramaCharacter | undefined {
-  return (scope === 'project' ? state.dramaAssets.characters : state.globalCharacters)
-    .find((character) => character.id === characterId);
+export interface WsagentCreativeAssetFields {
+  name: string;
+  description: string;
+  /** undefined 保留本地参考，null 清除导入的主参考图。 */
+  image?: {
+    sourceId: string;
+    fileName: string;
+    filePath: string;
+    relativePath: string;
+    imageUrl: string;
+  } | null;
 }
 
 /** 从画布收纳一份动作素材；关联仅保存在来源项目的节点上。 */
 export interface CharacterActionNodeCapture {
   nodeId: string;
   hideNode: boolean;
-}
-
-const CHARACTER_REFERENCE_NODE_TYPES = new Set([
-  'ai-image',
-  'source-image',
-  'ai-panorama',
-  'ai-storyboard',
-  'ai-animation',
-]);
-
-const CHARACTER_VOICE_NODE_TYPES = new Set(['ai-audio', 'source-audio']);
-
-export function isEligibleCharacterReferenceNode(
-  node: Pick<Node<BaseNodeData>, 'type' | 'data'> | undefined,
-): boolean {
-  if (!node?.type || !CHARACTER_REFERENCE_NODE_TYPES.has(node.type)) return false;
-  return Boolean(node.data.imageUrl || node.data.thumbnailUrl);
-}
-
-/** 可绑定为角色声音的画布节点：生成音频与上传音频，且已有音频产物 */
-export function isEligibleCharacterVoiceNode(
-  node: Pick<Node<BaseNodeData>, 'type' | 'data'> | undefined,
-): boolean {
-  if (!node?.type || !CHARACTER_VOICE_NODE_TYPES.has(node.type)) return false;
-  return Boolean(node.data.audioUrl);
 }
 
 export interface CaptureImageNodeToCharacterInput {
@@ -154,6 +154,9 @@ export interface DramaAssetsSlice {
   ) => void;
   /** 按 id 新增或整体覆盖一个资产；角色建议走 saveCharacterCard 以便归一化参考图。 */
   upsertDramaAsset: (asset: DramaAsset) => boolean;
+  /** 互联资料仅更新同一作品中已核对身份的资产和主参考图。 */
+  applyWsagentCreativeAsset: (projectId: string, id: string, kind: DramaAssetKind,
+    expected: DramaAsset | null, input: WsagentCreativeAssetFields, assertCurrent?: () => void) => Promise<DramaAsset>;
   /** 追加资产包生成的新身份，等待项目/剧集落盘；不按名称覆盖现有条目。 */
   importDramaAssets: (assets: readonly DramaAsset[], options?: DramaAssetWriteOptions) => Promise<number>;
   confirmDramaAsset: (kind: DramaAssetKind, id: string, confirmed?: boolean) => void;
@@ -175,11 +178,8 @@ export interface DramaAssetsSlice {
   unbindDramaAssetImage: (kind: DramaAssetKind, id: string) => void;
   /** 生成成功后：按 imageNodeId / dramaAssetId 回写 imageUrl，音频节点则刷新已绑定的角色声音 */
   syncDramaAssetImageFromNode: (imageNodeId: string, imageUrl: string) => void;
-  /**
-   * 从资产创建图像节点并填入定妆/场景/道具 prompt，自动绑定。
-   * 返回新节点 id；失败返回 null。
-   */
-  createImageNodeFromDramaAsset: (kind: DramaAssetKind, id: string) => string | null;
+  /** 打开画布后批量补绑：把带 dramaAssetId 且已出图但尚未入库的节点一次性回写进创作资产（母图优先、变体追加）。 */
+  syncAllDramaAssetImagesFromNodes: () => void;
   loadGlobalCharacters: () => Promise<void>;
   loadGlobalDramaAssets: () => Promise<void>;
   importGlobalDramaAssets: (assets: readonly DramaAsset[], options?: DramaAssetWriteOptions) => Promise<number>;
@@ -292,254 +292,169 @@ export interface DramaAssetsSlice {
   ) => string | null;
 }
 
-export function countUnreadDramaAssets(library: DramaAssetLibrary): number {
-  if (library.lastViewedAt === undefined) return 0;
-  const { lastViewedAt } = library;
-  return [...library.characters, ...library.scenes, ...library.props]
-    .filter((asset) => asset.createdAt > lastViewedAt).length;
-}
-
-function patchList<T extends { id: string; updatedAt: number }>(
-  list: T[],
-  id: string,
-  patch: Partial<T>,
-): T[] {
-  return list.map((item) =>
-    item.id === id ? { ...item, ...patch, updatedAt: Date.now() } : item,
-  );
-}
-
-function mapKindList(
+function applyDramaAssetImageSync(
   lib: DramaAssetLibrary,
-  kind: DramaAssetKind,
-  mapper: (list: DramaAsset[]) => DramaAsset[],
-): DramaAssetLibrary {
-  if (kind === 'character') {
-    return { ...lib, characters: mapper(lib.characters) as DramaAssetLibrary['characters'] };
-  }
-  if (kind === 'scene') {
-    return { ...lib, scenes: mapper(lib.scenes) as DramaAssetLibrary['scenes'] };
-  }
-  return { ...lib, props: mapper(lib.props) as DramaAssetLibrary['props'] };
-}
-
-function silentSave(get: () => AppState) {
-  void get().saveCurrentProjectSilent?.();
-}
-
-function checkedCharacterWeapons(character: DramaCharacter, props: readonly DramaProp[], previous?: DramaCharacter): string[] | undefined {
-  const raw = character.weaponIds ?? previous?.weaponIds;
-  if (raw === undefined) return;
-  const ids = normalizeCharacterWeaponIds(raw);
-  if (!Array.isArray(raw) || raw.length > MAX_CHARACTER_WEAPONS
-    || raw.some((id) => typeof id !== 'string' || !ids.includes(id))
-    || ids.some((id) => !props.some((prop) => prop.id === id && prop.propType === 'weapon'))) {
-    throw new Error(t('武器绑定无效，请重新选择'));
-  }
-  return ids;
-}
-
-function removesBoundWeapon(previous: DramaAsset | undefined, next: DramaAsset, characters: readonly DramaCharacter[]): boolean {
-  return previous?.kind === 'prop' && previous.propType === 'weapon'
-    && next.kind === 'prop' && next.propType !== 'weapon'
-    && characters.some((character) => character.weaponIds?.includes(previous.id));
-}
-
-function withoutCharacterWeapons(characters: DramaCharacter[], ids: ReadonlySet<string>): DramaCharacter[] {
-  return characters.map((character) => character.weaponIds?.some((id) => ids.has(id))
-    ? { ...character, weaponIds: character.weaponIds.filter((id) => !ids.has(id)), updatedAt: Date.now() }
-    : character);
-}
-
-/** 读取期间发生的增删改优先于旧快照，避免并发加载覆盖已经保存的编辑。 */
-function mergeLoadedGlobalAssets<T extends { id: string }>(before: T[], current: T[], loaded: T[]): T[] {
-  const original = new Map(before.map((asset) => [asset.id, asset]));
-  const latest = new Map(current.map((asset) => [asset.id, asset]));
-  const merged = loaded.filter((asset) => !original.has(asset.id) || latest.has(asset.id))
-    .map((asset) => {
-      const edited = latest.get(asset.id);
-      return edited && edited !== original.get(asset.id) ? edited : asset;
-    });
-  const loadedIds = new Set(merged.map((asset) => asset.id));
-  return [...merged, ...current.filter((asset) => !loadedIds.has(asset.id) && asset !== original.get(asset.id))];
-}
-
-/** 排序只改 libraryOrder，不能让在途正文保存覆盖另一份角色编辑。 */
-function sameCharacterContent(left: DramaCharacter | undefined, right: DramaCharacter | undefined): boolean {
-  if (left === right) return true;
-  if (!left || !right) return false;
-  const previous = left as unknown as Record<string, unknown>;
-  const current = right as unknown as Record<string, unknown>;
-  return Object.keys({ ...previous, ...current })
-    .every((key) => key === 'libraryOrder' || previous[key] === current[key]);
-}
-
-async function saveCharacterActionWithNode(
-  set: Parameters<StateCreator<AppState>>[0],
-  get: () => AppState,
-  scope: CharacterLibraryScope,
-  character: DramaCharacter,
-  actionId: string,
-  media: CharacterActionMedia[],
-  capture?: CharacterActionNodeCapture,
-): Promise<boolean> {
-  if (!capture) return get().saveCharacterCard(scope, character);
-  if (media.length !== 1) return false;
-  const guard = registerCanvasDerivation(get(), capture.nodeId);
-  if (!guard) return false;
-  const previousCharacter = get().dramaAssets.characters.find((item) => item.id === character.id);
-  try {
-    if (scope === 'project') {
-      if (!previousCharacter) return false;
-      set((state) => ({
-        dramaAssets: {
-          ...state.dramaAssets,
-          characters: state.dramaAssets.characters.map((item) => item.id === character.id ? character : item),
-        },
-      }));
-      const savedProjectId = await get().saveCurrentProjectSilent();
-      if (savedProjectId !== guard.projectId) throw new Error('动作素材保存失败');
-    } else if (!await get().saveCharacterCard(scope, character)) {
-      return false;
-    }
-    if (isCanvasDerivationFresh(guard, get())) {
-      const linked = get().linkNodeToCharacter(capture.nodeId, {
-        scope,
-        characterId: character.id,
-        actionId,
-        mediaId: media[0].id,
-      }, capture.hideNode);
-      if (linked) silentSave(get);
-    }
-    return true;
-  } catch {
-    // 保存失败仅回退本次角色对象，不覆盖期间的其他角色编辑或已切换项目。
-    if (scope === 'project' && get().currentProjectId === guard.projectId && previousCharacter) {
-      set((state) => ({
-        dramaAssets: {
-          ...state.dramaAssets,
-          characters: state.dramaAssets.characters.map((item) => item === character ? previousCharacter : item),
-        },
-      }));
-    }
-    get().showToast?.('动作素材保存失败，画布节点保持不变', 'error');
-    return false;
-  } finally {
-    completeCanvasDerivation(guard);
-  }
-}
-
-function syncCharacterPrimaryImage(character: DramaCharacter): DramaCharacter {
-  const primary = character.referenceImages?.find((reference) => reference.id === character.primaryReferenceImageId)
-    ?? character.referenceImages?.[0];
-  const synced = {
-    ...character,
-    assetId: primary?.assetId,
-    relativePath: primary?.relativePath,
-    filePath: primary?.filePath,
-    imageNodeId: primary?.sourceNodeId,
-    imageUrl: primary?.imageUrl,
-    imageAssetId: undefined,
-    imageRelativePath: undefined,
+  nodes: AppState['nodes'],
+  imageNodeId: string,
+  imageUrl: string,
+): { next: DramaAssetLibrary; changed: boolean } {
+  const node = nodes.find((n) => n.id === imageNodeId);
+  // 重新生成会换一份本地文件，绑定关系跟着节点走
+  const nodeFileIdentity = {
+    assetId: node?.data?.assetId as string | undefined,
+    relativePath: node?.data?.relativePath as string | undefined,
+    filePath: node?.data?.filePath as string | undefined,
+    ...(typeof node?.data?.storageRootRef === 'string' && node.data.storageRootRef ? { storageRootRef: node.data.storageRootRef } : {}),
   };
-  return synced;
-}
+  let changed = false;
 
-function sameImageIdentity(
-  first: { assetId?: string; relativePath?: string; filePath?: string },
-  second: { assetId?: string; relativePath?: string; filePath?: string },
-): boolean {
-  return first.assetId === second.assetId && first.relativePath === second.relativePath && first.filePath === second.filePath;
-}
+  const syncList = <T extends DramaAsset>(list: T[]): T[] =>
+    list.map((item) => {
+      if (item.kind !== 'character') {
+        const visual = normalizeDramaVisualAsset(item);
+        const references = visual.referenceImages ?? [];
+        const matching = references.find((reference) =>
+          reference.sourceNodeId === imageNodeId
+          || (!!nodeFileIdentity.relativePath && reference.relativePath === nodeFileIdentity.relativePath),
+        );
+        const ownsNode = node?.data.dramaAssetId === item.id && node?.data.dramaAssetKind === item.kind;
+        if (!matching && (!ownsNode || references.length >= MAX_DRAMA_REFERENCE_IMAGES)) return item;
+        const now = Date.now();
+        const reference: DramaAssetReferenceImage = {
+          ...matching,
+          id: matching?.id ?? `reference-${generateId()}`,
+          label: matching?.label ?? node?.data.label ?? '',
+          prompt: matching?.prompt ?? node?.data.prompt ?? '',
+          ...nodeFileIdentity,
+          assetSource: undefined,
+          imageUrl,
+          sourceNodeId: imageNodeId,
+          createdAt: matching?.createdAt ?? now,
+          updatedAt: now,
+        };
+        const updated = syncDramaVisualAssetPrimary({
+          ...visual,
+          referenceImages: matching
+            ? references.map((entry) => entry.id === matching.id ? reference : entry)
+            : [...references, reference],
+          // 已有显式主图时（例如母场景四视图），后续变体只追加到参考图列表，不抢占主图。
+          primaryReferenceImageId: (item.referenceImages?.length ? visual.primaryReferenceImageId : undefined) || reference.id,
+          updatedAt: now,
+        });
+        if (matching && item.referenceImages && matching.imageUrl === imageUrl
+          && sameImageIdentity(matching, nodeFileIdentity) && !matching.assetSource
+          && item.primaryReferenceImageId === updated.primaryReferenceImageId
+          && item.imageNodeId === updated.imageNodeId && item.imageUrl === updated.imageUrl
+          && sameImageIdentity(item, updated) && item.imageAssetId === updated.imageAssetId
+          && item.imageRelativePath === updated.imageRelativePath) return item;
+        changed = true;
+        return updated as T;
+      }
+      // 音频节点重新生成后刷新已绑定的角色声音（同一节点不会既是图像又是音频来源）
+      const voiceClips: CharacterVoiceClip[] = item.voiceClips ?? [];
+      const matchingVoiceClip = voiceClips.find((clip) => clip.sourceNodeId === imageNodeId);
+      if (matchingVoiceClip) {
+        if (matchingVoiceClip.audioUrl === imageUrl) return item;
+        changed = true;
+        return {
+          ...item,
+          voiceClips: voiceClips.map((clip) =>
+            clip.sourceNodeId === imageNodeId
+              ? { ...clip, ...nodeFileIdentity, audioUrl: imageUrl, updatedAt: Date.now() }
+              : clip,
+          ),
+          updatedAt: Date.now(),
+        };
+      }
+      const matchingReference = item.referenceImages?.find((reference) =>
+        reference.sourceNodeId === imageNodeId
+        || (!!nodeFileIdentity.relativePath && reference.relativePath === nodeFileIdentity.relativePath),
+      );
+      if (item.imageNodeId === imageNodeId || matchingReference) {
+        const primary = item.referenceImages?.find((reference) => reference.id === item.primaryReferenceImageId) ?? item.referenceImages?.[0];
+        const syncPrimary = item.imageNodeId === imageNodeId || primary?.id === matchingReference?.id;
+        const matchedUnchanged = !matchingReference
+          || (matchingReference.imageUrl === imageUrl && sameImageIdentity(matchingReference, nodeFileIdentity));
+        if ((!syncPrimary || (item.imageUrl === imageUrl && sameImageIdentity(item, nodeFileIdentity)
+          && !item.imageAssetId && !item.imageRelativePath)) && matchedUnchanged) return item;
+        changed = true;
+        return {
+          ...item,
+          ...(syncPrimary ? { ...nodeFileIdentity, imageUrl, imageAssetId: undefined, imageRelativePath: undefined } : {}),
+          referenceImages: (item.referenceImages ?? []).map((reference) =>
+            reference.id === matchingReference?.id
+              ? { ...reference, ...nodeFileIdentity, imageUrl, sourceNodeId: reference.sourceNodeId ?? imageNodeId, updatedAt: Date.now() }
+              : reference,
+          ),
+          updatedAt: Date.now(),
+        };
+      }
+      return item;
+    });
 
-function upsertCharacterReference(
-  character: DramaCharacter,
-  reference: CharacterReferenceImage,
-  makePrimary: boolean,
-): DramaCharacter {
-  const references = [...(character.referenceImages ?? [])];
-  const existingIndex = references.findIndex((item) =>
-    item.id === reference.id
-    || Boolean(reference.sourceNodeId && item.sourceNodeId === reference.sourceNodeId),
-  );
-  const persistedReference = existingIndex >= 0
-    ? { ...references[existingIndex], ...reference, id: references[existingIndex].id }
-    : reference;
-  if (existingIndex >= 0) references[existingIndex] = persistedReference;
-  else references.push(persistedReference);
-  return syncCharacterPrimaryImage(normalizeDramaCharacter({
-    ...character,
-    referenceImages: references,
-    primaryReferenceImageId: makePrimary || !character.primaryReferenceImageId
-      ? persistedReference.id
-      : character.primaryReferenceImageId,
-    updatedAt: Date.now(),
-  }));
-}
+  const next: DramaAssetLibrary = {
+    ...lib,
+    characters: syncList(lib.characters),
+    scenes: syncList(lib.scenes),
+    props: syncList(lib.props),
+  };
 
-function upsertCharacterVoiceClip(
-  character: DramaCharacter,
-  clip: CharacterVoiceClip,
-  makePrimary: boolean,
-): DramaCharacter {
-  const clips = [...(character.voiceClips ?? [])];
-  const existingIndex = clips.findIndex((item) =>
-    item.id === clip.id
-    || Boolean(clip.sourceNodeId && item.sourceNodeId === clip.sourceNodeId),
-  );
-  const persistedClip = existingIndex >= 0
-    ? { ...clips[existingIndex], ...clip, id: clips[existingIndex].id }
-    : clip;
-  if (existingIndex >= 0) clips[existingIndex] = persistedClip;
-  else clips.push(persistedClip);
-  return normalizeDramaCharacter({
-    ...character,
-    voiceClips: clips,
-    primaryVoiceClipId: makePrimary || !character.primaryVoiceClipId
-      ? persistedClip.id
-      : character.primaryVoiceClipId,
-    updatedAt: Date.now(),
-  });
-}
-
-function cloneCharacter(character: DramaCharacter): DramaCharacter {
-  const now = Date.now();
-  return normalizeDramaCharacter({
-    ...character,
-    id: `character-${generateId()}`,
-    libraryOrder: undefined,
-    createdAt: now,
-    updatedAt: now,
-    source: 'manual',
-    referenceImages: (character.referenceImages ?? []).map((reference) => ({
-      ...reference,
-      sourceNodeId: undefined,
-      createdAt: now,
-      updatedAt: now,
-    })),
-    voiceClips: (character.voiceClips ?? []).map((clip) => ({
-      ...clip,
-      sourceNodeId: undefined,
-      createdAt: now,
-      updatedAt: now,
-    })),
-    imageNodeId: undefined,
-  });
-}
-
-function pickSpawnPosition(nodes: Node<BaseNodeData>[]): { x: number; y: number } {
-  if (nodes.length === 0) return { x: 120, y: 120 };
-  let maxX = 0;
-  let yAtMax = 120;
-  for (const n of nodes) {
-    const w = (n.data?.nodeWidth as number) || 280;
-    const right = n.position.x + w;
-    if (right > maxX) {
-      maxX = right;
-      yAtMax = n.position.y;
+  // 按节点 data.dramaAssetId 补绑（一键创建与 00 总览画布换装/定妆路径兜底）
+  const dramaAssetId = node?.data?.dramaAssetId as string | undefined;
+  const dramaAssetKind = node?.data?.dramaAssetKind as DramaAssetKind | undefined;
+  if (dramaAssetId && dramaAssetKind === 'character') {
+    const asset = findDramaAssetByKind(next, dramaAssetKind, dramaAssetId) as DramaCharacter | undefined;
+    if (asset) {
+      const existingRefs = asset.referenceImages ?? [];
+      const alreadyTracked = existingRefs.some((ref) =>
+        ref.sourceNodeId === imageNodeId || (!!nodeFileIdentity.relativePath && ref.relativePath === nodeFileIdentity.relativePath),
+      );
+      if (!alreadyTracked && existingRefs.length > 0) {
+        if (existingRefs.length < MAX_DRAMA_REFERENCE_IMAGES) {
+          const now = Date.now();
+          const extraRef = {
+            id: `reference-${generateId()}`,
+            kind: 'other' as const,
+            prompt: node?.data.prompt ?? '',
+            ...nodeFileIdentity,
+            imageUrl,
+            sourceNodeId: imageNodeId,
+            createdAt: now,
+            updatedAt: now,
+          };
+          changed = true;
+          next.characters = next.characters.map((c) =>
+            c.id === dramaAssetId ? { ...c, referenceImages: [...existingRefs, extraRef], updatedAt: now } : c,
+          );
+        }
+      } else if (!alreadyTracked && (asset.imageNodeId !== imageNodeId || asset.imageUrl !== imageUrl || !sameImageIdentity(asset, nodeFileIdentity))) {
+        const now = Date.now();
+        const primaryRef = {
+          id: `reference-${generateId()}`,
+          kind: 'primary' as const,
+          prompt: node?.data.prompt ?? '',
+          ...nodeFileIdentity,
+          imageUrl,
+          sourceNodeId: imageNodeId,
+          createdAt: now,
+          updatedAt: now,
+        };
+        changed = true;
+        const bindPatch = {
+          ...nodeFileIdentity, imageNodeId, imageUrl,
+          imageAssetId: undefined, imageRelativePath: undefined,
+          referenceImages: [primaryRef], primaryReferenceImageId: primaryRef.id,
+          avatarReferenceImageId: asset.avatarReferenceImageId ?? primaryRef.id,
+          updatedAt: now,
+        };
+        next.characters = next.characters.map((c) =>
+          c.id === dramaAssetId ? { ...c, ...bindPatch } : c,
+        );
+      }
     }
   }
-  return { x: maxX + 80, y: yAtMax };
+
+  return { next, changed };
 }
 
 export const createDramaAssetsSlice: StateCreator<AppState, [], [], DramaAssetsSlice> = (set, get, api) => {
@@ -678,6 +593,46 @@ export const createDramaAssetsSlice: StateCreator<AppState, [], [], DramaAssetsS
     });
     silentSave(get);
     return true;
+  },
+
+  applyWsagentCreativeAsset: async (projectId, id, kind, expected, input, assertCurrent) => {
+    const initial = get();
+    const runtimeEpoch = initial.projectExecutionContext?.runtimeEpoch;
+    const projectMatches = (state: AppState) => state.currentProjectId === projectId
+      && state.projectLoadStatus === 'ready' && state.projectExecutionContext?.runtimeEpoch === runtimeEpoch
+      && !state.switchingProjectName && !state.isReturningToStartPage;
+    const check = (currentAsset: DramaAsset | null) => {
+      assertCurrent?.();
+      const state = get();
+      if (!projectMatches(state) || (findDramaAssetByKind(state.dramaAssets, kind, id) ?? null) !== currentAsset) {
+        throw new Error('创作资产或项目已变化，请稍后重新同步');
+      }
+    };
+    if (!id || id.startsWith('global/') || !['character', 'scene', 'prop'].includes(kind)
+      || (expected && (expected.id !== id || expected.kind !== kind))) throw new Error('共享创作资产身份无效');
+    check(expected);
+    if (!expected && (['character', 'scene', 'prop'] as const)
+      .some((other) => other !== kind && findDramaAssetByKind(initial.dramaAssets, other, id))) {
+      throw new Error('共享创作资产身份与现有类别冲突');
+    }
+    const now = Math.max(Date.now(), (expected?.updatedAt ?? 0) + 1);
+    const base = { id, name: '', key: '', summary: '', visualNotes: '', importance: 'supporting' as const,
+      confirmed: true, source: 'manual' as const, createdAt: now, updatedAt: now };
+    const previous: DramaAsset = expected ?? (kind === 'character' ? { ...base, kind, identity: '' } : { ...base, kind });
+    const next = projectWsagentAsset(previous, input, now);
+    if (next === expected) return next;
+    set((state) => ({ dramaAssets: mapKindList(state.dramaAssets, kind, (list) => expected
+      ? list.map((item) => item === expected ? next : item) : [...list, next]) }));
+    try {
+      if (await get().saveCurrentProjectSilent(() => check(next)) !== projectId) throw new Error('同步资产保存失败');
+      return next;
+    } catch (error) {
+      if (projectMatches(get())) {
+        set((state) => ({ dramaAssets: mapKindList(state.dramaAssets, kind, (list) => expected
+          ? list.map((item) => item === next ? expected : item) : list.filter((item) => item !== next)) }));
+      }
+      throw error;
+    }
   },
 
   confirmDramaAsset: (kind, id, confirmed = true) => {
@@ -821,183 +776,37 @@ export const createDramaAssetsSlice: StateCreator<AppState, [], [], DramaAssetsS
   },
 
   syncDramaAssetImageFromNode: (imageNodeId, imageUrl) => {
-    const lib = get().dramaAssets;
-    const node = get().nodes.find((n) => n.id === imageNodeId);
-    // 重新生成会换一份本地文件，绑定关系跟着节点走
-    const nodeFileIdentity = {
-      assetId: node?.data?.assetId as string | undefined,
-      relativePath: node?.data?.relativePath as string | undefined,
-      filePath: node?.data?.filePath as string | undefined,
-    };
-    let changed = false;
-
-    const syncList = <T extends DramaAsset>(list: T[]): T[] =>
-      list.map((item) => {
-        if (item.kind !== 'character') {
-          const visual = normalizeDramaVisualAsset(item);
-          const references = visual.referenceImages ?? [];
-          const matching = references.find((reference) => reference.sourceNodeId === imageNodeId);
-          const ownsNode = node?.data.dramaAssetId === item.id && node?.data.dramaAssetKind === item.kind;
-          if (!matching && (!ownsNode || references.length >= MAX_DRAMA_REFERENCE_IMAGES)) return item;
-          const now = Date.now();
-          const reference: DramaAssetReferenceImage = {
-            ...matching,
-            id: matching?.id ?? `reference-${generateId()}`,
-            label: matching?.label ?? node?.data.label ?? '',
-            prompt: matching?.prompt ?? node?.data.prompt ?? '',
-            ...nodeFileIdentity,
-            assetSource: undefined,
-            imageUrl,
-            sourceNodeId: imageNodeId,
-            createdAt: matching?.createdAt ?? now,
-            updatedAt: now,
-          };
-          const updated = syncDramaVisualAssetPrimary({
-            ...visual,
-            referenceImages: matching
-              ? references.map((entry) => entry.id === matching.id ? reference : entry)
-              : [...references, reference],
-            // 已绑定的次参考只刷新自身；首次补绑才选择新图为主图。
-            primaryReferenceImageId: matching ? visual.primaryReferenceImageId : reference.id,
-            updatedAt: now,
-          });
-          if (matching && item.referenceImages && matching.imageUrl === imageUrl
-            && sameImageIdentity(matching, nodeFileIdentity) && !matching.assetSource
-            && item.primaryReferenceImageId === updated.primaryReferenceImageId
-            && item.imageNodeId === updated.imageNodeId && item.imageUrl === updated.imageUrl
-            && sameImageIdentity(item, updated) && item.imageAssetId === updated.imageAssetId
-            && item.imageRelativePath === updated.imageRelativePath) return item;
-          changed = true;
-          return updated as T;
-        }
-        // 音频节点重新生成后刷新已绑定的角色声音（同一节点不会既是图像又是音频来源）
-        const voiceClips: CharacterVoiceClip[] = item.voiceClips ?? [];
-        const matchingVoiceClip = voiceClips.find((clip) => clip.sourceNodeId === imageNodeId);
-        if (matchingVoiceClip) {
-          if (matchingVoiceClip.audioUrl === imageUrl) return item;
-          changed = true;
-          return {
-            ...item,
-            voiceClips: voiceClips.map((clip) =>
-              clip.sourceNodeId === imageNodeId
-                ? { ...clip, ...nodeFileIdentity, audioUrl: imageUrl, updatedAt: Date.now() }
-                : clip,
-            ),
-            updatedAt: Date.now(),
-          };
-        }
-        const matchingReference = item.referenceImages?.find((reference) => reference.sourceNodeId === imageNodeId);
-        if (item.imageNodeId === imageNodeId || matchingReference) {
-          const primary = item.referenceImages?.find((reference) => reference.id === item.primaryReferenceImageId) ?? item.referenceImages?.[0];
-          const syncPrimary = item.imageNodeId === imageNodeId || primary?.sourceNodeId === imageNodeId;
-          const referencesUnchanged = (item.referenceImages ?? []).every((reference) => (
-            reference.sourceNodeId !== imageNodeId || reference.imageUrl === imageUrl && sameImageIdentity(reference, nodeFileIdentity)
-          ));
-          if ((!syncPrimary || item.imageUrl === imageUrl && sameImageIdentity(item, nodeFileIdentity)
-            && !item.imageAssetId && !item.imageRelativePath) && referencesUnchanged) return item;
-          changed = true;
-          return {
-            ...item,
-            ...(syncPrimary ? { ...nodeFileIdentity, imageUrl, imageAssetId: undefined, imageRelativePath: undefined } : {}),
-            ...{
-              referenceImages: (item.referenceImages ?? []).map((reference) =>
-                reference.sourceNodeId === imageNodeId
-                  ? { ...reference, ...nodeFileIdentity, imageUrl, updatedAt: Date.now() }
-                  : reference,
-              ),
-            },
-            updatedAt: Date.now(),
-          };
-        }
-        return item;
-      });
-
-    const next: DramaAssetLibrary = {
-      ...lib,
-      characters: syncList(lib.characters),
-      scenes: syncList(lib.scenes),
-      props: syncList(lib.props),
-    };
-
-    // 按节点 data.dramaAssetId 补绑（一键创建路径兜底）
-    const dramaAssetId = node?.data?.dramaAssetId as string | undefined;
-    const dramaAssetKind = node?.data?.dramaAssetKind as DramaAssetKind | undefined;
-    if (dramaAssetId && dramaAssetKind === 'character') {
-      const asset = findDramaAssetByKind(next, dramaAssetKind, dramaAssetId);
-      if (asset && (asset.imageNodeId !== imageNodeId || asset.imageUrl !== imageUrl || !sameImageIdentity(asset, nodeFileIdentity))) {
-        changed = true;
-        const bindPatch = { ...nodeFileIdentity, imageNodeId, imageUrl,
-          imageAssetId: undefined, imageRelativePath: undefined, updatedAt: Date.now() };
-        next.characters = next.characters.map((c) =>
-          c.id === dramaAssetId ? { ...c, ...bindPatch } : c,
-        );
-      }
-    }
-
-    if (!changed) return;
-    set({ dramaAssets: next });
+    const result = applyDramaAssetImageSync(get().dramaAssets, get().nodes, imageNodeId, imageUrl);
+    if (!result.changed) return;
+    set({ dramaAssets: result.next });
     silentSave(get);
   },
 
-  createImageNodeFromDramaAsset: (kind, id) => {
-    const asset = findDramaAssetByKind(get().dramaAssets, kind, id);
-    if (!asset) {
-      get().showToast?.('未找到该资产', 'error');
-      return null;
-    }
-
-    const purpose = defaultPurposeForKind(kind);
-    const prompt = buildDramaAssetImagePrompt(asset, purpose);
-    const nodeId = `node-${generateId()}`;
-    const pos = pickSpawnPosition(get().nodes as Node<BaseNodeData>[]);
-    const aspectRatio = defaultAspectRatioForAsset(kind);
-    const label = `${asset.name} · ${purposeLabel(purpose)}`;
-
-    const nodeWidth = 280;
-    const nodeHeight = nodeHeightForAspectRatio(aspectRatio, nodeWidth);
-
-    const newNode: Node<BaseNodeData> = {
-      id: nodeId,
-      type: 'ai-image',
-      position: pos,
-      data: {
-        label,
-        type: 'ai-image',
-        role: 'generator',
-        prompt,
-        status: 'idle',
-        aspectRatio,
-        imageSize: '2K',
-        nodeWidth,
-        nodeHeight,
-        dramaAssetId: asset.id,
-        dramaAssetKind: kind,
-      },
-    };
-
-    // 回填本地偏好模型（与侧栏添加图像节点一致）
-    try {
-      const raw = localStorage.getItem('canvas-model-prefs');
-      if (raw) {
-        const prefs: Record<string, string> = JSON.parse(raw);
-        const modelValue = prefs['ai-image'];
-        if (modelValue && modelValue.includes('::')) {
-          const [provider, model] = modelValue.split('::');
-          if (provider && model) {
-            newNode.data.provider = provider;
-            newNode.data.model = model;
-          }
-        }
+  syncAllDramaAssetImagesFromNodes: () => {
+    const nodes = get().nodes;
+    const isVariantNode = (id: string) => /-(?:scenevar|scene-rev|outfit|propvar)-/i.test(id);
+    const candidates = nodes
+      .filter((node) => {
+        const d = node.data;
+        if (!d?.dramaAssetId || !d?.dramaAssetKind) return false;
+        if (d.type !== 'ai-image' && d.type !== 'source-image') return false;
+        if (d.status !== 'success' && d.role !== 'source') return false;
+        return typeof d.imageUrl === 'string' && d.imageUrl.length > 0;
+      })
+      .sort((a, b) => Number(isVariantNode(a.id)) - Number(isVariantNode(b.id)));
+    if (candidates.length === 0) return;
+    let lib = get().dramaAssets;
+    let changed = false;
+    for (const node of candidates) {
+      const res = applyDramaAssetImageSync(lib, nodes, node.id, node.data.imageUrl as string);
+      if (res.changed) {
+        lib = res.next;
+        changed = true;
       }
-    } catch { /* ignore */ }
-
-    get().addNode(newNode);
-    get().bindDramaAssetImage(kind, id, nodeId);
-    get().setAssetsPanelOpen(false);
-    get().setSelectedNodeIds([nodeId]);
-    get().showToast(t('已创建「{name}」图像节点，可直接生成', { name: label }));
-
-    return nodeId;
+    }
+    if (!changed) return;
+    set({ dramaAssets: lib });
+    silentSave(get);
   },
 
   loadGlobalCharacters: async () => {
@@ -1516,442 +1325,6 @@ export const createDramaAssetsSlice: StateCreator<AppState, [], [], DramaAssetsS
     }
   },
 
-  captureImageNodeToCharacter: async (input) => {
-    const initialState = get();
-    const sourceNode = initialState.nodes.find((node) => node.id === input.nodeId);
-    if (!sourceNode || !isEligibleCharacterReferenceNode(sourceNode)) {
-      initialState.showToast?.('该节点没有可用的角色图片', 'error');
-      return null;
-    }
-    const projectId = initialState.currentProjectId;
-    if (!projectId) return null;
-
-    const characters = input.scope === 'project'
-      ? initialState.dramaAssets.characters
-      : initialState.globalCharacters;
-    const baseCharacter = input.characterId
-      ? characters.find((character) => character.id === input.characterId)
-      : input.newCharacter;
-    if (!baseCharacter) {
-      initialState.showToast?.('请选择角色', 'error');
-      return null;
-    }
-
-    const previousLink = sourceNode.data.characterLibraryLinks?.find((link) => (
-      link.scope === input.scope && link.characterId === baseCharacter.id && link.referenceImageId !== undefined
-    ));
-    const previousReference = baseCharacter.referenceImages?.find((reference) => (
-      reference.id === previousLink?.referenceImageId
-      || (input.scope === 'project' && reference.sourceNodeId === sourceNode.id)
-    ));
-    const now = Date.now();
-    const reference: CharacterReferenceImage = {
-      id: previousReference?.id ?? `reference-${generateId()}`,
-      kind: input.kind,
-      assetId: sourceNode.data.assetId,
-      relativePath: sourceNode.data.relativePath,
-      // 与节点共用同一份本地文件，不复制副本
-      filePath: sourceNode.data.filePath,
-      imageUrl: sourceNode.data.imageUrl ?? sourceNode.data.thumbnailUrl,
-      sourceNodeId: sourceNode.id,
-      prompt: input.prompt,
-      createdAt: previousReference?.createdAt ?? now,
-      updatedAt: now,
-    };
-    const nextCharacter = upsertCharacterReference(
-      baseCharacter,
-      reference,
-      !baseCharacter.primaryReferenceImageId || input.kind === 'primary',
-    );
-
-    if (input.scope === 'project') {
-      const previousLibrary = initialState.dramaAssets;
-      const exists = previousLibrary.characters.some((item) => item.id === nextCharacter.id);
-      set({
-        dramaAssets: {
-          ...previousLibrary,
-          characters: exists
-            ? previousLibrary.characters.map((item) => item.id === nextCharacter.id ? nextCharacter : item)
-            : [...previousLibrary.characters, nextCharacter],
-        },
-      });
-      const persistedProjectId = await get().saveCurrentProjectSilent();
-      if (!persistedProjectId) {
-        if (get().currentProjectId === projectId) set({ dramaAssets: previousLibrary });
-        get().showToast?.('角色保存失败，画布节点保持显示', 'error');
-        return null;
-      }
-    } else {
-      try {
-        const persisted = await saveGlobalCharacterCard(nextCharacter);
-        set((state) => ({
-          globalCharacters: state.globalCharacters.some((item) => item.id === persisted.id)
-            ? state.globalCharacters.map((item) => item.id === persisted.id
-              ? { ...persisted, libraryOrder: item.libraryOrder } : item)
-            : [persisted, ...state.globalCharacters],
-        }));
-      } catch {
-        get().showToast?.('全局角色保存失败，画布节点保持显示', 'error');
-        return null;
-      }
-    }
-
-    if (get().currentProjectId === projectId && get().nodes.some((node) => node.id === sourceNode.id)) {
-      const link: CharacterLibraryNodeLink = {
-        scope: input.scope,
-        characterId: nextCharacter.id,
-        referenceImageId: reference.id,
-      };
-      const linked = get().linkNodeToCharacter(sourceNode.id, link, input.hideNode);
-      if (linked) void get().saveCurrentProjectSilent();
-    }
-    return { characterId: nextCharacter.id, referenceImageId: reference.id };
-  },
-
-  createImageNodeFromCharacterReference: (scope, characterId, referenceImageId) => {
-    const state = get();
-    const character = findScopedCharacter(state, scope, characterId);
-    const reference = character?.referenceImages?.find((item) => item.id === referenceImageId);
-    if (!character || !reference?.imageUrl) {
-      state.showToast?.('参考图不可用', 'error');
-      return null;
-    }
-    const linkedNode = state.nodes.find((node) => (
-      node.id === reference.sourceNodeId
-      || node.data.characterLibraryLinks?.some((link) => (
-        link.scope === scope
-        && link.characterId === characterId
-        && link.referenceImageId === referenceImageId
-      ))
-    ));
-    if (linkedNode) return linkedNode.id;
-
-    const nodeId = `node-${generateId()}`;
-    const link: CharacterLibraryNodeLink = { scope, characterId, referenceImageId };
-    state.addNode({
-      id: nodeId,
-      type: 'source-image',
-      position: pickSpawnPosition(state.nodes as Node<BaseNodeData>[]),
-      data: {
-        label: `${character.name} · 参考图`,
-        type: 'source-image',
-        role: 'source',
-        status: 'success',
-        prompt: reference.prompt,
-        imageUrl: reference.imageUrl,
-        thumbnailUrl: reference.imageUrl,
-        assetId: reference.assetId,
-        relativePath: reference.relativePath,
-        filePath: reference.filePath,
-        nodeWidth: 280,
-        nodeHeight: 280,
-        characterLibraryLinks: [link],
-      },
-    });
-    if (scope === 'project') {
-      void state.addCharacterReferenceImage('project', characterId, {
-        ...reference,
-        sourceNodeId: nodeId,
-        updatedAt: Date.now(),
-      });
-    }
-    return nodeId;
-  },
-
-  addCharacterVoiceClip: async (scope, characterId, clip, options) => {
-    const character = findScopedCharacter(get(), scope, characterId);
-    if (!character) return false;
-    return get().saveCharacterCard(
-      scope,
-      upsertCharacterVoiceClip(character, clip, options?.makePrimary === true),
-      options,
-    );
-  },
-
-  updateCharacterVoiceClip: async (scope, characterId, clipId, patch, options) => {
-    const character = findScopedCharacter(get(), scope, characterId);
-    if (!character?.voiceClips?.some((clip) => clip.id === clipId)) return false;
-    return get().saveCharacterCard(scope, normalizeDramaCharacter({
-      ...character,
-      voiceClips: character.voiceClips.map((clip) =>
-        clip.id === clipId ? { ...clip, ...patch, updatedAt: Date.now() } : clip,
-      ),
-      updatedAt: Date.now(),
-    }), options);
-  },
-
-  removeCharacterVoiceClip: async (scope, characterId, clipId, options) => {
-    const state = get();
-    const character = findScopedCharacter(state, scope, characterId);
-    const clip = character?.voiceClips?.find((item) => item.id === clipId);
-    if (!character || !clip) return false;
-    const rest = (character.voiceClips ?? []).filter((item) => item.id !== clipId);
-    const sourceNodeId = scope === 'project' ? clip.sourceNodeId : undefined;
-    const guard = sourceNodeId ? registerCanvasDerivation(state, sourceNodeId) : null;
-    try {
-      const saved = await get().saveCharacterCard(scope, normalizeDramaCharacter({
-        ...character,
-        voiceClips: rest,
-        primaryVoiceClipId: character.primaryVoiceClipId === clipId
-          ? rest[0]?.id
-          : character.primaryVoiceClipId,
-        updatedAt: Date.now(),
-      }), options);
-      // 声音条目与来源节点共用素材，解除关联只恢复显隐，不删除节点、连线或文件。
-      if (saved && sourceNodeId && guard && isCanvasDerivationFresh(guard, get())) {
-        if (get().setCharacterLibraryNodeHidden(sourceNodeId, false)) silentSave(get);
-      }
-      return saved;
-    } finally {
-      if (guard) completeCanvasDerivation(guard);
-    }
-  },
-
-  setCharacterPrimaryVoice: async (scope, characterId, clipId, options) => {
-    const character = findScopedCharacter(get(), scope, characterId);
-    if (!character?.voiceClips?.some((clip) => clip.id === clipId)) return false;
-    return get().saveCharacterCard(scope, normalizeDramaCharacter({
-      ...character,
-      primaryVoiceClipId: clipId,
-      updatedAt: Date.now(),
-    }), options);
-  },
-
-  addCharacterAction: async (scope, characterId, action, capture) => {
-    const character = findScopedCharacter(get(), scope, characterId);
-    const name = action.name.trim();
-    const prompt = action.prompt.trim();
-    if (!character || !name) return null;
-    const now = Date.now();
-    const actionId = `action-${generateId()}`;
-    const saved = await saveCharacterActionWithNode(set, get, scope, normalizeDramaCharacter({
-      ...character,
-      actions: [
-        ...(character.actions ?? []),
-        {
-          id: actionId,
-          category: action.category,
-          customCategory: action.category === 'custom'
-            ? action.customCategory?.trim() || undefined
-            : undefined,
-          name,
-          prompt,
-          media: action.media ?? [],
-          createdAt: now,
-          updatedAt: now,
-        },
-      ],
-      updatedAt: now,
-    }), actionId, action.media ?? [], capture);
-    return saved ? actionId : null;
-  },
-
-  addCharacterActionMedia: async (scope, characterId, actionId, media, capture) => {
-    if (media.length === 0) return false;
-    const character = findScopedCharacter(get(), scope, characterId);
-    if (!character?.actions?.some((action) => action.id === actionId)) return false;
-    const now = Date.now();
-    return saveCharacterActionWithNode(set, get, scope, normalizeDramaCharacter({
-      ...character,
-      actions: character.actions.map((action) => action.id === actionId
-        ? {
-            ...action,
-            media: [...(action.media ?? []), ...media],
-            updatedAt: now,
-          }
-        : action),
-      updatedAt: now,
-    }), actionId, media, capture);
-  },
-
-  removeCharacterActionMedia: async (scope, characterId, actionId, mediaId) => {
-    const projectId = get().currentProjectId;
-    const character = findScopedCharacter(get(), scope, characterId);
-    const action = character?.actions?.find((item) => item.id === actionId);
-    if (!character || !action?.media?.some((item) => item.id === mediaId)) return false;
-    const now = Date.now();
-    const saved = await get().saveCharacterCard(scope, normalizeDramaCharacter({
-      ...character,
-      actions: character.actions?.map((item) => item.id === actionId
-        ? {
-            ...item,
-            media: item.media?.filter((mediaItem) => mediaItem.id !== mediaId),
-            updatedAt: now,
-          }
-        : item),
-      updatedAt: now,
-    }));
-    if (saved && get().currentProjectId === projectId) {
-      get().releaseCharacterLibraryNodes(scope, characterId, actionId, mediaId);
-      silentSave(get);
-    }
-    return saved;
-  },
-
-  removeCharacterAction: async (scope, characterId, actionId) => {
-    const projectId = get().currentProjectId;
-    const character = findScopedCharacter(get(), scope, characterId);
-    if (!character?.actions?.some((action) => action.id === actionId)) return false;
-    const saved = await get().saveCharacterCard(scope, normalizeDramaCharacter({
-      ...character,
-      actions: character.actions.filter((action) => action.id !== actionId),
-      updatedAt: Date.now(),
-    }));
-    if (saved && get().currentProjectId === projectId) {
-      get().releaseCharacterLibraryNodes(scope, characterId, actionId);
-      silentSave(get);
-    }
-    return saved;
-  },
-
-  bindAudioNodeToCharacterVoice: async (input) => {
-    const state = get();
-    const sourceNode = state.nodes.find((node) => node.id === input.nodeId);
-    if (!sourceNode || !isEligibleCharacterVoiceNode(sourceNode)) {
-      state.showToast?.('该节点没有可用的音频', 'error');
-      return null;
-    }
-    const character = findScopedCharacter(state, input.scope, input.characterId);
-    if (!character) {
-      state.showToast?.('请选择角色', 'error');
-      return null;
-    }
-
-    const existing = character.voiceClips?.find((clip) => (
-      (input.scope === 'project' && clip.sourceNodeId === sourceNode.id)
-      || Boolean(sourceNode.data.assetId && clip.assetId === sourceNode.data.assetId)
-    ));
-    const now = Date.now();
-    const clip: CharacterVoiceClip = {
-      id: existing?.id ?? `voice-${generateId()}`,
-      kind: input.kind ?? existing?.kind ?? 'timbre',
-      label: input.label?.trim() || existing?.label || sourceNode.data.label || undefined,
-      assetId: sourceNode.data.assetId,
-      relativePath: sourceNode.data.relativePath,
-      // 与节点共用同一份本地文件，不复制副本
-      filePath: sourceNode.data.filePath,
-      audioUrl: sourceNode.data.audioUrl,
-      // 全局角色不保存项目节点 ID
-      sourceNodeId: input.scope === 'project' ? sourceNode.id : undefined,
-      transcript: input.transcript
-        ?? existing?.transcript
-        ?? (typeof sourceNode.data.prompt === 'string' ? sourceNode.data.prompt : ''),
-      durationSec: input.durationSec ?? existing?.durationSec,
-      createdAt: existing?.createdAt ?? now,
-      updatedAt: now,
-    };
-    const guard = input.hideNode ? registerCanvasDerivation(state, sourceNode.id) : null;
-    try {
-      const saved = await get().addCharacterVoiceClip(input.scope, character.id, clip, {
-        makePrimary: input.makePrimary === true,
-      });
-      if (saved && guard && isCanvasDerivationFresh(guard, get())) {
-        if (get().setCharacterLibraryNodeHidden(sourceNode.id, true)) silentSave(get);
-      }
-      return saved ? clip.id : null;
-    } finally {
-      if (guard) completeCanvasDerivation(guard);
-    }
-  },
-
-  createAudioNodeFromCharacterVoice: (scope, characterId, clipId) => {
-    const state = get();
-    const character = findScopedCharacter(state, scope, characterId);
-    const clip = character?.voiceClips?.find((item) => item.id === clipId);
-    if (!character || !clip?.audioUrl) {
-      state.showToast?.('角色声音不可用', 'error');
-      return null;
-    }
-    const linkedNode = clip.sourceNodeId
-      ? state.nodes.find((node) => node.id === clip.sourceNodeId)
-      : undefined;
-    if (linkedNode) return linkedNode.id;
-
-    const nodeId = `node-${generateId()}`;
-    state.addNode({
-      id: nodeId,
-      type: 'source-audio',
-      position: pickSpawnPosition(state.nodes as Node<BaseNodeData>[]),
-      data: {
-        label: `${character.name} · ${clip.label?.trim() || '角色声音'}`,
-        type: 'source-audio',
-        role: 'source',
-        status: 'success',
-        prompt: clip.transcript,
-        audioUrl: clip.audioUrl,
-        assetId: clip.assetId,
-        relativePath: clip.relativePath,
-        filePath: clip.filePath,
-        nodeWidth: 260,
-        nodeHeight: 160,
-      },
-    });
-    if (scope === 'project' && clip.sourceNodeId) {
-      void state.addCharacterVoiceClip('project', characterId, {
-        ...clip,
-        sourceNodeId: nodeId,
-        updatedAt: Date.now(),
-      });
-    }
-    return nodeId;
-  },
-
-  createVoiceOverNodeFromCharacterVoice: (scope, characterId, clipId) => {
-    const voiceNodeId = get().createAudioNodeFromCharacterVoice(scope, characterId, clipId);
-    if (!voiceNodeId) return null;
-
-    const state = get();
-    const character = findScopedCharacter(state, scope, characterId);
-    if (!character) return null;
-    const clip = character.voiceClips?.find((item) => item.id === clipId);
-    const voiceNode = state.nodes.find((node) => node.id === voiceNodeId);
-
-    const nodeId = `node-${generateId()}`;
-    const position = voiceNode
-      ? { x: voiceNode.position.x + 340, y: voiceNode.position.y }
-      : pickSpawnPosition(state.nodes as Node<BaseNodeData>[]);
-    const newNode: Node<BaseNodeData> = {
-      id: nodeId,
-      type: 'ai-audio',
-      position,
-      data: {
-        label: `${character.name} · 配音`,
-        type: 'ai-audio',
-        role: 'generator',
-        status: 'idle',
-        prompt: clip?.transcript ?? '',
-        audioPurpose: 'speech',
-        nodeWidth: 260,
-        nodeHeight: 160,
-      },
-    };
-
-    // 回填本地偏好模型（与侧栏添加音频节点一致）
-    try {
-      const raw = localStorage.getItem('canvas-model-prefs');
-      if (raw) {
-        const prefs: Record<string, string> = JSON.parse(raw);
-        const modelValue = prefs['ai-audio'];
-        if (modelValue && modelValue.includes('::')) {
-          const [provider, model] = modelValue.split('::');
-          if (provider && model) {
-            newNode.data.provider = provider;
-            newNode.data.model = model;
-          }
-        }
-      }
-    } catch { /* ignore */ }
-
-    state.addNode(newNode);
-    // 连线即引用：生成音频时这条线上的声音会作为音色参考
-    // 句柄留空时 React Flow 会挑到两端各自的第一个（左）句柄，画出「左连左」的错线
-    state.onConnect({
-      source: voiceNodeId,
-      target: nodeId,
-      sourceHandle: 'right',
-      targetHandle: 'left',
-    });
-    return nodeId;
-  },
+  ...createCharacterMediaActions(set, get),
   });
 };

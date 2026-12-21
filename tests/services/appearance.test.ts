@@ -4,7 +4,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { APPEARANCE_CANVAS_PANEL_IDS, createBuiltinAppearanceThemes, normalizeAppearanceTheme } from '../../src/services/appearance/appearanceDefaults';
 import { migrateLegacyAppearance } from '../../src/services/appearance/appearanceMigration';
-import { applyAppearanceTheme, resolveAppearancePanelBackground, resolveAppearanceTheme, setAppearancePanelLinked, updateAppearancePanelBackground } from '../../src/services/appearance/appearanceRuntime';
+import { applyAppearanceTheme, resolveAppearancePanelBackground, resolveAppearanceTheme, resolveWindowFrame, setAppearancePanelLinked, updateAppearancePanelBackground } from '../../src/services/appearance/appearanceRuntime';
 import type { AppConfig } from '../../src/types';
 
 const BACKGROUND_IMAGE = {
@@ -18,7 +18,272 @@ const SVG_BACKGROUND_IMAGE = {
   imageDataUrl: 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxIDEiPjxyZWN0IHdpZHRoPSIxIiBoZWlnaHQ9IjEiIGZpbGw9InJlZCIvPjwvc3ZnPg==',
 };
 
+function mountThemeRoot() {
+  const values = new Map<string, string>();
+  const dataset: Record<string, string> = {};
+  const root = {
+    dataset,
+    setAttribute: vi.fn((name: string, value: string) => {
+      if (name === 'data-theme') dataset.theme = value;
+      if (name === 'data-appearance-id') dataset.appearanceId = value;
+    }),
+    style: {
+      getPropertyValue: (name: string) => values.get(name) ?? '',
+      setProperty: vi.fn((name: string, value: string) => values.set(name, value)),
+      removeProperty: (name: string) => values.delete(name),
+    },
+  };
+  const getAnimations = vi.fn<() => unknown[]>(() => []);
+  vi.stubGlobal('document', { documentElement: root, timeline: { currentTime: 20 }, getAnimations });
+  return { root, values, getAnimations };
+}
+
+const glassPreset = (mode: 'dark' | 'light', enabled = true) => normalizeAppearanceTheme({
+  id: `standard-${mode}`, mode, ui: { liquidGlassEnabled: enabled },
+});
+
+describe('appearance theme changes', () => {
+  it('only writes changed inline tokens, including custom edits and externally reset values', () => {
+    const { root, values } = mountThemeRoot();
+    const theme = glassPreset('dark');
+    applyAppearanceTheme(theme);
+    const opacity = values.get('--appearance-glass-opacity');
+    expect(opacity).toBe(String(theme.ui.glassOpacity));
+    root.style.setProperty.mockClear();
+    root.setAttribute.mockClear();
+    Object.freeze(root.dataset); // 再次应用同一主题不应触发监听根属性的玻璃引擎。
+    applyAppearanceTheme(theme);
+    expect(root.style.setProperty).not.toHaveBeenCalled();
+    expect(root.setAttribute).not.toHaveBeenCalled();
+
+    values.delete('--appearance-glass-opacity');
+    applyAppearanceTheme({ ...theme, ui: { ...theme.ui, background: '#125724' } });
+    expect(values.get('--theme-bg')).toBe('#125724');
+    expect(values.get('--appearance-glass-opacity')).toBe(opacity);
+    expect(root.style.setProperty).not.toHaveBeenCalledWith('--brand', expect.anything());
+  });
+
+  it('settles only new color transitions once after layout, coalesces quick switches and cancels when disabled', () => {
+    const { root, getAnimations } = mountThemeRoot();
+    const frames: (() => void)[] = [];
+    const disconnect = vi.fn();
+    const observe = vi.fn();
+    vi.stubGlobal('ResizeObserver', class {
+      constructor(callback: () => void) { frames.push(callback); }
+      observe = observe;
+      disconnect = disconnect;
+    });
+    class Transition {
+      transitionProperty: string;
+      startTime = 20;
+      finish = vi.fn();
+      constructor(property: string) { this.transitionProperty = property; }
+    }
+    vi.stubGlobal('CSSTransition', Transition);
+    const colors = ['color', 'background-color', 'border-top-color', 'box-shadow', 'fill', 'stroke'].map(name => new Transition(name));
+    // Reading timing after finish() can flush styles once per transition.
+    Object.defineProperty(colors.at(-1), 'startTime', { get: () => {
+      expect(colors[0].finish).not.toHaveBeenCalled();
+      return 20;
+    } });
+    const others = [
+      new Transition('transform'), new Transition('opacity'),
+      Object.assign(new Transition('color'), { startTime: 10 }),
+      Object.assign(new Transition('color'), { playState: 'paused' }),
+      { transitionProperty: 'color', finish: vi.fn() },
+    ];
+    getAnimations.mockReturnValue([...colors, ...others]);
+
+    applyAppearanceTheme(glassPreset('dark'));
+    applyAppearanceTheme(glassPreset('dark'));
+    expect(observe).not.toHaveBeenCalled();
+    applyAppearanceTheme(glassPreset('light'));
+    applyAppearanceTheme(glassPreset('dark'));
+    expect(observe).toHaveBeenCalledExactlyOnceWith(root);
+    expect(getAnimations).not.toHaveBeenCalled();
+    frames[0]();
+    expect(disconnect).toHaveBeenCalledTimes(1);
+    for (const item of colors) expect(item.finish).toHaveBeenCalledTimes(1);
+    for (const item of others) expect(item.finish).not.toHaveBeenCalled();
+
+    applyAppearanceTheme(glassPreset('light'));
+    applyAppearanceTheme(glassPreset('light', false));
+    expect(disconnect).toHaveBeenCalledTimes(2);
+    frames[1]();
+    applyAppearanceTheme(glassPreset('dark', false));
+    expect(observe).toHaveBeenCalledTimes(2);
+    expect(getAnimations).toHaveBeenCalledTimes(1);
+  });
+
+  it('applies themes without animation APIs and safely skips server rendering', () => {
+    vi.stubGlobal('document', undefined);
+    applyAppearanceTheme(glassPreset('light'));
+    vi.stubGlobal('document', { documentElement: null });
+    applyAppearanceTheme(glassPreset('dark'));
+    const { root, getAnimations } = mountThemeRoot();
+    vi.stubGlobal('ResizeObserver', undefined);
+    applyAppearanceTheme(glassPreset('dark'));
+    applyAppearanceTheme(glassPreset('light'));
+    expect(root.dataset.theme).toBe('light');
+    expect(getAnimations).not.toHaveBeenCalled();
+  });
+});
+
 describe('appearance themes', () => {
+  it('only opts into liquid glass with an explicit boolean and keeps it through system theme changes', () => {
+    for (const preset of createBuiltinAppearanceThemes()) expect(preset.ui.liquidGlassEnabled).toBe(false);
+    for (const value of [undefined, null, false, 1, 'true', 'false', {}, []]) {
+      expect(normalizeAppearanceTheme({ ui: { liquidGlassEnabled: value } }).ui.liquidGlassEnabled).toBe(false);
+    }
+    const root = { dataset: {}, setAttribute: vi.fn(), style: { setProperty: vi.fn(), removeProperty: vi.fn() } } as unknown as HTMLElement;
+    vi.stubGlobal('document', { documentElement: root });
+    vi.stubGlobal('window', { matchMedia: () => ({ matches: true }) });
+    const theme = normalizeAppearanceTheme({ id: 'standard-dark', mode: 'system', ui: { liquidGlassEnabled: true } });
+    const restored = normalizeAppearanceTheme(JSON.parse(JSON.stringify(theme)));
+    expect(resolveAppearanceTheme(restored).ui.liquidGlassEnabled).toBe(true);
+    applyAppearanceTheme(restored);
+    expect(root.dataset.liquidGlass).toBe('on');
+    applyAppearanceTheme(normalizeAppearanceTheme({ mode: 'light' }));
+    expect(root.dataset.liquidGlass).toBe('off');
+  });
+
+  it.each([
+    { liquidGlassEnabled: false, material: undefined, expected: 'frosted' },
+    { liquidGlassEnabled: true, material: undefined, expected: 'liquid' },
+    { liquidGlassEnabled: false, material: 'liquid', expected: 'liquid' },
+    { liquidGlassEnabled: true, material: 'frosted', expected: 'frosted' },
+  ])('resolves frame material $material with UI glass $liquidGlassEnabled', ({ liquidGlassEnabled, material, expected }) => {
+    const { root } = mountThemeRoot();
+    let light = false;
+    vi.stubGlobal('window', { matchMedia: () => ({ matches: light }) });
+    try {
+      const frame = { ...(material ? { material } : {}), width: 9, refractionStrength: 42 };
+      const theme = normalizeAppearanceTheme({
+        id: 'standard-dark', mode: 'system', ui: { liquidGlassEnabled, windowFrame: frame },
+      });
+      const restored = normalizeAppearanceTheme(JSON.parse(JSON.stringify(theme)));
+      for (const systemLight of [false, true]) {
+        light = systemLight;
+        applyAppearanceTheme(restored);
+        expect(root.dataset.liquidGlass).toBe(liquidGlassEnabled ? 'on' : 'off');
+        expect(root.dataset.windowFrameMaterial).toBe(expected);
+        expect(resolveAppearanceTheme(restored).ui.windowFrame).toStrictEqual(frame);
+      }
+      const follow = normalizeAppearanceTheme({
+        ...restored, ui: { ...restored.ui, windowFrame: { ...restored.ui.windowFrame, material: undefined } },
+      });
+      expect(follow.ui.windowFrame).toStrictEqual({ width: 9, refractionStrength: 42 });
+      applyAppearanceTheme(follow);
+      expect(root.dataset.windowFrameMaterial).toBe(liquidGlassEnabled ? 'liquid' : 'frosted');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('ignores invalid frame materials without enabling refraction or losing valid settings', () => {
+    for (const material of [true, 1, 'LIQUID', 'default', null]) {
+      const theme = normalizeAppearanceTheme({ ui: { windowFrame: { material, width: 8 } } });
+      expect(theme.ui.windowFrame).toStrictEqual({ width: 8 });
+    }
+  });
+
+  it('keeps only valid window frame overrides, independently of panel glass settings', () => {
+    const normalize = (windowFrame: unknown) => normalizeAppearanceTheme({ ui: { windowFrame } }).ui.windowFrame;
+    for (const value of [null, false, [], {}, { blur: NaN, width: Infinity, radius: null, opacity: '0.5' }]) {
+      expect(normalize(value)).toBeUndefined();
+    }
+    for (const color of ['#123', '123456', '#123456ff', 'rgb(1,2,3)', '#AB12CD; color: red', 'url(https://example.com)']) {
+      expect(normalize({ color, radius: 0 })).toStrictEqual({ radius: 0 });
+    }
+    const source = { color: '#4A8bcD', opacity: 2, blur: -3, width: 0, radius: 99, unknown: true };
+    const frame = normalize(source);
+    expect(frame).toStrictEqual({ color: '#4A8bcD', opacity: 1, blur: 0, width: 1, radius: 32 });
+    expect(normalize({ opacity: -1, blur: 100, width: 22, radius: -1 }))
+      .toStrictEqual({ opacity: 0, blur: 48, width: 16, radius: 0 });
+    expect(source.width).toBe(0);
+  });
+
+  it.each(['standard-dark', 'standard-light'])('inherits the system frame opacity with partial %s edits', (id) => {
+    let light = false;
+    vi.stubGlobal('window', { matchMedia: () => ({ matches: light }) });
+    try {
+      const theme = normalizeAppearanceTheme({ id, mode: 'system', ui: { windowFrame: { width: 9 } } });
+      for (const systemLight of [false, true]) {
+        light = systemLight;
+        const resolved = resolveAppearanceTheme(theme);
+        expect(resolved.ui.windowFrame).toStrictEqual({ width: 9 });
+        expect(resolveWindowFrame(resolved)).toStrictEqual({
+          color: '#FFFFFF', opacity: light ? 0.26 : 0.2, blur: 12, width: 9, radius: 16,
+        });
+      }
+      expect(theme.ui.windowFrame).toStrictEqual({ width: 9 });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('only persists valid frame optics and keeps the chosen strength in direct mode', () => {
+    const read = (windowFrame: unknown) => normalizeAppearanceTheme({ ui: { windowFrame } }).ui.windowFrame;
+    const input = { refractionMode: 'direct', refractionStrength: 73, scene: 'icons', position: { x: 7, y: 12 } };
+    expect(read(JSON.parse(JSON.stringify(input)))).toStrictEqual({ refractionMode: 'direct', refractionStrength: 73 });
+    expect(read({ refractionMode: 'other', refractionStrength: Infinity })).toBeUndefined();
+    expect(read({ width: 7, refractionStrength: '85' })).toStrictEqual({ width: 7 });
+    expect(read({ refractionStrength: -1 })).toStrictEqual({ refractionStrength: 0 });
+    expect(read({ refractionMode: 'refract', refractionStrength: 160 })).toStrictEqual({
+      refractionMode: 'refract', refractionStrength: 140,
+    });
+  });
+
+  it('syncs frame highlights without changing the selected frame tint or blur', () => {
+    const { values } = mountThemeRoot();
+    try {
+      const apply = (refractionMode: 'direct' | 'refract', refractionStrength: number) => {
+        const theme = glassPreset('dark');
+        theme.ui.windowFrame = { refractionMode, refractionStrength, opacity: 0.4, blur: 18 };
+        applyAppearanceTheme(theme);
+        expect(values.get('--window-glass-opacity')).toBe('0.4');
+        expect(values.get('--window-glass-blur')).toBe('18px');
+        return Number(values.get('--window-glass-reflection'));
+      };
+      expect(apply('direct', 73)).toBe(0);
+      expect(apply('refract', 0)).toBe(0);
+      expect(apply('refract', 140)).toBeCloseTo(140 / 85);
+      applyAppearanceTheme(glassPreset('light'));
+      expect(values.get('--window-glass-reflection')).toBe('1');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('applies the frame separately from panel glass and resets every property on a preset change', () => {
+    const values = new Map<string, string>();
+    const root = {
+      dataset: {}, setAttribute: vi.fn(),
+      style: {
+        setProperty: (key: string, value: string) => values.set(key, value),
+        removeProperty: (key: string) => values.delete(key),
+      },
+    };
+    vi.stubGlobal('document', { documentElement: root });
+    try {
+      const frameValues = () => ['rgb', 'opacity', 'blur', 'width', 'radius'].map((key) => values.get(`--window-glass-${key}`));
+      const custom = normalizeAppearanceTheme({ ui: {
+        glassOpacity: 0.7, glassBlur: 18,
+        windowFrame: { color: '#1267AF', opacity: 0, blur: 0, width: 16, radius: 0 },
+      } });
+      applyAppearanceTheme(custom);
+      expect(frameValues()).toEqual(['18 103 175', '0', '0px', '16px', '0px']);
+      expect(values.get('--appearance-glass-opacity')).toBe('0.7');
+      expect(values.get('--appearance-glass-blur')).toBe('18px');
+      applyAppearanceTheme(normalizeAppearanceTheme({ mode: 'light' }));
+      expect(frameValues()).toEqual(['255 255 255', '0.26', '12px', '5px', '16px']);
+      applyAppearanceTheme(normalizeAppearanceTheme({ mode: 'dark' }));
+      expect(frameValues()).toEqual(['255 255 255', '0.2', '12px', '5px', '16px']);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('fills old input backgrounds with auto while preserving editable colors and transparent values', () => {
     for (const inputBackground of [undefined, null, 0, {}, '', 'url(https://example.com/image.png)']) {
       expect(normalizeAppearanceTheme({ ui: { inputBackground } }).ui.inputBackground).toBe('auto');
@@ -49,6 +314,29 @@ describe('appearance themes', () => {
           : inputBackground === 'rgba(0, 0, 0, 0)' ? 'transparent' : inputBackground;
         expect(values.get('--theme-input-bg')).toBe(expected);
       }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('updates the edge animation switch independently of the static highlight and system palette', () => {
+    const root = { dataset: {}, setAttribute: vi.fn(), style: { setProperty: vi.fn(), removeProperty: vi.fn() } } as unknown as HTMLElement;
+    vi.stubGlobal('document', { documentElement: root });
+    vi.stubGlobal('window', { matchMedia: () => ({ matches: true }) });
+    try {
+      const theme = normalizeAppearanceTheme({ id: 'standard-dark', mode: 'system',
+        edge: { flowColor: '#2678ab', selectedColor: '#3654a6', animationEnabled: false } });
+      applyAppearanceTheme(theme);
+      expect(root.dataset.edgeAnimation).toBe('off');
+      expect(root.style.setProperty).toHaveBeenCalledWith('--appearance-edge-selected', '#3654a6');
+      expect(root.style.setProperty).toHaveBeenCalledWith('--appearance-edge-flow', '#2678ab');
+      applyAppearanceTheme({ ...theme, edge: { ...theme.edge, animationEnabled: true } });
+      expect(root.dataset.edgeAnimation).toBe('on');
+      applyAppearanceTheme({ ...theme, motion: { ...theme.motion, enabled: false },
+        edge: { ...theme.edge, animationEnabled: true } });
+      expect(root.dataset.edgeAnimation).toBe('off');
+      applyAppearanceTheme({ ...theme, edge: { ...theme.edge, flowColor: 'transparent', animationEnabled: true } });
+      expect(root.dataset.edgeAnimation).toBe('off');
     } finally {
       vi.unstubAllGlobals();
     }

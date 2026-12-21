@@ -10,7 +10,7 @@
 
 AI Canvas Tauri は、テキスト・画像・動画・音声・コマ撮りアニメーション・Markdown・ショットリスト・360° パノラマ・手描きノートを、接続可能なキャンバスノードとして整理します。ひとつのプロジェクト内で生成パイプラインを構成し、キャラクターライブラリとローカル素材を管理し、ComfyUI ワークフローを実行し、対話アシスタントでキャンバスの参照・編集、メディア生成、読み取り専用サブエージェントの派遣、許可済みファイルの読み取り、プロジェクトメモリの蓄積ができます。プロジェクトはシリーズとエピソードに分割でき、短編ドラマの各話ごとにキャンバスを持ち、キャラクターライブラリと素材はシリーズ全体で共有します。
 
-![Version](https://img.shields.io/badge/version-0.11.9-6366f1)
+![Version](https://img.shields.io/badge/version-0.11.27-6366f1)
 ![Tauri](https://img.shields.io/badge/Tauri-2-24c8db)
 ![React](https://img.shields.io/badge/React-19-61dafb)
 ![React Flow](https://img.shields.io/badge/React_Flow-12-ff0072)
@@ -59,13 +59,30 @@ AI Canvas Tauri の継続的な開発を応援していただける方は、[Afd
       <sub>モデル、バージョン、料金、特典、利用権限は RunningHub の公式情報とアカウントの契約内容に準じます。</sub>
     </td>
   </tr>
+  <tr>
+    <td align="center" width="140">
+      <a href="https://metaso.cn/minimax-h3/?s=tauri"><img src="doc/images/sponsors/metasota-logo.png" alt="Meta Sota（秘塔科技）" width="120"></a><br>
+      <a href="https://metaso.cn/minimax-h3/?s=tauri"><strong>Meta Sota</strong></a>
+    </td>
+    <td>
+      <strong>MiniMax H3 動画生成 API｜Meta Sota（秘塔科技）</strong>
+      <ul>
+        <li><strong>8,000 基の GPU</strong> を使用。768p は <strong>0.01 元／秒</strong>から、1080p は <strong>0.016 元／秒</strong>から利用できます（いずれも人民元）。</li>
+        <li>最長 <strong>30 秒</strong>の動画を一度に生成でき、OpenAI 互換 API と ComfyUI に対応します。Meta Sota によると、ローカル環境でモデルを運用するよりも低コストです。</li>
+        <li>【HappyWan】期間限定で42%オフ！</li>
+      </ul>
+      <a href="https://metaso.cn/minimax-h3/?s=tauri">専用リンクから登録</a>すると、無料クレジットと限定割引を受けられます。
+    </td>
+  </tr>
 </table>
 
 ## 主な機能
 
 | 機能 | 説明 |
 | --- | --- |
-| マルチモーダルキャンバス | テキスト、画像、動画、音声、アニメーション、Markdown、ショットリスト、パノラマ、ディレクター、手描きノートをノードとして接続します。 |
+| マルチモーダルキャンバス | テキスト、画像、動画、音声、アニメーション、Markdown、ショットリスト、パノラマ、ディレクター、手描きノートをノードとして接続します。Markdown ノードを選ぶと、テキストツールバーからクイックコマンドの実行やグリッド形式の絵コンテの生成ができます。 |
+| 複数画像の編集と AI レイヤー分解 | Nano Banana 3 で選択した画像を背景や人物などのレイヤーに分け、位置や重なり順を調整できます。ボタンを長押しして元画像と比較し、新しい画像として合成できます。 |
+| Windows で Web 画像をドラッグ | 対応する画像をブラウザーからメインキャンバスの空白部分にドロップすると、画像ノードを作成できます。画像のコピーと貼り付けや、保存した画像ファイルのドラッグにも対応します。 |
 | グループ開閉時の間隔調整 | ヘッダーをダブルクリックして折りたたみ、フォルダーをダブルクリックして展開します。同じ行の右側の内容が移動し、間隔と手動移動を保持します。 |
 | フレームアニメーション編集と出力 | Sprite Sheet を読み込み・生成し、フレームや再生効果を編集。GIF、PNG 連番、アトラスとして出力できます。 |
 | AI とワークフロー | クラウド・カスタムモデル、CCC、LibAPI のテキスト・画像・動画・音声モデル、複数の ComfyUI サーバー、RunningHub、汎用ワークフロー API、Dreamina、ローカル ONNX モデルに接続します。 |
@@ -74,6 +91,9 @@ AI Canvas Tauri の継続的な開発を応援していただける方は、[Afd
 | シードとダウンロード復旧 | 数値シードをランダム・固定から選び、新しい空ノードで直前のワークフローと寸法を再利用できます。出力履歴から元のタスクのダウンロードを再試行でき、Windows の階層化された素材パスと書き出しエラーの位置表示も修正しました。 |
 | プリセットの実行と共有 | 元の入力または前ステップの結果を参照し、高度なステップを順番または依存関係に沿って並列実行。JSON のコピー・出力・読み込みで独立したプリセットを共有できます。 |
 | 動画パラメーターの保持 | 動画モデルを切り替えても、選択した比率と互換性のある解像度・フレームレート・長さ・音声設定を保持します。生成前に選択モデルの制約を確認してください。 |
+| Metaso 動画の料金と参照素材 | 動画ノードで MiniMax H3 と Seedance の公式クレジット見積もりと人民元での参考価格を確認できます。Seedance 2.0 Mini では通常の参照に使うローカル画像と音声を選択中の Metaso 接続からアップロードできます。 |
+| ショットの撮影設定と H3 プロンプトの推敲 | 脚本から生成したショットリストに撮影設定と素材参照を追加できます。動画ノードは尺と素材から H3 形式を選び、送信時に最新の撮影設定を使います。 |
+| 動画の再現 | ネイティブ深度処理に対応した Windows 版では、元動画の向きに合った深度モデルをダウンロードするか、設定済みの ReShot を使えます。各区間のノードとプロンプトを確認してから手動で生成します。 |
 | ユーザープラグイン | ローカルファイル、マーケット、GitHub Release からプラグインを導入し、ツール・ノード・画面を拡張します。JavaScript は制限された環境で、信頼済み Python は現在のユーザー権限で実行します。 |
 | 脚本と原文の執筆 | メイン画面または独立ワークベンチで構成・各話の脚本・原文を編集し、タブに応じたツールを使えます。原文は通常のテキスト欄で執筆でき、AI の書き出し・続き・推敲は候補を採用して手動保存します。原文と各話の脚本はプロジェクトの `manuscripts` フォルダーに TXT で保存します。 |
 | ストーリー関係図 | 人物・出来事・伏線と関係を、原文の根拠とともに図・時系列・一覧で整理します。AI の抽出結果はプレビューしてから図に追加します。 |
@@ -85,13 +105,14 @@ AI Canvas Tauri の継続的な開発を応援していただける方は、[Afd
 | 万象 API のグループ | グループごとに独立した接続と API キーを管理し、対応済みのテキスト・画像・動画モデルを選択できます。 |
 | キャラクターと創作素材 | プロジェクトとグローバルの人物・シーン・小道具・武器を管理。キャラクターに声・動作と同じライブラリの複数武器を関連付け、素材パッケージ、コピー、プロジェクトのクラウド同期でも関連を保持します。複数参照画像と画像単位の参照に対応します。 |
 | MCP 外部制御 | 外部 AI ツールから本機 stdio または Streamable HTTP を通じてキャンバス、メディア、編集プロジェクトを操作します。初期状態は無効で、リモート接続は確認後に有効化します。 |
-| ローカル保存 | プロジェクトと素材をローカル保存し、API キーは専用ストアで管理します。ファイル使用量とアプリデータの容量枠を分け、新旧プロジェクトの未参照の通常原本を確認・再検査してから整理します。新プロジェクトの不変メディア、インポート領域、未完了操作の対象は保護します。 |
+| ローカル保存 | プロジェクトと素材をローカル保存し、API キーは専用ストアで管理します。保存先の応答遅延、書き込み失敗、ダウンロードの中断を区別して表示します。ファイル使用量とアプリデータの容量枠を分け、新旧プロジェクトの未参照の通常原本を確認・再検査してから整理します。新プロジェクトの不変メディア、インポート領域、未完了操作の対象は保護します。 |
 | 画像のロスレス圧縮 | 画像ノードから PNG / JPEG をロスレス圧縮。サイズが小さくなる場合だけ別のコピーを作成し、元画像を保持します。 |
 | シリーズと各話 | 各エピソードは独立したキャンバスを使い、シリーズ全体でキャラクター、プロジェクトメモリと素材を共有します。AI で本話の人物・小道具をリストに抽出し、確認後にライブラリへ追加または関連付けできます。 |
 | 素材ライブラリと編集 | 素材・プロンプト・タグ・テキスト・Markdown のプレビューと編集、画像からのプロンプト一括抽出に対応。創作素材の複数選択、プロジェクトとグローバル間のコピー、素材パッケージの入出力、使用箇所の確認、見つからないファイルの再接続と欠落記録の整理にも対応。記録の整理は取り消せませんが、ディスク上のファイルは削除しません。 |
 | 多言語インターフェース | 簡体字中国語・英語・日本語・韓国語に対応し、表示言語を切り替えてもユーザーの内容と編集中の下書きを保持します。 |
-| 3D ディレクター | 軽量ディレクター、Blender 編集、AI ショットプレビズで、シーンの構築、ショットのプレビュー、動画出力を行います。 |
+| 3D ディレクター | 軽量ディレクター、Blender 編集、AI ショットプレビズで、シーンの構築、ショットのプレビュー、動画出力を行います。「AI セット制作」では、部屋の配置や小道具を文章で指定し、白模型をプレビューしてから Blender に読み込めます。 |
 | 外観のカスタマイズ | 外観プリセットでページ、キャンバス、ノード、接続線を統一。カスタムテーマの作成とプリセットのインポート・エクスポートに対応します。 |
+| Windows のガラス枠 | 「設定 → 外観」でウィンドウ枠の素材を個別に選べます。リアルタイム屈折では枠の周辺に映るデスクトップの画像を端末内で処理し、保存もアップロードもしません。すりガラスを選ぶと、次回の起動後も屈折を無効にできます。 |
 | 動画バッチと使用量 | 動画生成をバッチ管理し、Volcengine Ark の画像・動画ノードのローカル使用量レポートを出力します。使用量の見積もりは公式請求書ではありません。 |
 
 利用できる機能はデスクトップ版のバージョンによって異なります。操作は[マニュアル](site/manual.html)、開発・連携資料は[モジュール一覧](doc/文档导航.md)（いずれも中国語）をご覧ください。
@@ -115,7 +136,8 @@ AI Canvas Tauri の継続的な開発を応援していただける方は、[Afd
 - Node.js: Vite 8 の動作要件を満たすもの（現行 LTS 推奨）
 - npm
 - Rust stable ツールチェーン
-- Blender 編集（任意）：Windows x86_64 または macOS Intel／Apple Silicon、安定版 4.5 / 5.0 / 5.1 / 5.2 系列。軽量版は Blender 不要。
+- **Blender 編集**は Windows x86_64 または macOS Intel／Apple Silicon で、Blender 4.5 / 5.0 / 5.1 / 5.2 / 5.3 の各安定版に対応しています。軽量版は Blender なしで使えます。
+- 「**AI セット制作**」を使う場合のみ、公式の [Sculta CLI 0.4.7](https://github.com/wrong-nebula/sculta/releases/tag/v0.4.7) を別途インストールしてください。生成時にテキストモデルの利用料がかかる場合があります。
 - プラットフォーム別の [Tauri システム依存関係](https://v2.tauri.app/start/prerequisites/)
 
 Windows ビルドではさらに Visual Studio Build Tools 2022 と「C++ によるデスクトップ開発」ワークロードが必要です。
@@ -209,6 +231,7 @@ Discord: [AI Canvas コミュニティに参加](https://discord.gg/wZ5Qqab78B)
   <a href="https://github.com/stars-one" title="stars-one"><img src="https://images.weserv.nl/?url=github.com/stars-one.png&amp;w=128&amp;h=128&amp;fit=cover&amp;mask=circle" width="64" height="64" alt="stars-one" /></a>
   <a href="https://github.com/luckcatlin2000" title="luckcatlin2000"><img src="https://images.weserv.nl/?url=github.com/luckcatlin2000.png&amp;w=128&amp;h=128&amp;fit=cover&amp;mask=circle" width="64" height="64" alt="luckcatlin2000" /></a>
   <a href="https://github.com/Lazzz-y" title="Lazzz-y"><img src="https://images.weserv.nl/?url=github.com/Lazzz-y.png&amp;w=128&amp;h=128&amp;fit=cover&amp;mask=circle" width="64" height="64" alt="Lazzz-y" /></a>
+  <a href="https://github.com/lalanbv" title="lalanbv"><img src="https://images.weserv.nl/?url=github.com/lalanbv.png&amp;w=128&amp;h=128&amp;fit=cover&amp;mask=circle" width="64" height="64" alt="lalanbv" /></a>
   <a href="https://github.com/xiaozangao" title="xiaozangao"><img src="https://images.weserv.nl/?url=github.com/xiaozangao.png&amp;w=128&amp;h=128&amp;fit=cover&amp;mask=circle" width="64" height="64" alt="xiaozangao" /></a>
   <a href="https://github.com/orlova851986-debug" title="orlova851986-debug"><img src="https://images.weserv.nl/?url=github.com/orlova851986-debug.png&amp;w=128&amp;h=128&amp;fit=cover&amp;mask=circle" width="64" height="64" alt="orlova851986-debug" /></a>
 </p>

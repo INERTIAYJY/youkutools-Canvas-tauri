@@ -1,16 +1,17 @@
 /**
  * assetImageMetadata — 计算图片身份并管理图片提示词与参考图元数据。
  */
+import { isProjectArchiveAssetPath } from '../../utils/projectArchivePaths';
 import { exists, lstat, mkdir, open as openFile, stat } from '@tauri-apps/plugin-fs';
 import { open } from '@tauri-apps/plugin-dialog';
 import { copyAssetImageReference, copyLocalFileStreamed, type AssetFileEntry, type FileTransferOptions } from '../fileService';
-import { getAssetImageRecords, getAssetIndexById, putAssetImageRecord } from '../indexedDbService';
+import { getAssetImageRecords, getAssetImageRecordsForAssets, getAssetIndexById, putAssetImageRecord } from '../indexedDbService';
 import { sha256BytesHex } from '../mediaDataUrl';
 import { CATEGORY_EXTENSIONS, getAssetUrlFromPath, getBaseDir, isTauriEnv, joinPath, stripVerbatimPrefix } from './core';
 import { identifyAsset } from './assetIndex';
 import type { AssetImageIdentity, AssetImageRecord, AssetImageReference, AssetImageReferenceView, AssetImageSaveInput } from '../../types/assetImage';
 import { isNativeAssetId } from '../indexedDb/nativeAssetRepository';
-import { safeExchangePath } from '../projectExchangeDomain';
+import { safeExchangePath } from '../projectTransfer/projectExchangeDomain';
 
 const CHUNK_SIZE = 256 * 1024;
 export const MAX_ASSET_IMAGE_REFERENCES = 16;
@@ -96,7 +97,7 @@ function validRecord(record: AssetImageRecord): boolean {
 }
 function validReference(reference: AssetImageReference, native = false): boolean {
   return !!reference && (REFERENCE_PATH.test(reference.relativePath) || native && typeof reference.relativePath === 'string'
-    && /^imports\//.test(reference.relativePath) && safeExchangePath(reference.relativePath) === reference.relativePath) && typeof reference.id === 'string'
+    && isProjectArchiveAssetPath(reference.relativePath) && safeExchangePath(reference.relativePath) === reference.relativePath) && typeof reference.id === 'string'
     && typeof reference.name === 'string' && /^[a-f0-9]{64}$/.test(reference.digest)
     && Number.isSafeInteger(reference.bytes) && reference.bytes > 0;
 }
@@ -220,7 +221,8 @@ export async function readSharedAssetImageMetadata(
   };
   if (!indexed || indexed.source !== 'project' || indexed.projectId !== projectId || indexed.status !== 'online'
     || key(indexed.path) !== key(file.path)) throw new Error('项目图片身份已变化，请重新同步');
-  const saved = (records ?? await getAssetImageRecords(signal)).filter((record) => record.assetId === file.assetId);
+  const saved = records ? records.filter((record) => record.assetId === file.assetId)
+    : await getAssetImageRecordsForAssets(new Set([file.assetId]), signal);
   if (!saved.length) return null;
   if (!saved.every(validRecord)) throw new Error('图片专属信息损坏，请先修复');
   const content = await fingerprintAssetImage(file.path, signal);

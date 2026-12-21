@@ -7,18 +7,22 @@ import { exists, writeFile, readFile as tauriReadFile, open as fsOpen, readDir, 
 import { open, save } from '@tauri-apps/plugin-dialog';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { APIMART_BASE_URL, CCCAPI_BASE_URL } from '../constants/api';
 import { isLocalMediaUrl, isRemoteMediaUrl, localMediaUrlToPath } from '../utils/mediaUrl';
-import { shouldLoadNativeComfyImage } from './comfyImageSource';
-import { corsSafeFetch } from './ai/httpTransport';
+import { isNativeProjectBindingFile } from '../utils/nativeProjectBindingFile';
+import { shouldLoadNativeComfyImage } from './comfyWorkflow/comfyImageSource';
 import type { MediaDownloadRequest } from './ai/mediaDownloadAccess';
 import { downloadGithubBytes, githubMirrorUrl } from './githubDownloadService';
 import { identifyAsset, getRelativeAssetPath } from './fs/assetIndex';
 import { readAssetTextFile } from './fs/assetTextFiles';
+import { canReuseProjectFile, type ProjectFileStaging } from './fs/projectFileStaging';
+import { originalDirectory, withManagedOriginal } from './fs/managedOriginal';
 import { walkDirectoryFiles, type AssetScanOptions } from './fs/assetLibrary';
+import { isNativeNamedImagePath, isNativeNamedVideoPath, isNativeProjectMediaContentPath } from './ai/nativeMedia/nativeMediaContentPath';
+import type { NativeMediaLocalResult } from '../types/media';
 import { completeMediaRelocation, mediaFileAllocationKey, persistMediaRelocation, retiredMediaPaths, type MediaRelocation } from './indexedDb/mediaRelocations';
 import {
   decodeDataUrlBytesAsync,
-  MEDIA_DATA_URL_BYTE_LIMITS,
   sha256BytesHex,
 } from './mediaDataUrl';
 import {
@@ -33,6 +37,7 @@ import {
   getAssetUrlFromPath,
   getBaseDir,
   ensureProjectDataDir,
+  getNativeProjectOwner,
   getProjectDataDir,
   joinPath,
   resolveUniqueDestPath,
@@ -41,6 +46,46 @@ import {
   getFileCategory,
   type AssetFileEntry,
 } from './fs/core';
+
+import {
+  MEDIA_KIND_LABELS,
+  mediaReadAbortReason,
+  throwIfMediaReadAborted,
+  isAbortError,
+  MEDIA_DATA_URL_MAX_BYTES,
+  MediaDataUrlTooLargeError,
+  MediaDataUrlTotalTooLargeError,
+  isMediaDataUrl,
+  inferMediaDataUrlKind,
+  assertMediaDataUrlSize,
+  assertMediaDataUrlWithinLimitAsync,
+} from './fs/mediaDataUrlRead';
+
+export {
+  type MediaDataUrlKind,
+  MEDIA_DATA_URL_MAX_BYTES,
+  MEDIA_DATA_URL_TOTAL_MAX_BYTES,
+  MEDIA_DATA_URL_MAX_HEADER_CHARS,
+  MediaDataUrlTooLargeError,
+  MediaDataUrlTotalTooLargeError,
+  MediaDataUrlHeaderTooLargeError,
+  type MediaDataUrlBudget,
+  createMediaDataUrlBudget,
+  isMediaDataUrl,
+  inferMediaDataUrlKind,
+  assertMediaDataUrlSize,
+  assertMediaDataUrlWithinLimit,
+  assertMediaDataUrlWithinLimitAsync,
+  estimateMediaDataUrlBytes,
+  estimateMediaDataUrlBytesAsync,
+  consumeMediaDataUrlBudget,
+  consumeMediaDataUrlBudgetBytes,
+  assertMediaDataUrlBudgetAvailable,
+  fetchImageForCrop,
+  type ReadFileToDataUrlOptions,
+  readFileToDataUrl,
+} from './fs/mediaDataUrlRead';
+export * from './fs/agentFileAccess';
 
 export interface FileTransferProgress {
   taskId: string;
@@ -54,18 +99,32 @@ export interface NodeOutputDownloadProgress {
   phase: 'downloading' | 'saving';
 }
 
+/** 本轮生成专用的应用内暂存目录，交付后只保留核验过的项目文件。 */
+export interface NativeMediaResultStaging {
+  projectId: string;
+  directory: string;
+  rememberFile: (path: string) => Promise<void>;
+}
+
 export interface FileTransferOptions {
+  /** 批量导入的独占新文件在画布提交后交付，复用已有文件时不登记。 */
+  staging?: ProjectFileStaging;
   /** 调用方的运行时/持久代际复核，不序列化；可在系统对话框后撤销原写入。 */
   assertCurrent?: () => void | Promise<void>;
   /** 仅本次生成交付使用；原任务恢复时从当前连接重建鉴权，不保存 Key。 */
   mediaDownloadAccess?: import('../types/aiTypes').MediaDownloadAccess;
+  namedRootImage?: boolean;
+  namedRootVideo?: boolean;
+  /** 由任务、画布、受管根与候选序号导出的摘要，不含媒体 URL。 */
+  nativePublicationKey?: string;
+  nativeResultStaging?: NativeMediaResultStaging;
   /** 创作资产集中放到项目的 Library 文件夹。 */
   projectSubdirectory?: 'Library';
   signal?: AbortSignal;
   /** Agent/MCP 导入不把调用方的本地路径或原生错误写入控制台。 */
   redactErrors?: boolean;
   onProgress?: (progress: FileTransferProgress) => void;
-  /** 内嵌媒体按名称和内容摘要复用已有文件，供持久化迁移重试使用。 */
+  /** 原生作品的普通导入按受管根和内容复用。显式另存、导出和版本备份不传。 */
   deduplicateByContent?: boolean;
   /** MCP 创建分集素材节点时复用共享项目目录中的原文件，普通节点复制不启用。 */
   reuseExistingProjectFile?: boolean;
@@ -80,278 +139,6 @@ interface NativeFileTransferResult {
 }
 
 const downloadDestinationQueues = new Map<string, Promise<void>>();
-
-export type MediaDataUrlKind = 'image' | 'video' | 'audio' | 'other';
-
-/**
- * Data URL / Base64 兼容路径会在 JS 和 IPC 间产生多份副本，因此必须在读取前限制原始字节数。
- * 正常项目文件走原生流式拷贝，不受这些上限影响。
- */
-export const MEDIA_DATA_URL_MAX_BYTES: Readonly<Record<MediaDataUrlKind, number>> = {
-  ...MEDIA_DATA_URL_BYTE_LIMITS,
-};
-
-/** 单次模型请求内允许同时保留的 Data URL 原始字节总量。 */
-export const MEDIA_DATA_URL_TOTAL_MAX_BYTES = 128 * 1024 * 1024;
-
-/** Data URL 元数据只应包含 MIME 和少量参数，限制长度避免缓存键/解析产生巨型副本。 */
-export const MEDIA_DATA_URL_MAX_HEADER_CHARS = 4096;
-
-const MEDIA_KIND_LABELS: Readonly<Record<MediaDataUrlKind, string>> = {
-  image: '图片',
-  video: '视频',
-  audio: '音频',
-  other: '文件',
-};
-
-export class MediaDataUrlTooLargeError extends Error {
-  readonly actualBytes: number;
-  readonly maxBytes: number;
-  readonly kind: MediaDataUrlKind;
-
-  constructor(
-    actualBytes: number,
-    maxBytes: number,
-    kind: MediaDataUrlKind,
-    label = MEDIA_KIND_LABELS[kind],
-  ) {
-    super(
-      `${label}大小为 ${formatMiB(actualBytes)}，超过内存转换上限 ${formatMiB(maxBytes)}；`
-      + '请压缩素材，或先导入正式项目以使用原生文件存储',
-    );
-    this.name = 'MediaDataUrlTooLargeError';
-    this.actualBytes = actualBytes;
-    this.maxBytes = maxBytes;
-    this.kind = kind;
-  }
-}
-
-export class MediaDataUrlTotalTooLargeError extends Error {
-  readonly actualBytes: number;
-  readonly maxBytes: number;
-
-  constructor(actualBytes: number, maxBytes: number, label = '本次参考媒体') {
-    super(
-      `${label}累计大小为 ${formatMiB(actualBytes)}，超过内存转换总上限 ${formatMiB(maxBytes)}；`
-      + '请减少参考素材数量或压缩素材后重试',
-    );
-    this.name = 'MediaDataUrlTotalTooLargeError';
-    this.actualBytes = actualBytes;
-    this.maxBytes = maxBytes;
-  }
-}
-
-export class MediaDataUrlHeaderTooLargeError extends Error {
-  readonly actualChars: number;
-  readonly maxChars: number;
-
-  constructor(actualChars: number, maxChars = MEDIA_DATA_URL_MAX_HEADER_CHARS) {
-    super(`Data URL 元数据长度为 ${actualChars}，超过上限 ${maxChars}；请重新导入媒体文件`);
-    this.name = 'MediaDataUrlHeaderTooLargeError';
-    this.actualChars = actualChars;
-    this.maxChars = maxChars;
-  }
-}
-
-export interface MediaDataUrlBudget {
-  usedBytes: number;
-  readonly maxBytes: number;
-  readonly label: string;
-}
-
-export function createMediaDataUrlBudget(
-  label = '本次参考媒体',
-  maxBytes = MEDIA_DATA_URL_TOTAL_MAX_BYTES,
-): MediaDataUrlBudget {
-  return { usedBytes: 0, maxBytes, label };
-}
-
-function formatMiB(bytes: number): string {
-  return `${Number((bytes / 1024 / 1024).toFixed(2))} MiB`;
-}
-
-/** Data URL scheme 不区分大小写，所有上传/预算路径必须共用此判定。 */
-export function isMediaDataUrl(source: string): boolean {
-  return source.length >= 5 && source.slice(0, 5).toLowerCase() === 'data:';
-}
-
-export function inferMediaDataUrlKind(source: string): MediaDataUrlKind {
-  let firstNonWhitespace = 0;
-  while (firstNonWhitespace < source.length && /\s/.test(source[firstNonWhitespace])) {
-    firstNonWhitespace += 1;
-  }
-  if (source.slice(firstNonWhitespace, firstNonWhitespace + 5).toLowerCase() === 'data:') {
-    const headerLimit = firstNonWhitespace + MEDIA_DATA_URL_MAX_HEADER_CHARS + 1;
-    const boundedHeader = source.slice(firstNonWhitespace, headerLimit + 1);
-    const relativeCommaIndex = boundedHeader.indexOf(',');
-    const headerEnd = relativeCommaIndex >= 0
-      ? firstNonWhitespace + relativeCommaIndex
-      : Math.min(source.length, headerLimit);
-    const header = source.slice(firstNonWhitespace, headerEnd).toLowerCase();
-    const mime = /^data:([^;,]+)/.exec(header)?.[1] ?? '';
-    if (mime.startsWith('image/')) return 'image';
-    if (mime.startsWith('video/')) return 'video';
-    if (mime.startsWith('audio/')) return 'audio';
-    return 'other';
-  }
-
-  const normalized = source.trim().toLowerCase();
-  const mime = /^[a-z]+\/[a-z0-9.+-]+$/i.test(normalized) ? normalized : '';
-  if (mime.startsWith('image/')) return 'image';
-  if (mime.startsWith('video/')) return 'video';
-  if (mime.startsWith('audio/')) return 'audio';
-
-  const pathWithoutQuery = normalized.split(/[?#]/, 1)[0];
-  const ext = pathWithoutQuery.split('.').pop() || '';
-  const inferredMime = getMimeType(ext);
-  if (inferredMime.startsWith('image/')) return 'image';
-  if (inferredMime.startsWith('video/')) return 'video';
-  if (inferredMime.startsWith('audio/')) return 'audio';
-  return 'other';
-}
-
-export function assertMediaDataUrlSize(
-  bytes: number,
-  kind: MediaDataUrlKind,
-  label?: string,
-): void {
-  const maxBytes = MEDIA_DATA_URL_MAX_BYTES[kind];
-  if (bytes > maxBytes) {
-    throw new MediaDataUrlTooLargeError(bytes, maxBytes, kind, label);
-  }
-}
-
-/** 不解码 payload 即估算 Data URL 的原始字节数，避免超大输入先触发 atob。 */
-export function assertMediaDataUrlWithinLimit(
-  dataUrl: string,
-  kind: MediaDataUrlKind,
-  label?: string,
-): void {
-  const bytes = estimateMediaDataUrlBytes(dataUrl);
-  assertMediaDataUrlSize(bytes, kind, label);
-}
-
-/** 大 Data URL 的可取消预算扫描，避免长时间阻塞 WebView 事件循环。 */
-export async function assertMediaDataUrlWithinLimitAsync(
-  dataUrl: string,
-  kind: MediaDataUrlKind,
-  label?: string,
-  signal?: AbortSignal,
-): Promise<number> {
-  const bytes = await estimateMediaDataUrlBytesAsync(dataUrl, signal);
-  assertMediaDataUrlSize(bytes, kind, label);
-  return bytes;
-}
-
-function resolveDataUrlMetadata(dataUrl: string): { commaIndex: number; metadata: string } {
-  const boundedHeader = dataUrl.slice(0, MEDIA_DATA_URL_MAX_HEADER_CHARS + 2);
-  const commaIndex = boundedHeader.indexOf(',');
-  if (commaIndex < 0) {
-    if (dataUrl.length > MEDIA_DATA_URL_MAX_HEADER_CHARS + 1) {
-      throw new MediaDataUrlHeaderTooLargeError(MEDIA_DATA_URL_MAX_HEADER_CHARS + 1);
-    }
-    throw new Error('Data URL 格式无效：缺少元数据与内容分隔符');
-  }
-  if (commaIndex > MEDIA_DATA_URL_MAX_HEADER_CHARS) {
-    throw new MediaDataUrlHeaderTooLargeError(commaIndex);
-  }
-  return { commaIndex, metadata: dataUrl.slice(0, commaIndex) };
-}
-
-function estimateScannedDataUrlBytes(
-  metadata: string,
-  payloadLength: number,
-  lastCharacter: string,
-  secondLastCharacter: string,
-): number {
-  if (!/;base64(?:;|$)/i.test(metadata)) return payloadLength;
-  const padding = lastCharacter === '=' ? (secondLastCharacter === '=' ? 2 : 1) : 0;
-  return Math.max(0, Math.floor((payloadLength * 3) / 4) - padding);
-}
-
-/** 不解码 payload 即估算 Data URL 的原始字节数。 */
-export function estimateMediaDataUrlBytes(dataUrl: string): number {
-  const { commaIndex, metadata } = resolveDataUrlMetadata(dataUrl);
-  let payloadLength = 0;
-  let lastCharacter = '';
-  let secondLastCharacter = '';
-  for (let index = commaIndex + 1; index < dataUrl.length; index += 1) {
-    const characterCode = dataUrl.charCodeAt(index);
-    if (characterCode === 32 || (characterCode >= 9 && characterCode <= 13)) continue;
-    payloadLength += 1;
-    secondLastCharacter = lastCharacter;
-    lastCharacter = dataUrl[index];
-  }
-  return estimateScannedDataUrlBytes(
-    metadata,
-    payloadLength,
-    lastCharacter,
-    secondLastCharacter,
-  );
-}
-
-export async function estimateMediaDataUrlBytesAsync(
-  dataUrl: string,
-  signal?: AbortSignal,
-): Promise<number> {
-  throwIfMediaReadAborted(signal);
-  const { commaIndex, metadata } = resolveDataUrlMetadata(dataUrl);
-  let payloadLength = 0;
-  let lastCharacter = '';
-  let secondLastCharacter = '';
-  const yieldEveryChars = 1024 * 1024;
-  for (let index = commaIndex + 1; index < dataUrl.length; index += 1) {
-    const characterCode = dataUrl.charCodeAt(index);
-    if (characterCode !== 32 && (characterCode < 9 || characterCode > 13)) {
-      payloadLength += 1;
-      secondLastCharacter = lastCharacter;
-      lastCharacter = dataUrl[index];
-    }
-    if ((index - commaIndex) % yieldEveryChars === 0) {
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
-      throwIfMediaReadAborted(signal);
-    }
-  }
-  throwIfMediaReadAborted(signal);
-  return estimateScannedDataUrlBytes(
-    metadata,
-    payloadLength,
-    lastCharacter,
-    secondLastCharacter,
-  );
-}
-
-/** 把一个已生成/既有的 Data URL 计入请求级总预算。 */
-export function consumeMediaDataUrlBudget(
-  budget: MediaDataUrlBudget | undefined,
-  dataUrl: string,
-): void {
-  if (!budget || !isMediaDataUrl(dataUrl)) return;
-  const bytes = estimateMediaDataUrlBytes(dataUrl);
-  consumeMediaDataUrlBudgetBytes(budget, bytes);
-}
-
-/** 已知原始字节数时直接计入预算，避免对新生成的 Base64 再扫描一遍。 */
-export function consumeMediaDataUrlBudgetBytes(
-  budget: MediaDataUrlBudget | undefined,
-  bytes: number,
-): void {
-  if (!budget) return;
-  assertMediaDataUrlBudgetAvailable(budget, bytes);
-  budget.usedBytes += bytes;
-}
-
-/** 在读取/编码前用已知原始字节数预检请求级剩余预算，不提前占用额度。 */
-export function assertMediaDataUrlBudgetAvailable(
-  budget: MediaDataUrlBudget | undefined,
-  bytes: number,
-): void {
-  if (!budget) return;
-  const nextBytes = budget.usedBytes + bytes;
-  if (nextBytes > budget.maxBytes) {
-    throw new MediaDataUrlTotalTooLargeError(nextBytes, budget.maxBytes, budget.label);
-  }
-}
 
 async function withDownloadDestinationLock<T>(
   dataDir: string,
@@ -417,6 +204,9 @@ async function runNativeFileTransfer<T = NativeFileTransferResult>(
     await options?.assertCurrent?.();
     if (options?.signal?.aborted) throw new DOMException('File transfer aborted', 'AbortError');
     const result = await invoke<T>(command, { taskId, ...args });
+    if (options?.nativeResultStaging && typeof args.destinationPath === 'string') {
+      await options.nativeResultStaging.rememberFile(args.destinationPath);
+    }
     await options?.assertCurrent?.();
     return result;
   } finally {
@@ -429,10 +219,11 @@ async function runNativeFileTransfer<T = NativeFileTransferResult>(
 export async function copyLocalFileStreamed(
   sourcePath: string,
   destinationPath: string,
-  options?: FileTransferOptions,
+  options?: FileTransferOptions & { expectedContent?: { bytes: number; sha256: string } },
 ): Promise<{ path: string; totalBytes: number }> {
   if (!isTauriEnv()) throw new Error('文件复制仅支持桌面应用');
-  const result = await runNativeFileTransfer('copy_file_streamed', { sourcePath, destinationPath }, options);
+  const result = await runNativeFileTransfer('copy_file_streamed', { sourcePath, destinationPath,
+    ...(options?.expectedContent ? { expectedContent: options.expectedContent } : {}) }, options);
   return { path: stripVerbatimPrefix(result.path), totalBytes: result.totalBytes };
 }
 
@@ -450,9 +241,12 @@ export interface AssetFileCopyResult {
 }
 
 /** 验证内容后落盘，同名自动加序号；原文件始终保留。 */
-export async function copyAssetFileToFolder(sourcePath: string, destinationDirectory: string, options?: FileTransferOptions): Promise<AssetFileCopyResult> {
+export async function copyAssetFileToFolder(sourcePath: string, destinationDirectory: string, options?: FileTransferOptions,
+  movePlan?: { kind: 'plan'; reservedNames: string[] } | { kind: 'publish'; copy: AssetFileCopyResult; resume: boolean }): Promise<AssetFileCopyResult> {
   if (!isTauriEnv()) throw new Error('文件拖放仅支持桌面应用');
-  return runNativeFileTransfer<AssetFileCopyResult>('copy_asset_file_to_folder', { sourcePath, destinationDirectory }, options);
+  // 旧运行时只接受目录字符串，必须在写盘前拒绝它无法识别的移动计划。
+  const destination = movePlan ? { directory: destinationDirectory, plan: movePlan } : destinationDirectory;
+  return runNativeFileTransfer<AssetFileCopyResult>('copy_asset_file_to_folder', { sourcePath, destinationDirectory: destination }, options);
 }
 
 /** 资产包暂存使用已有原生下载边界；调用方只提供本轮专属目录中的目标文件。 */
@@ -541,8 +335,6 @@ export * from './fs/assetFileMove';
 export * from './fs/skillFiles';
 export * from './fs/externalEditors';
 export * from './fs/jsonFileTransfer';
-export { projectArchiveFixtureDirectory } from './fs/projectArchiveFixtureFiles';
-export { createProjectModelBackupPort, openProjectModelBackupPort } from './fs/projectModelBackupFiles';
 
 /**
  * 同步用户明确选择的文件目录白名单。
@@ -570,152 +362,6 @@ export async function syncAuthorizedDirectories(config: {
   }
 }
 
-/** 解析裁剪来源，本地文件使用 asset URL，远程图片按需绕过 CORS。 */
-export async function fetchImageForCrop(imageUrl: string): Promise<string> {
-  if (isLocalMediaUrl(imageUrl)) {
-    const localPath = localMediaUrlToPath(imageUrl);
-    if (localPath && isTauriEnv()) return getAssetUrlFromPath(localPath);
-    return imageUrl;
-  }
-  // 远程 URL：通过 Rust 端 reqwest 原生 HTTP 下载（WebView CORS 不适用）
-  if (isTauriEnv() && isRemoteMediaUrl(imageUrl)) {
-    const requireNativeSource = shouldLoadNativeComfyImage(imageUrl);
-    try {
-      const dataUrl: string = await invoke('fetch_image_data_url', { url: imageUrl });
-      return dataUrl;
-    } catch (err) {
-      if (requireNativeSource) {
-        // 原生异常可能含地址或凭据；用固定网络异常跨过界面边界，不保留原始 cause。
-        throw new DOMException('ComfyUI 图片读取失败，请检查服务连接或访问权限后重试', 'NetworkError');
-      }
-      console.warn('[fileService] fetchImageForCrop via Rust failed, fallback to original URL:', err);
-      return imageUrl;
-    }
-  }
-  return imageUrl;
-}
-
-export interface ReadFileToDataUrlOptions {
-  kind?: MediaDataUrlKind;
-  label?: string;
-  dataUrlBudget?: MediaDataUrlBudget;
-  signal?: AbortSignal;
-}
-
-function mediaReadAbortReason(signal: AbortSignal): unknown {
-  return signal.reason ?? new DOMException('读取已取消', 'AbortError');
-}
-
-function throwIfMediaReadAborted(signal?: AbortSignal): void {
-  if (signal?.aborted) throw mediaReadAbortReason(signal);
-}
-
-function isAbortError(error: unknown): boolean {
-  return error instanceof DOMException && error.name === 'AbortError';
-}
-
-function readBlobAsDataUrl(blob: Blob, signal?: AbortSignal): Promise<string> {
-  throwIfMediaReadAborted(signal);
-  return new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    const cleanup = () => signal?.removeEventListener('abort', onAbort);
-    const onAbort = () => {
-      if (reader.readyState === FileReader.LOADING) reader.abort();
-      cleanup();
-      reject(mediaReadAbortReason(signal!));
-    };
-    reader.onload = () => {
-      cleanup();
-      resolve(reader.result as string);
-    };
-    reader.onerror = () => {
-      cleanup();
-      reject(reader.error ?? new Error('媒体读取失败'));
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-    reader.readAsDataURL(blob);
-  });
-}
-
-/** 读取本地路径或媒体 URL，返回有明确内存预算的 data URL。 */
-export async function readFileToDataUrl(
-  filePath: string,
-  options: ReadFileToDataUrlOptions = {},
-): Promise<string | null> {
-  try {
-    throwIfMediaReadAborted(options.signal);
-    const localPath = localMediaUrlToPath(filePath);
-    const readPath = localPath ?? filePath;
-    const normalized = readPath.replace(/\\/g, '/');
-    const ext = normalized.split('.').pop()?.toLowerCase() || '';
-    const kind = options.kind ?? inferMediaDataUrlKind(normalized);
-    const label = options.label ?? MEDIA_KIND_LABELS[kind];
-
-    if (isMediaDataUrl(filePath)) {
-      const bytes = await assertMediaDataUrlWithinLimitAsync(filePath, kind, label, options.signal);
-      consumeMediaDataUrlBudgetBytes(options.dataUrlBudget, bytes);
-      return filePath;
-    }
-
-    if (isTauriEnv() && (localPath !== undefined || (!isLocalMediaUrl(filePath) && !isRemoteMediaUrl(filePath)))) {
-      // 授权路径可 stat 时先拒绝，避免先把整个大文件读进 WebView 内存。
-      try {
-        const fileInfo = await stat(readPath);
-        throwIfMediaReadAborted(options.signal);
-        assertMediaDataUrlSize(fileInfo.size, kind, label);
-        assertMediaDataUrlBudgetAvailable(options.dataUrlBudget, fileInfo.size);
-      } catch (error) {
-        if (options.signal?.aborted) throw mediaReadAbortReason(options.signal);
-        if (
-          error instanceof MediaDataUrlTooLargeError
-          || error instanceof MediaDataUrlTotalTooLargeError
-          || isAbortError(error)
-        ) throw error;
-        // stat 不可用时，授权读取后仍会在 Base64 转换前二次检查。
-      }
-      const content = await tauriReadFile(readPath);
-      throwIfMediaReadAborted(options.signal);
-      assertMediaDataUrlSize(content.byteLength, kind, label);
-      assertMediaDataUrlBudgetAvailable(options.dataUrlBudget, content.byteLength);
-      const base64 = await bytePartsToBase64Async([content], options.signal);
-      const mimeType = getMimeType(ext);
-      const dataUrl = `data:${mimeType};base64,${base64}`;
-      consumeMediaDataUrlBudgetBytes(options.dataUrlBudget, content.byteLength);
-      return dataUrl;
-    }
-
-    // ComfyUI 取件使用原生代理；asset/blob 与其他既有来源保留原读取方式。
-    const resp = githubMirrorUrl(filePath)
-      ? new Response(await downloadGithubBytes(filePath, { signal: options.signal, maxBytes: MEDIA_DATA_URL_BYTE_LIMITS[kind] }),
-        { headers: { 'Content-Type': getMimeType(ext) } })
-      : await (shouldLoadNativeComfyImage(filePath) ? corsSafeFetch : fetch)(filePath, { signal: options.signal });
-    throwIfMediaReadAborted(options.signal);
-    if (!resp.ok) throw new Error(`读取本地文件失败 (${resp.status})`);
-    const contentLength = Number(resp.headers.get('Content-Length'));
-    if (Number.isFinite(contentLength) && contentLength >= 0) {
-      assertMediaDataUrlSize(contentLength, kind, label);
-      assertMediaDataUrlBudgetAvailable(options.dataUrlBudget, contentLength);
-    }
-    const blob = await resp.blob();
-    throwIfMediaReadAborted(options.signal);
-    assertMediaDataUrlSize(blob.size, kind, label);
-    assertMediaDataUrlBudgetAvailable(options.dataUrlBudget, blob.size);
-    const dataUrl = await readBlobAsDataUrl(blob, options.signal);
-    consumeMediaDataUrlBudgetBytes(options.dataUrlBudget, blob.size);
-    return dataUrl;
-  } catch (error) {
-    if (options.signal?.aborted) throw mediaReadAbortReason(options.signal);
-    if (
-      error instanceof MediaDataUrlTooLargeError
-      || error instanceof MediaDataUrlTotalTooLargeError
-      || error instanceof MediaDataUrlHeaderTooLargeError
-      || isAbortError(error)
-    ) throw error;
-    console.error('readFileToDataUrl failed:', error);
-    return null;
-  }
-}
-
 // ============================================
 // Project data files — 项目媒体文件读写
 // ============================================
@@ -728,6 +374,8 @@ async function saveProjectBytes(
   deduplicateByContent = false,
   signal?: AbortSignal,
   assertCurrent?: () => void | Promise<void>,
+  staging?: ProjectFileStaging,
+  nativeResultStaging?: NativeMediaResultStaging,
 ): Promise<string> {
   const save = async () => {
     throwIfMediaReadAborted(signal);
@@ -756,7 +404,7 @@ async function saveProjectBytes(
         if (entryStem !== base && !/^[1-9]\d*$/.test(sequence)
           && entryStem !== `${base}-${digest.slice(0, 20)}`) continue;
         const path = joinPath(dataDir, entry.name);
-        if (retired.has(mediaFileAllocationKey(path))) continue;
+        if (retired.has(mediaFileAllocationKey(path)) || !canReuseProjectFile(path, staging)) continue;
         let matches: boolean;
         try {
           const info = await lstat(path);
@@ -772,7 +420,8 @@ async function saveProjectBytes(
         if (matches) {
           const latestRetired = await retiredMediaPaths();
           throwIfMediaReadAborted(signal);
-          if (!latestRetired.has(mediaFileAllocationKey(path))) { await assertCurrent?.(); return path; }
+          await assertCurrent?.();
+          if (!latestRetired.has(mediaFileAllocationKey(path)) && canReuseProjectFile(path, staging)) return path;
         }
       }
     }
@@ -780,7 +429,22 @@ async function saveProjectBytes(
     const destPath = await resolveUniqueDestPath(dataDir, fileName, true);
     throwIfMediaReadAborted(signal);
     await assertCurrent?.();
-    await writeFile(destPath, bytes, { createNew: true });
+    if (staging) {
+      await staging.write(destPath, async (markCreated) => {
+        const file = await fsOpen(destPath, { write: true, createNew: true });
+        markCreated();
+        try {
+          for (let offset = 0; offset < bytes.byteLength;) {
+            await assertCurrent?.();
+            const chunk = bytes.subarray(offset, offset + 1024 * 1024);
+            const written = await file.write(chunk);
+            if (written <= 0 || written > chunk.length) throw new Error('写入素材失败');
+            offset += written;
+          }
+        } finally { await file.close(); }
+      });
+    } else await writeFile(destPath, bytes, { createNew: true });
+    await nativeResultStaging?.rememberFile(destPath);
     await assertCurrent?.();
     notifyProjectDiskChanged();
     return destPath;
@@ -797,41 +461,60 @@ export async function copyFileToProjectData(
   sourcePath: string,
   projectId: string,
   options?: FileTransferOptions,
-): Promise<{ filePath: string; assetUrl: string; fileName: string } | null> {
+): Promise<{ filePath: string; assetUrl: string; fileName: string; reused?: true } | null> {
   if (!isTauriEnv()) return null;
   await options?.assertCurrent?.();
 
-  let dataDir = await ensureProjectDataDir(projectId);
+  const root = await ensureProjectDataDir(projectId);
   await options?.assertCurrent?.();
-  if (!dataDir) return null;
-  if (options?.projectSubdirectory) {
-    dataDir = joinPath(dataDir, options.projectSubdirectory);
-    await options.assertCurrent?.();
-    await mkdir(dataDir, { recursive: true });
-  }
-
+  if (!root) return null;
+  const managed = (options?.reuseExistingProjectFile || options?.deduplicateByContent) && getNativeProjectOwner(projectId);
   const fileName = sourcePath.split(/[/\\]/).pop() || 'file';
   let destPath: string;
+  let reused = false;
   try {
-    const relative = options?.reuseExistingProjectFile ? getRelativeAssetPath(sourcePath, dataDir) : undefined;
+    const relative = options?.reuseExistingProjectFile ? getRelativeAssetPath(sourcePath, root) : undefined;
+    const reuseRoot = relative && managed ? await originalDirectory(root, relative, managed) : root;
     const reuse = !!relative && relative.split('/').every((part) => !!part && !part.startsWith('.'));
+    const publish = async (expectedContent?: { bytes: number; sha256: string }) => {
+      const directory = options?.projectSubdirectory ? joinPath(root, options.projectSubdirectory) : root;
+      await options?.assertCurrent?.();
+      if (directory !== root) await mkdir(directory, { recursive: true });
+      const path = await resolveUniqueDestPath(directory, fileName, true);
+      const staging = options?.staging;
+      const writeNew = () => runNativeFileTransfer('copy_file_streamed', {
+        sourcePath, destinationPath: path, ...(expectedContent ? { expectedContent } : {}),
+      }, staging ? { ...options, assertCurrent: undefined } : options);
+      if (staging) {
+        await options?.assertCurrent?.();
+        await staging.write(path, writeNew);
+        await options?.assertCurrent?.();
+      } else await writeNew();
+      notifyProjectDiskChanged();
+      return path;
+    };
     if (reuse) {
       throwIfMediaReadAborted(options?.signal);
+      if (!canReuseProjectFile(sourcePath, options?.staging)) throw new Error('素材正在导入，请稍后重试');
       if ((await retiredMediaPaths()).has(mediaFileAllocationKey(sourcePath))) {
-        throw new Error('素材路径已迁移，请刷新后重试');
+        if (!managed || reuseRoot !== root) throw new Error('素材路径已迁移，请刷新后重试');
+        const result = await withManagedOriginal({ ...options, root, projectId, source: sourcePath, fileName, scope: 'project' },
+          async () => { throw new Error('素材路径已迁移，请刷新后重试'); });
+        destPath = result.path;
+      } else {
+        const existing = await runNativeFileTransfer('copy_file_streamed', {
+          sourcePath, destinationPath: sourcePath, reuseRoot,
+        }, options);
+        destPath = stripVerbatimPrefix(existing.path);
       }
-      // 原生端以真实路径再次核对归属，不能仅凭字符串前缀绕过目录授权。
-      const existing = await runNativeFileTransfer('copy_file_streamed', {
-        sourcePath, destinationPath: sourcePath, reuseRoot: dataDir,
-      }, options);
-      destPath = stripVerbatimPrefix(existing.path);
-    } else {
-      destPath = await resolveUniqueDestPath(dataDir, fileName, true);
-      await runNativeFileTransfer('copy_file_streamed', { sourcePath, destinationPath: destPath }, options);
-      notifyProjectDiskChanged();
-    }
+      reused = Boolean(managed);
+    } else if (managed) {
+      const result = await withManagedOriginal({ ...options, root, projectId, source: sourcePath, fileName, scope: 'project' }, publish);
+      destPath = result.path;
+      reused = result.reused;
+    } else destPath = await publish();
   } catch (err) {
-    if (options?.assertCurrent) throw err;
+    if (options?.assertCurrent || options?.throwOnError || managed) throw err;
     if (!options?.redactErrors) console.error('Failed to copy file to project data:', sourcePath, err);
     // Don't fallback to convertFileSrc on external paths — asset protocol won't serve them
     // Return null so caller can fallback to readFile → base64 in-memory loading
@@ -840,12 +523,21 @@ export async function copyFileToProjectData(
 
   const convertFileSrc = await getConvertFileSrc();
   const savedFileName = destPath.split(/[/\\]/).pop() || fileName;
-  if (!convertFileSrc) {
-    // If convertFileSrc unavailable, still return the path
-    return { filePath: destPath, assetUrl: '', fileName: savedFileName };
-  }
+  return { filePath: destPath, assetUrl: convertFileSrc?.(destPath) ?? '', fileName: savedFileName, ...(reused ? { reused: true } : {}) };
+}
 
-  return { filePath: destPath, assetUrl: convertFileSrc(destPath), fileName: savedFileName };
+type BytesOptions = Pick<FileTransferOptions, 'deduplicateByContent' | 'throwOnError' | 'assertCurrent' | 'staging'
+  | 'nativeResultStaging' | 'signal' | 'reuseExistingProjectFile'>;
+type StoredMedia = { filePath: string; assetUrl: string; reused?: true };
+
+async function storeBytes(projectId: string, root: string, name: string, data: Uint8Array, options: BytesOptions): Promise<StoredMedia> {
+  const managed = options.deduplicateByContent && !options.nativeResultStaging && getNativeProjectOwner(projectId);
+  const write = () => saveProjectBytes(root, name, data, !managed && options.deduplicateByContent, options.signal,
+    options.assertCurrent, options.staging, options.nativeResultStaging);
+  const { path, reused } = managed
+    ? await withManagedOriginal({ ...options, root, projectId, fileName: name, source: data, scope: 'project' }, write)
+    : { path: await write(), reused: false };
+  return { filePath: path, assetUrl: (await getConvertFileSrc())?.(path) ?? '', ...(reused ? { reused: true } : {}) };
 }
 
 /**
@@ -856,12 +548,12 @@ export async function saveDataUrlToProjectData(
   dataUrl: string,
   projectId: string,
   fileName: string,
-  options: Pick<FileTransferOptions, 'deduplicateByContent' | 'throwOnError' | 'assertCurrent'> = {},
-): Promise<{ filePath: string; assetUrl: string } | null> {
+  options: BytesOptions = {},
+): Promise<StoredMedia | null> {
   if (!isTauriEnv()) return null;
   await options.assertCurrent?.();
 
-  const dataDir = await ensureProjectDataDir(projectId, { throwOnError: options.throwOnError });
+  const dataDir = await mediaWriteDirectory(projectId, options);
   await options.assertCurrent?.();
   if (!dataDir) return null;
 
@@ -874,12 +566,7 @@ export async function saveDataUrlToProjectData(
       label: fileName,
     });
 
-    const destPath = await saveProjectBytes(dataDir, fileName, bytes, options.deduplicateByContent, undefined, options.assertCurrent);
-
-    const convertFileSrc = await getConvertFileSrc();
-    const assetUrl = convertFileSrc ? convertFileSrc(destPath) : '';
-
-    return { filePath: destPath, assetUrl };
+    return await storeBytes(projectId, dataDir, fileName, bytes, options);
   } catch (err) {
     if (options.throwOnError) throw err;
     console.error('Failed to save data URL to project data:', fileName, err);
@@ -895,32 +582,22 @@ export async function saveBinaryToProjectData(
   data: Uint8Array,
   projectId: string,
   fileName: string,
-  options: Pick<FileTransferOptions, 'throwOnError' | 'assertCurrent'> = {},
-): Promise<{ filePath: string; assetUrl: string } | null> {
+  options: BytesOptions = {},
+): Promise<StoredMedia | null> {
   if (!isTauriEnv()) return null;
   await options.assertCurrent?.();
 
-  const dataDir = await ensureProjectDataDir(projectId, { throwOnError: options.throwOnError });
+  const dataDir = await mediaWriteDirectory(projectId, options);
   await options.assertCurrent?.();
   if (!dataDir) return null;
 
-  let destPath: string;
   try {
-    destPath = await resolveUniqueDestPath(dataDir, fileName, true);
-    await options.assertCurrent?.();
-    await writeFile(destPath, data, { createNew: true });
-    await options.assertCurrent?.();
-    notifyProjectDiskChanged();
+    return await storeBytes(projectId, dataDir, fileName, data, options);
   } catch (err) {
     if (options.throwOnError || options.assertCurrent) throw err;
     console.error('Failed to save binary to project data:', fileName, err);
     return null;
   }
-
-  const convertFileSrc = await getConvertFileSrc();
-  const assetUrl = convertFileSrc ? convertFileSrc(destPath) : '';
-
-  return { filePath: destPath, assetUrl };
 }
 
 /**
@@ -979,7 +656,7 @@ function extractFileNameFromUrl(url: string, fallbackPrefix: string): string {
 /** MIME → 扩展名（带点），用于无法从 URL 推断扩展名时兜底 */
 const MIME_TO_EXT: Record<string, string> = {
   'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp', 'image/gif': '.gif',
-  'image/svg+xml': '.svg',
+  'image/svg+xml': '.svg', 'image/avif': '.avif', 'image/bmp': '.bmp', 'image/tiff': '.tiff',
   'video/mp4': '.mp4', 'video/webm': '.webm', 'video/quicktime': '.mov',
   'audio/mpeg': '.mp3', 'audio/mp3': '.mp3',
   'audio/wav': '.wav', 'audio/x-wav': '.wav', 'audio/wave': '.wav',
@@ -1003,12 +680,34 @@ function guessExtension(url: string, mime: string | undefined, fallbackPrefix: s
   return '.png';
 }
 
+function namedRootImageExtension(guessed: string, mime?: string): string {
+  const normalizedMime = mime?.split(';', 1)[0].trim().toLowerCase();
+  const extension = normalizedMime === 'image/heic' ? '.heic'
+    : normalizedMime === 'image/heif' ? '.heif' : (normalizedMime && MIME_TO_EXT[normalizedMime]) || guessed;
+  return isNativeNamedImagePath(`image${extension}`) ? extension : '.png';
+}
+
+function buildRootImageFileName(baseName: string | undefined, extension: string, fallbackPrefix: string): string {
+  const fileName = buildNodeFileName(baseName, extension, fallbackPrefix);
+  // 保留设备名在 Windows 无法使用，也不能作为可移植项目路径。
+  return isNativeNamedImagePath(fileName) ? fileName : `_${fileName}`;
+}
+
+function buildInlineMediaFileName(url: string, mime: string | undefined, fallbackPrefix: string,
+  baseName?: string, namedRootImage?: boolean): string {
+  const extension = guessExtension(url, mime, fallbackPrefix);
+  if (namedRootImage) return buildRootImageFileName(baseName, namedRootImageExtension(extension, mime), fallbackPrefix);
+  return baseName && baseName.trim() ? buildNodeFileName(baseName, extension, fallbackPrefix)
+    : `${sanitizeFileName(fallbackPrefix)}-${Date.now()}${guessExtension('', mime, fallbackPrefix)}`;
+}
+
 /** Data URL / Blob URL 只是内存载体，不能进入项目、历史或对话持久化。 */
 export function isTransientMediaUrl(url: string | undefined): boolean {
   return Boolean(url && (/^data:/i.test(url) || /^blob:/i.test(url)));
 }
 
 export interface PersistedProjectMedia {
+  reused?: true;
   filePath?: string;
   assetUrl?: string;
   /** GIF/SVG 原件的实际逻辑画布尺寸，不以请求尺寸覆盖。 */
@@ -1049,13 +748,36 @@ async function readPersistedImageDimensions(path: string, options?: FileTransfer
   } finally { await file.close(); }
 }
 
-export type MediaPersistenceFailureKind = 'http' | 'timeout' | 'network' | 'path_access' | 'permission'
+const STORAGE_FAILURE_MESSAGES = {
+  storage_timeout: '保存目录响应超时，请检查硬盘连接后重试',
+  storage_unavailable: '保存目录不可用，请检查硬盘连接和目录权限',
+  storage_paused: '保存目录连续无响应，请在 30 秒后重试',
+  storage_busy: '保存目录检查繁忙，请稍后重试',
+  storage_write: '写入硬盘失败，请检查磁盘状态和保存目录',
+} as const;
+type StorageFailureKind = keyof typeof STORAGE_FAILURE_MESSAGES;
+const MEDIA_TIMEOUT = /timed?\s*out|timeout|超时/i;
+
+export type MediaPersistenceFailureKind = StorageFailureKind | 'http' | 'timeout' | 'network' | 'path_access' | 'permission'
   | 'disk_space' | 'missing_file' | 'invalid_media' | 'connection_changed' | 'missing_key' | 'unknown';
 
 interface MediaPersistenceFailure {
   kind: MediaPersistenceFailureKind;
   message: string;
   httpStatus?: number;
+}
+
+/** 只匹配存储探测、目录查询和本地写入的明确错误，避免把下载超时归到硬盘。 */
+function storageFailureKind(message: string): StorageFailureKind | undefined {
+  if (/^(?:自定义)?存储目录响应超时/.test(message)) return 'storage_timeout';
+  if (message.startsWith('目录连续无响应，已暂停探测')) return 'storage_paused';
+  if (message.startsWith('存储探测繁忙')) return 'storage_busy';
+  if (/^(?:自定义存储目录不可用|新项目素材目录不可用|原项目媒体目录不可用|项目存储目录尚未同步或不可用|无法核验目标目录|无法读取目标磁盘可用空间)/.test(message)) {
+    return 'storage_unavailable';
+  }
+  if (/^(?:写入目标文件失败|同步目标文件失败|创建临时文件失败|无法安全发布目标文件|写入素材失败)/.test(message)) {
+    return MEDIA_TIMEOUT.test(message) ? 'storage_timeout' : 'storage_write';
+  }
 }
 
 /** 原始异常只用于本次分类，不把路径、签名 URL 或响应正文传入节点和历史。 */
@@ -1087,13 +809,17 @@ function describeMediaPersistenceFailure(error: unknown): MediaPersistenceFailur
   if (httpStatus && Number(httpStatus) >= 400 && Number(httpStatus) <= 599) {
     return { kind: 'http', httpStatus: Number(httpStatus), message: `图片或媒体下载失败（HTTP ${httpStatus}）` };
   }
-  if (/timed?\s*out|timeout|超时/i.test(message)) {
+  // 目录探测和写盘也可能超时，不能触发下载切源或网络重试。
+  const storageKind = storageFailureKind(message);
+  const missingFile = /目录.*不存在|no such file|path not found|找不到指定|ENOENT|os error [23]\b/i.test(message);
+  if (storageKind && !missingFile) return { kind: storageKind, message: STORAGE_FAILURE_MESSAGES[storageKind] };
+  if (MEDIA_TIMEOUT.test(message)) {
     return { kind: 'timeout', message: '下载媒体失败，请检查网络或媒体链接是否已失效' };
   }
   if (/下载请求失败|媒体下载连接失败|读取下载数据失败|failed to fetch|network|connection (?:reset|closed|refused)|连接.*(?:失败|中断)|读取.*中断/i.test(message)) {
     return { kind: 'network', message: '下载媒体失败，请检查网络或媒体链接是否已失效' };
   }
-  if (/目录.*不存在|no such file|path not found|找不到指定|ENOENT|os error [23]\b/i.test(message)) {
+  if (missingFile) {
     return { kind: 'missing_file', message: '项目目录或源文件不存在，请检查文件保存位置' };
   }
   if (error instanceof MediaDataUrlTooLargeError || error instanceof MediaDataUrlTotalTooLargeError) {
@@ -1104,6 +830,25 @@ function describeMediaPersistenceFailure(error: unknown): MediaPersistenceFailur
 
 /** 只携带固定分类后的原因，供待恢复任务展示；不保留原生异常或 cause。 */
 export class MediaPersistenceError extends Error {
+  static readonly storageMessages = STORAGE_FAILURE_MESSAGES;
+
+  static isStorageFailureKind(value: unknown): value is StorageFailureKind {
+    return typeof value === 'string' && Object.hasOwn(STORAGE_FAILURE_MESSAGES, value);
+  }
+
+  /** 续取时只接收已分类错误或明确的原生存储、下载报错，避免混淆模型查询超时。 */
+  static fromError(error: unknown): MediaPersistenceError | undefined {
+    for (let depth = 0; depth < 8; depth++) {
+      if (error instanceof MediaPersistenceError) return error;
+      const message = typeof error === 'string' ? error : error instanceof Error ? error.message : '';
+      if (storageFailureKind(message) || /^(?:读取传输数据失败:\s*)?媒体下载(?:等待超时|连接失败)/.test(message)) {
+        return new MediaPersistenceError(message);
+      }
+      if (!(error instanceof Error)) return;
+      error = error.cause;
+    }
+  }
+
   readonly failureKind: MediaPersistenceFailureKind;
   readonly httpStatus?: number;
 
@@ -1145,16 +890,21 @@ export async function persistMediaUrlToProjectData(
       throw new DOMException('媒体保存已取消', 'AbortError');
     }
     // 仅保留固定分类后的原因，不携带原始路径、链接或凭据。
+    if (error instanceof MediaPersistenceError) throw error;
     throw new MediaPersistenceError(error);
   }
   if (!saved?.filePath || !saved.assetUrl) {
     throw new MediaPersistenceError('项目目录或本地媒体地址不可用');
   }
-  if (isLocalMediaUrl(url)) {
-    return { ...saved, ...dimensions, mediaUrl: saved.assetUrl, sourceUrl: saved.assetUrl };
+  const originalConnection = options?.mediaDownloadAccess?.origin;
+  const protectedVideo = fallbackPrefix === 'ai-video' && originalConnection && url.endsWith('/content')
+    && (await import('./ai/modelProtocolPoll')).isOfficialNativeVideoContentUrl(url, originalConnection);
+  const { usedAlternate, ...savedFile } = saved;
+  if (isLocalMediaUrl(url) || protectedVideo || usedAlternate) {
+    return { ...savedFile, ...dimensions, mediaUrl: saved.assetUrl, sourceUrl: saved.assetUrl };
   }
   return {
-    ...saved,
+    ...savedFile,
     ...dimensions,
     mediaUrl: saved.assetUrl,
     sourceUrl: url,
@@ -1172,16 +922,24 @@ export async function downloadUrlAndSave(
   fallbackPrefix: string,
   baseName?: string,
   options?: FileTransferOptions,
-): Promise<{ filePath: string; assetUrl: string } | null> {
+): Promise<(StoredMedia & { usedAlternate?: true }) | null> {
   if (!isTauriEnv()) return null;
   try {
     await options?.assertCurrent?.();
     throwIfMediaReadAborted(options?.signal);
+    if (options?.nativePublicationKey && !options.nativeResultStaging) {
+      const { publishNamedNativeMediaOnce } = await import('./ai/nativeMedia/nativeMediaLocalResult');
+      const filePath = await publishNamedNativeMediaOnce(projectId, options.nativePublicationKey, options, async (stage) => {
+        const staged = await downloadUrlAndSave(url, projectId, fallbackPrefix, baseName,
+          { ...options, throwOnError: true, nativeResultStaging: stage });
+        if (!staged?.filePath) throw new Error('本轮生成结果暂存失败');
+        return staged.filePath;
+      });
+      return { filePath, assetUrl: (await getConvertFileSrc())?.(filePath) ?? '', usedAlternate: true };
+    }
     if (isMediaDataUrl(url)) {
       const mime = /^data:([^;,]+)/i.exec(url)?.[1];
-      const fileName = baseName && baseName.trim()
-        ? buildNodeFileName(baseName, guessExtension(url, mime, fallbackPrefix), fallbackPrefix)
-        : `${sanitizeFileName(fallbackPrefix)}-${Date.now()}${guessExtension('', mime, fallbackPrefix)}`;
+      const fileName = buildInlineMediaFileName(url, mime, fallbackPrefix, baseName, options?.namedRootImage);
       return await saveDataUrlToProjectData(url, projectId, fileName, options);
     }
 
@@ -1190,9 +948,7 @@ export async function downloadUrlAndSave(
       if (!response.ok) throw new Error(`读取临时媒体失败：HTTP ${response.status}`);
       const mime = response.headers.get('content-type') || undefined;
       const kind = inferMediaDataUrlKind(mime ?? fallbackPrefix);
-      const fileName = baseName && baseName.trim()
-        ? buildNodeFileName(baseName, guessExtension(url, mime, fallbackPrefix), fallbackPrefix)
-        : `${sanitizeFileName(fallbackPrefix)}-${Date.now()}${guessExtension('', mime, fallbackPrefix)}`;
+      const fileName = buildInlineMediaFileName(url, mime, fallbackPrefix, baseName, options?.namedRootImage);
       const contentLength = Number(response.headers.get('content-length'));
       if (Number.isFinite(contentLength) && contentLength >= 0) {
         assertMediaDataUrlSize(contentLength, kind, fileName);
@@ -1201,20 +957,18 @@ export async function downloadUrlAndSave(
       throwIfMediaReadAborted(options?.signal);
       assertMediaDataUrlSize(bytes.byteLength, kind, fileName);
       if (options?.deduplicateByContent) {
-        const dataDir = await ensureProjectDataDir(projectId, { throwOnError: options.throwOnError });
+        const dataDir = await mediaWriteDirectory(projectId, options);
         if (!dataDir) return null;
         throwIfMediaReadAborted(options?.signal);
-        const destPath = await saveProjectBytes(dataDir, fileName, bytes, true, options?.signal, options.assertCurrent);
-        const convertFileSrc = await getConvertFileSrc();
-        return {
-          filePath: destPath,
-          assetUrl: convertFileSrc ? convertFileSrc(destPath) : '',
-        };
+        return await storeBytes(projectId, dataDir, fileName, bytes, options);
       }
       return await saveBinaryToProjectData(bytes, projectId, fileName, options);
     }
 
     const sourcePath = localMediaUrlToPath(url);
+    if (sourcePath && options?.reuseExistingProjectFile && !options.nativeResultStaging && getNativeProjectOwner(projectId)) {
+      return await copyFileToProjectData(sourcePath, projectId, options);
+    }
     if (!sourcePath && !isRemoteMediaUrl(url)) throw new Error('不支持的媒体地址');
     const downloadAccessService = !sourcePath && options?.mediaDownloadAccess
       ? await import('./ai/mediaDownloadAccess') : undefined;
@@ -1224,29 +978,55 @@ export async function downloadUrlAndSave(
     throwIfMediaReadAborted(options?.signal);
     // 本地 URL 还原为授权文件路径，保留原生流式复制的取消与进度。
     const sourceName = sourcePath?.replace(/\\/g, '/').split('/').pop();
-    const fileName = baseName && baseName.trim()
-      ? buildNodeFileName(baseName, guessExtension(sourceName ?? url, undefined, fallbackPrefix), fallbackPrefix)
-      : sourceName ? sanitizeFileName(sourceName) : extractFileNameFromUrl(url, fallbackPrefix);
-    const dataDir = await ensureProjectDataDir(projectId, { throwOnError: options?.throwOnError });
+    const guessedExtension = guessExtension(sourceName ?? url, undefined, fallbackPrefix);
+    const localImageExtension = options?.namedRootImage && sourceName ? /\.[^.]+$/.exec(sourceName)?.[0] : undefined;
+    const extension = options?.namedRootImage ? namedRootImageExtension(localImageExtension ?? guessedExtension)
+      : options?.namedRootVideo && !/^\.(?:mp4|webm|mov|mkv)$/i.test(guessedExtension) ? '.mp4' : guessedExtension;
+    const fileName = options?.namedRootImage ? buildRootImageFileName(baseName, extension, fallbackPrefix)
+      : baseName && baseName.trim() ? buildNodeFileName(baseName, extension, fallbackPrefix)
+        : sourceName ? sanitizeFileName(sourceName) : extractFileNameFromUrl(url, fallbackPrefix);
+    const dataDir = await mediaWriteDirectory(projectId, options);
     if (!dataDir) return null;
-    const generatedImage = /image|panorama/i.test(fallbackPrefix)
+    // Start with the built-in raster contracts. A signed CDN result still
+    // belongs to its bound provider, while unrelated AVIF imports stay unchanged.
+    const providerOrigin = options?.mediaDownloadAccess?.origin;
+    const builtInNamedImage = !sourcePath && options?.namedRootImage && fallbackPrefix === 'ai-image'
+      && (providerOrigin === new URL(APIMART_BASE_URL).origin || providerOrigin === new URL(CCCAPI_BASE_URL).origin);
+    const generatedImage = builtInNamedImage || /image|panorama/i.test(fallbackPrefix)
       && downloadAccessService?.requiresImageContainerValidation(options?.mediaDownloadAccess) === true;
+    const resolveImageExtension = generatedImage || options?.namedRootImage;
+    let usedAlternate = false;
     const result = await withDownloadDestinationLock(
       dataDir,
       // 真实格式可能不同于 URL：同一显示名的各图片后缀共用分配锁。
-      generatedImage ? fileName.replace(/\.[^.]+$/, '') : fileName,
+      resolveImageExtension ? fileName.replace(/\.[^.]+$/, '') : fileName,
       async () => {
         const destPath = await resolveUniqueDestPath(dataDir, fileName, true);
         const expectedMediaKind = generatedImage ? 'image' : fallbackPrefix.includes('video') ? 'video' : undefined;
         const downloaded = sourcePath
           ? await runNativeFileTransfer('copy_file_streamed', { sourcePath, destinationPath: destPath }, options)
-          : await downloadRemoteMediaToPath(remoteRequest, destPath, expectedMediaKind, options);
-        const actualExtension = generatedImage && downloaded.contentType ? MIME_TO_EXT[downloaded.contentType] : undefined;
+          : await downloadRemoteMediaToPath(remoteRequest, destPath, expectedMediaKind, options).catch(async (error: unknown) => {
+            const failure = describeMediaPersistenceFailure(error);
+            if (fallbackPrefix !== 'ai-video' || !options?.mediaDownloadAccess || options.signal?.aborted || isAbortError(error)
+              || !['http', 'network', 'timeout'].includes(failure.kind)) throw error;
+            const alternate = (await import('./ai/modelProtocolPoll')).getVideoDownloadAlternate(options.mediaDownloadAccess, url);
+            if (!alternate) throw error;
+            await options.assertCurrent?.();
+            throwIfMediaReadAborted(options.signal);
+            const result = await downloadRemoteMediaToPath({ url: alternate }, destPath, expectedMediaKind, options);
+            usedAlternate = true;
+            return result;
+          });
+        // 普通保存沿用既有下载合同，使用容器校验结果或服务端 MIME 修正已知图片扩展名。
+        const actualExtension = resolveImageExtension && downloaded.contentType
+          ? options?.namedRootImage ? namedRootImageExtension(extension, downloaded.contentType) : MIME_TO_EXT[downloaded.contentType]
+          : undefined;
         const currentExtension = /\.[^./\\]+$/.exec(downloaded.path)?.[0].toLowerCase();
         if (!actualExtension || currentExtension === actualExtension
           || (actualExtension === '.jpg' && currentExtension === '.jpeg')) return downloaded;
         throwIfMediaReadAborted(options?.signal);
-        const actualFileName = `${fileName.replace(/\.[^.]+$/, '')}${actualExtension}`;
+        const actualFileName = options?.namedRootImage ? buildRootImageFileName(baseName, actualExtension, fallbackPrefix)
+          : `${fileName.replace(/\.[^.]+$/, '')}${actualExtension}`;
         const actualPath = await resolveUniqueDestPath(dataDir, actualFileName, true);
         // 独占复制保留原字节；失败保留下载副本，不能 rename 覆盖另一个调用的文件。
         const published = await runNativeFileTransfer('copy_file_streamed', {
@@ -1259,7 +1039,7 @@ export async function downloadUrlAndSave(
     );
     notifyProjectDiskChanged();
     const toAssetUrl = await getConvertFileSrc();
-    return { filePath: result.path, assetUrl: toAssetUrl ? toAssetUrl(result.path) : '' };
+    return { filePath: result.path, assetUrl: toAssetUrl ? toAssetUrl(result.path) : '', ...(usedAlternate ? { usedAlternate: true as const } : {}) };
   } catch (err) {
     if (options?.throwOnError) throw err;
     console.warn('[fileService] downloadUrlAndSave failed:', err);
@@ -1267,9 +1047,28 @@ export async function downloadUrlAndSave(
   }
 }
 
+function mediaWriteDirectory(projectId: string, options?: Pick<FileTransferOptions, 'nativeResultStaging' | 'throwOnError'>) {
+  const staging = options?.nativeResultStaging;
+  if (!staging) return ensureProjectDataDir(projectId, { throwOnError: options?.throwOnError });
+  if (staging.projectId !== projectId) throw new Error('生成产物暂存归属已变化');
+  return staging.directory;
+}
+
+async function isRetainedNamedMedia(projectId: string, relativePath: string): Promise<boolean> {
+  const ownerId = getNativeProjectOwner(projectId);
+  const storage = isNativeNamedImagePath(relativePath) ? 'project-root-image-v1'
+    : isNativeNamedVideoPath(relativePath) ? 'project-root-video-v1' : undefined;
+  if (!ownerId || !storage) return false;
+  const { listNativeMediaTasks } = await import('./indexedDb/nativeMediaTaskRepository');
+  const tasks = await listNativeMediaTasks(ownerId);
+  const key = mediaFileAllocationKey(relativePath);
+  const matches = (file: NativeMediaLocalResult) => file.storage === storage && mediaFileAllocationKey(file.relativePath) === key;
+  return tasks.some((task) => (task.localResults ?? task.syncDownload?.saved ?? []).some(matches)
+    || task.apimartImageBatch?.tasks.some((original) => original.results?.some(matches)));
+}
+
 /**
- * 将项目数据目录内的文件重命名为与节点名一致（保留扩展名，冲突时加序号）。
- * 仅处理位于当前项目目录内的文件；外部引用文件、非 Tauri 环境、无变化时返回 null。
+ * 将项目数据目录内的普通文件重命名为与节点名一致；任务回执绑定的产物只修改节点标题。
  * @returns 新的 { filePath, assetUrl, fileName }，或 null
  */
 export async function renameProjectFileToLabel(
@@ -1277,15 +1076,16 @@ export async function renameProjectFileToLabel(
   newLabel: string,
   projectId: string,
 ): Promise<{ filePath: string; assetUrl: string; fileName: string } | null> {
-  if (!isTauriEnv() || !filePath) return null;
+  if (!isTauriEnv() || !filePath || isNativeProjectBindingFile(filePath)) return null;
   const projectDir = await getProjectDataDir(projectId);
   if (!projectDir) return null;
 
-  const normPath = stripVerbatimPrefix(filePath).replace(/\\/g, '/');
-  const normDir = projectDir.replace(/\\/g, '/').replace(/\/+$/, '');
-  // 只重命名项目目录内的文件，外部引用文件保持不动
-  if (!normPath.startsWith(`${normDir}/`)) return null;
+  const relativePath = getRelativeAssetPath(filePath, projectDir);
+  const native = Boolean(getNativeProjectOwner(projectId));
+  if (!relativePath || relativePath.split('/').some((part) => !part || part === '.' || part === '..')
+    || native && (isNativeProjectMediaContentPath(relativePath) || await isRetainedNamedMedia(projectId, relativePath))) return null;
 
+  const normPath = stripVerbatimPrefix(filePath).replace(/\\/g, '/');
   const oldName = normPath.split('/').pop() || '';
   const dotIndex = oldName.lastIndexOf('.');
   const ext = dotIndex > 0 ? oldName.slice(dotIndex) : '';
@@ -1295,12 +1095,13 @@ export async function renameProjectFileToLabel(
     baseLabel = baseLabel.slice(0, -ext.length);
   }
   const newName = buildNodeFileName(baseLabel, ext, 'file');
-  if (newName === oldName) return null; // 名称未变化
+  if (newName === oldName || isNativeProjectBindingFile(newName)) return null;
 
   try {
     // 就地改名：分组内的文件留在自己的子文件夹，否则会被搬回项目根目录
     const currentDir = normPath.slice(0, normPath.length - oldName.length - 1);
     const destPath = await resolveUniqueDestPath(currentDir, newName, true);
+    if (native && isNativeProjectMediaContentPath(getRelativeAssetPath(destPath, projectDir))) return null;
     await rename(filePath, destPath);
     notifyProjectDiskChanged();
     const convertFileSrc = await getConvertFileSrc();
@@ -1338,6 +1139,7 @@ export async function renameAssetFile(
     throw new Error('文件名无效，请勿使用路径、特殊字符、保留名称或过长名称');
   }
   const name = `${base}${extension}`;
+  if (isNativeProjectBindingFile(path) || isNativeProjectBindingFile(name)) throw new Error('项目归属标记由应用管理，不能改名');
   if (name === oldName) return { file };
   const newPath = `${path.slice(0, path.lastIndexOf('/') + 1)}${name}`;
   const lockKey = /^[a-z]:\//i.test(path) ? path.toLowerCase() : path;
@@ -1357,10 +1159,16 @@ export async function renameAssetFile(
       : source === 'global' ? await getGlobalFilesDir()
       : source === 'folder' ? roots.find((candidate) => getRelativeAssetPath(path, candidate) !== undefined) : undefined;
     const relativePath = root ? getRelativeAssetPath(newPath, root) : undefined;
-    if (!root || !relativePath || getRelativeAssetPath(path, root) === undefined) throw new Error('文件不在已登记的资产目录内');
+    const oldRelativePath = root ? getRelativeAssetPath(path, root) : undefined;
+    if (!root || !relativePath || oldRelativePath === undefined) throw new Error('文件不在已登记的资产目录内');
+    if (source === 'project' && ownerId && getNativeProjectOwner(ownerId)
+      && (isNativeProjectMediaContentPath(oldRelativePath) || isNativeProjectMediaContentPath(relativePath)
+         || await isRetainedNamedMedia(ownerId, oldRelativePath))) {
+      throw new Error('此文件由应用内部管理，需要保留原名；请先复制为普通素材再改名');
+    }
     // 内部 JSON 按固定路径和摘要引用，不能按普通素材的方式改名。
     if (file.category === 'text' && source === 'project'
-      && /^(?:(?:director\/previs|ai-apps)\/[a-f0-9]{64}|director\/scenes\/[^/]+\/(?:scene-r\d+|results\/manifest-r\d+)-[a-f0-9]{64})\.json$/i.test(getRelativeAssetPath(path, root)!)) {
+      && /^(?:(?:director\/previs|ai-apps)\/[a-f0-9]{64}|director\/scenes\/[^/]+\/(?:scene-r\d+|results\/manifest-r\d+)-[a-f0-9]{64})\.json$/i.test(oldRelativePath)) {
       throw new Error('此文件由应用内部管理，需要保留原名；请先复制为普通文本文件再改名');
     }
     const info = await lstat(path);
@@ -1416,138 +1224,6 @@ export async function listProjectFiles(projectId: string, options: AssetScanOpti
   return files;
 }
 
-export interface AgentTextFileSelection {
-  path: string;
-  fileName: string;
-  size: number;
-  extension: string;
-}
-
-const AGENT_TEXT_EXTENSIONS = [
-  'txt', 'md', 'markdown', 'json', 'csv', 'tsv', 'yaml', 'yml',
-  'xml', 'html', 'htm', 'css', 'js', 'jsx', 'ts', 'tsx', 'log',
-];
-
-/** 通过原生选择器选择 Agent 可读取的文本文件；路径只返回给授权服务，不进入模型。 */
-export async function selectAgentTextFiles(
-  title = '授权当前对话读取本地文件',
-  includeImages = false,
-): Promise<AgentTextFileSelection[]> {
-  if (!isTauriEnv()) throw new Error('本地文件授权仅在 Tauri 桌面环境可用');
-  const selected = await open({
-    multiple: true,
-    directory: false,
-    title,
-    filters: [{ name: includeImages ? '图片、文本与数据文件' : '文本与数据文件',
-      extensions: includeImages ? [...AGENT_TEXT_EXTENSIONS, 'png', 'jpg', 'jpeg', 'webp'] : AGENT_TEXT_EXTENSIONS }],
-  });
-  if (!selected) return [];
-  const paths = Array.isArray(selected) ? selected : [selected];
-  const files: AgentTextFileSelection[] = [];
-  for (const path of paths.slice(0, 10)) {
-    const fileName = path.split(/[/\\]/).pop() || '未命名文件';
-    const extension = fileName.split('.').pop()?.toLowerCase() || '';
-    if (!AGENT_TEXT_EXTENSIONS.includes(extension) && !(includeImages && /^(png|jpe?g|webp)$/.test(extension))) continue;
-    const metadata = await stat(path);
-    if (!metadata.isFile) continue;
-    files.push({ path, fileName, size: metadata.size, extension });
-  }
-  return files;
-}
-
-/** 只用于原生选择器返回的图片，读取前后都限制体积并检查真实图片头。 */
-export async function readAgentSelectedImage(path: string): Promise<{ bytes: Uint8Array; extension: string }> {
-  if (!isTauriEnv()) throw new Error('图片附件仅在 Tauri 桌面环境可用');
-  const metadata = await stat(path);
-  if (!metadata.isFile || metadata.size > 8 * 1024 * 1024) throw new Error('参考图必须是 8 MB 以内的图片文件');
-  const bytes = await tauriReadFile(path);
-  if (bytes.length > 8 * 1024 * 1024) throw new Error('参考图超过 8 MB');
-  const ascii = (offset: number, length: number) => String.fromCharCode(...bytes.subarray(offset, offset + length));
-  const extension = bytes[0] === 0x89 && ascii(1, 3) === 'PNG' ? 'png'
-    : bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff ? 'jpg'
-      : ascii(0, 4) === 'RIFF' && ascii(8, 4) === 'WEBP' ? 'webp' : undefined;
-  const { parseRasterImageDimensions } = await import('./rasterImageDimensions');
-  const dimensions = parseRasterImageDimensions(bytes);
-  if (!extension || !dimensions) throw new Error('请选择有效的 PNG、JPEG 或 WebP 图片');
-  if (dimensions.width * dimensions.height > 16_000_000) throw new Error('参考图超过 1600 万像素，请缩小后上传');
-  return { bytes, extension };
-}
-
-/** 读取已经由授权服务复核过的路径；严格限制字节数并使用 UTF-8 解码。 */
-export async function readAgentAuthorizedTextFile(
-  path: string,
-  maxBytes: number,
-  signal?: AbortSignal,
-): Promise<string> {
-  if (!isTauriEnv()) throw new Error('本地文件读取仅在 Tauri 桌面环境可用');
-  const checkAbort = () => { if (signal?.aborted) throw new DOMException('读取已取消', 'AbortError'); };
-  const tooLarge = () => new Error(`文件超过 ${Math.floor(maxBytes / 1024)} KB 读取限制`);
-  try {
-    checkAbort();
-    if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new Error('文件读取限制无效');
-    const metadata = await stat(path);
-    checkAbort();
-    if (!metadata.isFile) throw new Error('授权目标已不再是文件');
-    if (metadata.size > maxBytes) throw tooLarge();
-    const file = await fsOpen(path, { read: true });
-    let content: string;
-    try {
-      checkAbort();
-      const parts: Uint8Array[] = [];
-      let total = 0;
-      let ended = false;
-      while (!ended) {
-        // 最多多读一个字节识别增长；缓冲按实际分块增长，不按调用方上限预分配。
-        const part = new Uint8Array(Math.min(64 * 1024, maxBytes - total + 1));
-        let filled = 0;
-        while (filled < part.length) {
-          checkAbort();
-          const count = await file.read(part.subarray(filled));
-          checkAbort();
-          if (count === null || count === 0) { ended = true; break; }
-          if (!Number.isSafeInteger(count) || count < 0 || count > part.length - filled) {
-            throw new Error('授权文件返回了无效读取长度');
-          }
-          filled += count;
-          total += count;
-          if (total > maxBytes) throw tooLarge();
-        }
-        if (filled) parts.push(part.subarray(0, filled));
-      }
-      const bytes = parts.length === 1 ? parts[0] : new Uint8Array(total);
-      if (parts.length > 1) {
-        let offset = 0;
-        for (const part of parts) { bytes.set(part, offset); offset += part.length; }
-      }
-      try { content = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
-      catch { throw new Error('文件不是有效的 UTF-8 文本'); }
-    } finally { await file.close(); }
-    checkAbort();
-    return content;
-  } catch (error) {
-    checkAbort();
-    throw error;
-  }
-}
-
-/** 用户确认后通过原生保存对话框写入文本；返回值不包含绝对路径。 */
-export async function saveAgentTextOutput(
-  content: string,
-  suggestedName: string,
-  title = '保存 Agent 输出',
-): Promise<{ fileName: string } | null> {
-  if (!isTauriEnv()) throw new Error('本地文件写入仅在 Tauri 桌面环境可用');
-  const safeName = sanitizeFileName(suggestedName || 'agent-output.txt');
-  const destPath = await save({
-    defaultPath: safeName,
-    title,
-    filters: [{ name: '文本文件', extensions: ['txt', 'md', 'json', 'csv'] }],
-  });
-  if (!destPath) return null;
-  await writeFile(destPath, new TextEncoder().encode(content));
-  return { fileName: destPath.split(/[/\\]/).pop() || safeName };
-}
-
 // ============================================
 // Source node file upload (returns dataUrl + fileName)
 // ============================================
@@ -1566,8 +1242,8 @@ export async function uploadSourceFileToProject(
   accept?: string,
   projectId?: string | null,
   projectSubdirectory?: 'Library',
-  options: Pick<FileTransferOptions, 'assertCurrent'> = {},
-): Promise<UploadResult & { filePath?: string } | null> {
+  options: Pick<FileTransferOptions, 'assertCurrent' | 'staging'> & { validateFileName?: (name: string) => void } = {},
+): Promise<UploadResult & { filePath?: string; reused?: true } | null> {
   try {
     await options.assertCurrent?.();
     if (isTauriEnv()) {
@@ -1589,6 +1265,7 @@ export async function uploadSourceFileToProject(
       await options.assertCurrent?.();
 
       const fileName = filePath.split(/[\\/]/).pop() || 'file';
+      options.validateFileName?.(fileName);
       if (projectSubdirectory && !/\.(png|jpe?g|webp|gif|bmp)$/i.test(fileName)) {
         throw new Error('请选择支持的图片文件');
       }
@@ -1604,10 +1281,13 @@ export async function uploadSourceFileToProject(
 
       // If projectId is provided, copy to project data dir
       if (projectId && projectId !== 'default') {
-        const result = await copyFileToProjectData(filePath, projectId, { projectSubdirectory, redactErrors: Boolean(projectSubdirectory), assertCurrent: options.assertCurrent });
+        const result = await copyFileToProjectData(filePath, projectId, { projectSubdirectory,
+          redactErrors: Boolean(projectSubdirectory), assertCurrent: options.assertCurrent, staging: options.staging,
+          ...(getNativeProjectOwner(projectId) ? { reuseExistingProjectFile: true, deduplicateByContent: true } : {}) });
         await options.assertCurrent?.();
         if (result && (!projectSubdirectory || result.assetUrl)) {
-          return { dataUrl: result.assetUrl, fileName: result.fileName, fileSize, filePath: result.filePath };
+          return { dataUrl: result.assetUrl, fileName: result.fileName, fileSize, filePath: result.filePath,
+            ...(result.reused ? { reused: true } : {}) };
         }
       }
 
@@ -1631,6 +1311,7 @@ export async function uploadSourceFileToProject(
     // Browser fallback
     const file = await browserOpenFile(accept || '*/*');
     if (!file) return null;
+    options.validateFileName?.(file.name);
 
     const mimeKind = inferMediaDataUrlKind(file.type);
     const kind = mimeKind === 'other' ? inferMediaDataUrlKind(file.name) : mimeKind;
@@ -1662,6 +1343,7 @@ export async function uploadSourceFile(accept?: string): Promise<UploadResult | 
  */
 export function extractFilesFromNodeData(
   nodeData: Record<string, unknown>,
+  owner?: { projectId: string; nodeId: string },
 ): AssetFileEntry | null {
   const fileName = (nodeData.fileName as string) || '';
   const imgUrl = nodeData.imageUrl as string | undefined;
@@ -1679,7 +1361,8 @@ export function extractFilesFromNodeData(
   }
   if (!name && assetUrl) {
     if (assetUrl.startsWith('data:')) {
-      name = '';
+      const mime = /^data:([^;,]+)[;,]/i.exec(assetUrl.slice(0, 128))?.[1].toLowerCase();
+      name = `file${mime ? MIME_TO_EXT[mime] ?? '' : ''}`;
     } else {
       try {
         const u = new URL(assetUrl);
@@ -1694,8 +1377,10 @@ export function extractFilesFromNodeData(
 
   const category = getFileCategory(name);
 
-  // Use filePath as identifier if available, otherwise derive from name + node id
-  const entryPath = fp || `node://${name}`;
+  // 内嵌素材可能同名，归属节点在文件落盘前提供稳定身份。
+  const entryPath = fp || (owner?.nodeId
+    ? `node://${encodeURIComponent(owner.projectId)}/${encodeURIComponent(owner.nodeId)}`
+    : `node://${name}`);
 
   return {
     assetId: nodeData.assetId as string | undefined,

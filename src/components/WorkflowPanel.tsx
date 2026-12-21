@@ -5,19 +5,21 @@
 import { t, useT } from '../i18n';
 
 import { useState, useRef, useEffect, useCallback } from 'react';
+import { Image as ImageIcon, Music2, Star, Video } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useShallow } from 'zustand/react/shallow';
 import { useAppStore, generateId } from '../store/useAppStore';
 import type { WorkflowDefinition, WorkflowCategory, WorkflowIONode, WorkflowIONodeType } from '../types';
 import { extractComfyUIIONodes, openComfyUIWorkflowEditor } from '../services/comfyUIWindowService';
-import { comfyBaseUrlFor, DEFAULT_COMFY_URL } from '../services/comfyServers';
+import { comfyBaseUrlFor, DEFAULT_COMFY_URL } from '../services/comfyWorkflow/comfyServers';
 import PopupCloseButton from './shared/PopupCloseButton';
 import Select from './shared/Select';
 import RunningHubWorkflowImport from './runninghub/RunningHubWorkflowImport';
 import { workflowInputNodes } from '../services/runninghubWorkflowService';
-import { workflowPromptRoles } from '../services/comfyPromptRoles';
+import { workflowPromptRoles } from '../services/comfyWorkflow/comfyPromptRoles';
 import { readBinaryFile } from '../services/fileService';
 import { nativeDropClientPosition } from '../utils/nativeDropPosition';
+import { managerBackdropVariants, managerPanelVariants } from '../utils/motion';
 
 const CATEGORIES: { value: WorkflowCategory; label: string }[] = [
   { value: 'ai-text', label: '生成文本' },
@@ -79,6 +81,8 @@ const IONODE_ICONS: Record<WorkflowIONodeType, string> = {
   audio: '🎵',
 };
 
+const MEDIA_NODE_ICONS = { image: ImageIcon, video: Video, audio: Music2 };
+
 /** 输入/输出节点类型 → 中文名，用于默认节点提示 */
 const IONODE_LABELS: Record<WorkflowIONodeType, string> = {
   prompt: '文本',
@@ -90,27 +94,6 @@ const IONODE_LABELS: Record<WorkflowIONodeType, string> = {
 /* ============================================
    Framer-motion animation variants
    ============================================ */
-
-const backdropVariants = {
-  hidden: { opacity: 0 },
-  visible: { opacity: 1 },
-};
-
-const panelVariants = {
-  hidden: { opacity: 0, scale: 0.95, y: 20 },
-  visible: {
-    opacity: 1,
-    scale: 1,
-    y: 0,
-    transition: { type: 'spring' as const, stiffness: 350, damping: 30 },
-  },
-  exit: {
-    opacity: 0,
-    scale: 0.95,
-    y: 20,
-    transition: { duration: 0.15, ease: 'easeIn' as const },
-  },
-};
 
 const itemVariants = {
   hidden: { opacity: 0, y: 6 },
@@ -526,7 +509,7 @@ export default function WorkflowPanel() {
           <motion.div
             data-tauri-drag-region
             className="wf-panel-backdrop"
-            variants={backdropVariants}
+            variants={managerBackdropVariants}
             initial="hidden"
             animate="visible"
             exit="hidden"
@@ -538,7 +521,7 @@ export default function WorkflowPanel() {
             <motion.div
               ref={panelRef}
               className="wf-panel"
-              variants={panelVariants}
+              variants={managerPanelVariants}
               initial="hidden"
               animate="visible"
               exit="exit"
@@ -949,19 +932,28 @@ export default function WorkflowPanel() {
                                   const isDefault = wf.defaultNodes?.[n.type] === n.nodeId;
                                   const promptRole = n.type === 'prompt' ? promptRoles?.get(n.nodeId) ?? 'unknown' : undefined;
                                   const roleBadge = promptRole ? PROMPT_ROLE_BADGES[promptRole] : undefined;
+                                  const MediaIcon = n.type === 'prompt' ? null : MEDIA_NODE_ICONS[n.type];
                                   return (
                                     <button
                                       key={i}
                                       type="button"
                                       className={`wf-ionode-badge wf-ionode-${n.type}${isDefault ? ' is-default' : ''}`}
+                                      aria-pressed={isDefault}
                                       onClick={() => handleToggleDefaultNode(wf, n)}
                                       title={isDefault
                                         ? t('已是默认{type}节点，点击取消', { type: t(IONODE_LABELS[n.type]) })
                                         : t('设为默认{type}节点：提示词框里的{type}内容在没 @ 时自动注入这里', { type: t(IONODE_LABELS[n.type]) })}
                                     >
-                                      {roleBadge && <span className={`ui-badge ${roleBadge.className}`} title={t(roleBadge.hint)}>{t(roleBadge.label)}</span>}
-                                      {isDefault ? '★' : IONODE_ICONS[n.type]} {n.title}
-                                      <code>#{n.nodeId}</code>
+                                      {roleBadge && (
+                                        <span className={`ui-badge ${roleBadge.className}`} title={t(roleBadge.hint)}>
+                                          <i className="ui-badge__dot" aria-hidden="true" />
+                                          <span>{t(roleBadge.label)}</span>
+                                        </span>
+                                      )}
+                                      {MediaIcon && <MediaIcon className="wf-ionode-icon" size={13} aria-hidden="true" />}
+                                      <span className="wf-ionode-title" title={n.title}>{n.title}</span>
+                                      <code title={`#${n.nodeId}`}>#{n.nodeId}</code>
+                                      <Star className="wf-ionode-star" size={12} strokeWidth={1.75} fill={isDefault ? 'currentColor' : 'none'} aria-hidden="true" />
                                     </button>
                                   );
                                 })}

@@ -12,6 +12,10 @@ import { clearConversationFileGrants, listConversationFileGrants } from '../../.
 import { resolvePromptToChatContent, resolvePromptWithImageRefs } from '../../../src/services/ai/promptResolver';
 import { prepareAssistantVisualMessages } from '../../../src/services/chat/assistantVisualContext';
 import { GENERAL_ASSISTANT_SCOPE_ID } from '../../../src/services/chat/assistantScope';
+import * as core from '../../../src/services/fs/core';
+import * as nativeProjects from '../../../src/services/indexedDb/nativeProjectRepository';
+import { nativeChatImagePaths } from '../../../src/utils/chatImageReference';
+import type { ProjectModelTransferExchange } from '../../../src/types/projectModelTransfer';
 
 const fileName = 'chat-ref-11111111-1111-4111-8111-111111111111.png';
 const dataUrl = 'data:image/png;base64,QUJDRA==';
@@ -28,6 +32,28 @@ beforeEach(() => {
 afterEach(() => { vi.restoreAllMocks(); clearConversationFileGrants('chat-1'); });
 
 describe('chat image references', () => {
+  it('reports a missing asset image by name for chat and generation', async () => {
+    const read = vi.spyOn(files, 'readFileToDataUrl').mockResolvedValue(null);
+    const token = `@asset{${encodeURIComponent('/library/参考.png')}}`;
+    await expect(resolvePromptToChatContent(token)).rejects.toThrow('参考图引用已失效：参考.png');
+    await expect(resolvePromptWithImageRefs(token)).rejects.toThrow('参考图引用已失效：参考.png');
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it('uses the verified move for an old desktop prompt and preserves direct read errors', async () => {
+    vi.spyOn(core, 'isTauriEnv').mockReturnValue(true);
+    const read = vi.spyOn(files, 'readFileToDataUrl').mockResolvedValue(null);
+    const moves = await import('../../../src/services/fs/assetFileMove');
+    const recover = vi.spyOn(moves, 'readRelocatedAssetImage').mockResolvedValue(dataUrl);
+    const token = `@asset{${encodeURIComponent('/old/参考.png')}}`;
+    expect((await resolvePromptToChatContent(token)).content).toContainEqual({ type: 'image_url', image_url: { url: dataUrl } });
+    expect((await resolvePromptWithImageRefs(token)).imageUrls).toEqual([dataUrl]);
+    const limit = new Error('图片超过读取上限');
+    read.mockRejectedValueOnce(limit);
+    await expect(resolvePromptWithImageRefs(token)).rejects.toBe(limit);
+    expect(recover).toHaveBeenCalledTimes(2);
+  });
+
   it('stores general chat references in their own scope without opening or creating a project', async () => {
     useAppStore.setState((state) => ({ currentProjectId: null,
       conversations: state.conversations.map((conversation) => ({ ...conversation, projectId: GENERAL_ASSISTANT_SCOPE_ID })) }));
@@ -114,5 +140,27 @@ describe('chat image references', () => {
     await expect(readChatImageReference('project-1', fileName)).rejects.toThrow('不可用');
     const controller = new AbortController(); controller.abort();
     await expect(readChatImageReference('project-1', fileName, controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('uses the destination project binding for a copied chat image without rewriting the message', async () => {
+    const localRelativePath = `imports/archive-copy-root-0/${fileName}`;
+    const exchange = {
+      identities: [{ kind: 'storage-root', localId: 'primary-root', sourceId: 'logical-root' }],
+      fileBindings: [{ rootRef: 'logical-root', relativePath: fileName, localRelativePath }],
+    } as ProjectModelTransferExchange;
+    const bindings = nativeChatImagePaths('primary-root', exchange);
+    expect(bindings.get(fileName)).toBe(localRelativePath);
+    expect(nativeChatImagePaths('other-root', exchange)).toEqual(new Map());
+    expect(nativeChatImagePaths('primary-root', { ...exchange,
+      fileBindings: [{ ...exchange.fileBindings[0], localRelativePath: 'imports/copy-root-0/unrelated.png' }],
+    })).toEqual(new Map());
+    vi.spyOn(core, 'getNativeProjectOwner').mockReturnValue('copied-owner');
+    vi.spyOn(files, 'getProjectDataDir').mockResolvedValue('copied-root');
+    const readBindings = vi.spyOn(nativeProjects, 'readNativeProjectChatImagePaths').mockResolvedValue(bindings);
+    const read = vi.spyOn(files, 'readFileToDataUrl').mockResolvedValue(dataUrl);
+
+    expect(await readChatImageReference('copied-canvas', fileName)).toBe(dataUrl);
+    expect(readBindings).toHaveBeenCalledWith('copied-owner', { signal: undefined });
+    expect(read).toHaveBeenCalledWith(`copied-root/${localRelativePath}`, expect.objectContaining({ kind: 'image' }));
   });
 });

@@ -1,7 +1,7 @@
 /**
  * appearanceDefaults — 创建、复制并规范化内置与用户外观预设。
  */
-import type { AppearanceTheme, AppearanceMode, AppearanceButtonColors, AppearanceBackgroundImage, AppearanceCanvasPanels, AppearancePanelBackground } from '../../types';
+import type { AppearanceTheme, AppearanceMode, AppearanceButtonColors, AppearanceBackgroundImage, AppearanceCanvasPanels, AppearancePanelBackground, AppearanceWindowFrame } from '../../types';
 import { isEmbeddedThemeImage, isThemeImageReference } from '../fs/themeAssets';
 
 export const APPEARANCE_CANVAS_PANEL_IDS = ['projectBar', 'sidebar', 'drawingToolbar', 'viewportToolbar'] as const;
@@ -90,7 +90,7 @@ function completeTheme(
     name,
     builtin: true,
     mode,
-    ui: { ...ui, canvasPanels: { overrides: {} }, button: { ...ui.button, normal: { ...ui.button.normal }, primary: { ...ui.button.primary } } },
+    ui: { ...ui, liquidGlassEnabled: false, canvasPanels: { overrides: {} }, button: { ...ui.button, normal: { ...ui.button.normal }, primary: { ...ui.button.primary } } },
     canvas,
     // These values intentionally match the pre-appearance baseline node defaults.
     node: {
@@ -195,6 +195,27 @@ function normalizeButtonColors(input: unknown): AppearanceButtonColors {
   };
 }
 
+export const DEFAULT_FRAME_REFRACTION = 85;
+export const MAX_FRAME_REFRACTION = 140;
+
+export function normalizeWindowFrame(input: unknown): Partial<AppearanceWindowFrame> | undefined {
+  if (!isRecord(input)) return undefined;
+  const frame: Partial<AppearanceWindowFrame> = {};
+  if (input.material === 'frosted' || input.material === 'liquid') frame.material = input.material;
+  if (typeof input.color === 'string' && /^#[\da-f]{6}$/i.test(input.color)) frame.color = input.color;
+  if (input.refractionMode === 'direct' || input.refractionMode === 'refract') {
+    frame.refractionMode = input.refractionMode;
+  }
+  for (const [key, min, max] of [
+    ['opacity', 0, 1], ['blur', 0, 48], ['width', 1, 16], ['radius', 0, 32],
+    ['refractionStrength', 0, MAX_FRAME_REFRACTION],
+  ] as const) {
+    const value = input[key];
+    if (typeof value === 'number' && Number.isFinite(value)) frame[key] = Math.max(min, Math.min(max, value));
+  }
+  return Object.keys(frame).length ? frame : undefined;
+}
+
 function normalizeCanvasPanels(input: unknown, fallback: string): AppearanceCanvasPanels {
   const source = isRecord(input) ? input : {};
   const normalizeBackground = (value: unknown): AppearancePanelBackground | undefined => {
@@ -257,10 +278,12 @@ export function normalizeAppearanceTheme(input: unknown): AppearanceTheme {
       inputBackground: /^(?:auto|#|#?[\da-f]{1,8}|transparent|(?:rgb|hsl)a?\([\d\s.,%/+-]+\))$/i.test(inputBackground)
         ? inputBackground.toLowerCase() === 'auto' ? 'auto' : inputBackground : 'auto',
       surfaceImage: normalizeAppearanceBackgroundImage(ui.surfaceImage),
+      liquidGlassEnabled: ui.liquidGlassEnabled === true,
       glassOpacity: typeof ui.glassOpacity === 'number' && Number.isFinite(ui.glassOpacity)
         ? Math.max(0, Math.min(1, ui.glassOpacity)) : base.ui.glassOpacity,
       glassBlur: typeof ui.glassBlur === 'number' && Number.isFinite(ui.glassBlur)
         ? Math.max(0, Math.min(48, ui.glassBlur)) : base.ui.glassBlur,
+      windowFrame: normalizeWindowFrame(ui.windowFrame),
       canvasPanels: normalizeCanvasPanels(ui.canvasPanels, base.ui.surface),
       button: {
         radius: typeof button.radius === 'number' && Number.isFinite(button.radius)

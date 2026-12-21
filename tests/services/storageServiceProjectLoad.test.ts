@@ -3,6 +3,40 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { IDBFactory } from 'fake-indexeddb';
+import {
+  getLastActiveProjectId,
+  getAssetIndexById,
+  getAssetIndexByPath,
+  getProjectById,
+  putAssetIndex,
+  saveProjectToDb,
+  setLastActiveProjectId,
+} from '../../src/services/indexedDbService';
+import {
+  loadProjectData,
+  normalizeProjectMediaNodes,
+  restoreProjectRecord,
+  saveProject,
+  serializeProjectRecord,
+  type ProjectSaveData,
+} from '../../src/services/storageService';
+import type { Node } from '@xyflow/react';
+import type { BaseNodeData } from '../../src/types';
+import { nativeMediaInputMaterial } from '../../src/services/ai/nativeMedia/nativeMediaInput';
+import {
+  normalizeDramaAssetLibrary,
+  normalizeDramaVisualAsset,
+  syncDramaVisualAssetPrimary,
+  type DramaScene,
+} from '../../src/types/dramaAssets';
+import { captureExchangeSnapshot, materializeExchangeSnapshot } from '../../src/services/projectTransfer/projectExchangeDomain';
+import { resolveDramaAssetImageRef } from '../../src/services/dramaAssetPrompt';
+import type { ProjectExchangeIdentity, ProjectExchangeState } from '../../src/types/projectExchange';
+import type { AssetDirectoryScanResult } from '../../src/services/fs/assetLibrary';
+import { createEmptyStoryGraph } from '../../src/services/storyGraphService';
+import { mergeDramaExtractIntoLibrary, parseDramaExtractResponse } from '../../src/services/dramaAssetExtract';
+import { createNativeProject, readNativeProjectCapture, saveNativeProjectView } from '../../src/services/indexedDb/nativeProjectRepository';
+import { registerInlineMediaTests } from './storageServiceProjectLoad/inlineProjectMedia';
 
 const mocks = vi.hoisted(() => ({
   exists: vi.fn(async (_path: string) => true),
@@ -14,20 +48,22 @@ const mocks = vi.hoisted(() => ({
   writeFile: vi.fn(),
   mkdir: vi.fn(),
   stat: vi.fn(),
+  lstat: vi.fn(),
   readDir: vi.fn(),
   notifyProjectDiskChanged: vi.fn(),
   resolveUniqueDestPath: vi.fn(async (dir: string, name: string) => `${dir}/${name}`),
-  nativeSelection: vi.fn(), invoke: vi.fn(),
+  nativeSelection: vi.fn(), nativeEpisodeContent: vi.fn(), invoke: vi.fn(),
   copyFileToProjectData: vi.fn(async (_path: string, _projectId: string, _options?: object): Promise<{ filePath: string; assetUrl: string } | null> => null),
 }));
 
 vi.mock('@tauri-apps/api/core', async (original) => ({ ...await original<typeof import('@tauri-apps/api/core')>(), invoke: mocks.invoke }));
 vi.mock('../../src/services/indexedDb/nativeProjectRepository', async (original) => ({
   ...await original<typeof import('../../src/services/indexedDb/nativeProjectRepository')>(), readNativeProjectSelection: mocks.nativeSelection,
+  readNativeEpisodeContent: mocks.nativeEpisodeContent,
 }));
 
 vi.mock('@tauri-apps/plugin-fs', () => ({
-  exists: mocks.exists, mkdir: mocks.mkdir, writeFile: mocks.writeFile, stat: mocks.stat, readDir: mocks.readDir,
+  exists: mocks.exists, mkdir: mocks.mkdir, writeFile: mocks.writeFile, stat: mocks.stat, lstat: mocks.lstat, readDir: mocks.readDir,
 }));
 vi.mock('../../src/services/fs/core', () => ({
   isTauriEnv: () => true,
@@ -55,28 +91,6 @@ vi.mock('../../src/services/fs/assetIndex', async (original) => ({
   resolveIndexedAssetPath: mocks.resolveIndexedAssetPath,
   getRelativeAssetPath: (await original<typeof import('../../src/services/fs/assetIndex')>()).getRelativeAssetPath,
 }));
-
-import {
-  getLastActiveProjectId,
-  getAssetIndexById,
-  getAssetIndexByPath,
-  getProjectById,
-  putAssetIndex,
-  saveProjectToDb,
-  setLastActiveProjectId,
-} from '../../src/services/indexedDbService';
-import { loadProjectData, normalizeProjectMediaNodes, restoreProjectRecord, saveProject, serializeProjectRecord, type ProjectSaveData } from '../../src/services/storageService';
-import type { Node } from '@xyflow/react';
-import type { BaseNodeData } from '../../src/types';
-import { nativeMediaInputMaterial } from '../../src/services/nativeMediaInput';
-import { normalizeDramaAssetLibrary, normalizeDramaVisualAsset, syncDramaVisualAssetPrimary, type DramaScene } from '../../src/types/dramaAssets';
-import { captureExchangeSnapshot, materializeExchangeSnapshot } from '../../src/services/projectExchangeDomain';
-import { resolveDramaAssetImageRef } from '../../src/services/dramaAssetPrompt';
-import type { ProjectExchangeIdentity, ProjectExchangeState } from '../../src/types/projectExchange';
-import type { AssetDirectoryScanResult } from '../../src/services/fs/assetLibrary';
-import { createEmptyStoryGraph } from '../../src/services/storyGraphService';
-import { mergeDramaExtractIntoLibrary, parseDramaExtractResponse } from '../../src/services/dramaAssetExtract';
-import { createNativeProject, readNativeProjectCapture, saveNativeProjectView } from '../../src/services/indexedDb/nativeProjectRepository';
 
 function scanResult(overrides: Partial<AssetDirectoryScanResult> = {}): AssetDirectoryScanResult {
   return { files: [], folders: [], truncated: false, complete: true, failedDirectories: 0, failedFiles: 0, ...overrides };
@@ -110,6 +124,8 @@ describe('故事图正式资料的保存与加载', () => {
   });
 });
 
+export type ProjectLoadMocks = typeof mocks;
+
 describe('project loading tolerates asset recovery failures', () => {
   beforeEach(() => {
     mocks.getNativeProjectOwner.mockReturnValue(undefined);
@@ -122,8 +138,9 @@ describe('project loading tolerates asset recovery failures', () => {
     mocks.writeFile.mockResolvedValue(undefined);
     mocks.mkdir.mockResolvedValue(undefined);
     mocks.stat.mockReset();
+    mocks.lstat.mockReset();
     mocks.readDir.mockReset();
-    mocks.nativeSelection.mockReset(); mocks.invoke.mockReset();
+    mocks.nativeSelection.mockReset(); mocks.nativeEpisodeContent.mockReset(); mocks.invoke.mockReset();
     mocks.copyFileToProjectData.mockReset().mockResolvedValue(null);
   });
 
@@ -189,6 +206,54 @@ describe('project loading tolerates asset recovery failures', () => {
     }
   });
 
+  it.each([
+    { fileState: 'present', label: '图片存在时可保存并重开' },
+    { fileState: 'missing', label: '图片缺失时回滚整次保存' },
+    { fileState: 'removed', label: '图片在索引期间移除时回滚整次保存' },
+  ])('项目角色的图片索引不可用时，$label', async ({ fileState }) => {
+    const factory = new IDBFactory();
+    const initial = await createNativeProject({ name: '导入后的项目',
+      projectId: 'p2-11111111-1111-4111-8111-111111111111', canvasId: 'c2-22222222-2222-4222-8222-222222222222' }, { factory });
+    const canvas = initial.canvas!;
+    const previous = await readNativeProjectCapture(initial.project.id, { factory });
+    mocks.getNativeProjectOwner.mockReturnValue(initial.project.id);
+    mocks.getProjectDataDir.mockResolvedValue('C:/项目');
+    mocks.exists.mockResolvedValue(fileState === 'present');
+    if (fileState === 'removed') mocks.exists.mockResolvedValueOnce(true);
+    const relativePath = 'imports/package-root-0/参考图.png';
+    const filePath = `C:/项目/${relativePath}`;
+    const imageUrl = `http://asset.localhost/${encodeURIComponent(filePath)}`;
+    const characterId = 'new-character';
+    const library = normalizeDramaAssetLibrary({ characters: [{
+      id: characterId, kind: 'character', name: '角色/别名', identity: '角色身份', voiceNotes: '保留原有音色',
+      imageUrl, referenceImages: [{ id: 'ref', kind: 'primary', imageUrl, filePath, prompt: '保留图片提示词',
+        createdAt: 1, updatedAt: 1 }], createdAt: 1, updatedAt: 1,
+    }] });
+    const record: ProjectSaveData = { id: canvas.id, name: '导入后的项目', createdAt: 1, updatedAt: 2,
+      nodes: [], edges: [], groups: [], dramaAssets: library };
+    const draft = structuredClone(library);
+    const serialized = await serializeProjectRecord(record);
+    const save = saveNativeProjectView({ projectId: initial.project.id, expectedProjectEpoch: initial.project.epoch,
+      canvasId: canvas.id, episodeId: null, expectedCanvasEpoch: canvas.epoch,
+      expectedCanvasRevision: canvas.revision, document: { nodes: [], edges: [], groups: [] },
+      shared: { expectedRevisions: { assets: 0 }, patch: { dramaAssets: serialized.dramaAssets } } }, { factory });
+
+    if (fileState !== 'present') {
+      await expect(save).rejects.toThrow('non-portable-canvas-reference');
+      expect(await readNativeProjectCapture(initial.project.id, { factory })).toEqual(previous);
+    } else {
+      await expect(save).resolves.toBeDefined();
+      expect(mocks.identifyAsset).toHaveBeenCalled();
+      const stored = (await readNativeProjectCapture(initial.project.id, { factory }))!.aggregate.content.dramaAssets;
+      expect(stored?.characters[0]).toMatchObject({ id: characterId, name: '角色/别名', voiceNotes: '保留原有音色',
+        imageUrl: relativePath, referenceImages: [{ id: 'ref', relativePath, imageUrl: relativePath, prompt: '保留图片提示词' }] });
+      expect(stored?.characters[0].referenceImages?.[0]).not.toHaveProperty('filePath');
+      const reopened = await restoreProjectRecord({ ...record, dramaAssets: stored });
+      expect(reopened.dramaAssets?.characters[0].referenceImages?.[0]).toMatchObject({ relativePath, filePath });
+    }
+    expect(library).toEqual(draft);
+  });
+
   it('新结构将本地展示地址保存为相对素材引用并恢复同一画布的地址', async () => {
     mocks.getNativeProjectOwner.mockReturnValue('native-owner');
     const record: ProjectSaveData = { id: 'native-canvas', name: '画布', createdAt: 1, updatedAt: 2, edges: [],
@@ -214,7 +279,9 @@ describe('project loading tolerates asset recovery failures', () => {
 
     const persisted = await serializeProjectRecord(record);
 
-    expect(mocks.copyFileToProjectData).toHaveBeenCalledWith(source, record.id, { throwOnError: true, redactErrors: true });
+    expect(mocks.copyFileToProjectData).toHaveBeenCalledWith(source, record.id, {
+      throwOnError: true, redactErrors: true, reuseExistingProjectFile: true, deduplicateByContent: true,
+    });
     expect(persisted.nodes).toMatchObject([{ data: { assetId: 'asset-copied', relativePath: 'imports/copied.png', imageUrl: 'imports/copied.png' } }]);
     expect((persisted.nodes as Array<{ data: object }>)[0].data).not.toHaveProperty('filePath');
     expect(record.nodes).toMatchObject([{ data: { filePath: source } }]);
@@ -353,6 +420,66 @@ describe('project loading tolerates asset recovery failures', () => {
     if (failure === 'root') expect(mocks.invoke).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['E01-01｜台灯下.mp4', 'ai-video', 'videoUrl', 'nativeRootVideo'],
+    ['imports/package-root-0/E01-01｜台灯下.mp4', 'ai-video', 'videoUrl', 'nativeRootVideo'],
+    ['傻狍子.png', 'ai-image', 'imageUrl', 'nativeRootImage'],
+    ['imports/package-root-0/傻狍子.png', 'ai-image', 'imageUrl', 'nativeRootImage'],
+  ] as const)(
+    '重新打开 %s 时先核验绑定摘要，损坏文件不会按同名索引恢复', async (relativePath, type, mediaKey, proofKey) => {
+      const owner = 'p2-11111111-1111-4111-8111-111111111111', canvasId = 'c2-22222222-2222-4222-8222-222222222222';
+      const root = 'r2-11111111-1111-4111-8111-111111111111', bytes = 10, sha256 = 'a'.repeat(64);
+      mocks.getNativeProjectOwner.mockReturnValue(owner);
+      mocks.nativeSelection.mockResolvedValue({ project: { id: owner, storageRootRef: root, storageBindings: [{ rootRef: root }] },
+        canvas: { id: canvasId, storageRootRef: root } });
+      const project: ProjectSaveData = { id: canvasId, name: '原画布', createdAt: 1, updatedAt: 1, edges: [],
+        nodes: [{ id: 'result', type, data: { label: '镜头', type, status: 'success',
+          artifactId: 'native-media-44444444-4444-4444-8444-444444444444', relativePath, storageRootRef: root,
+          [mediaKey]: relativePath, [proofKey]: { bytes, sha256 } } }] };
+      mocks.invoke.mockResolvedValue([{ path: relativePath, bytes, sha256 }]);
+      expect((await restoreProjectRecord(project)).nodes).toMatchObject([{ data: {
+        filePath: `/project/data/${relativePath}`, [proofKey]: { bytes, sha256 },
+      } }]);
+      mocks.invoke.mockResolvedValue([{ path: relativePath, bytes, sha256: 'b'.repeat(64) }]);
+      expect((await restoreProjectRecord(project)).nodes).toMatchObject([{ data: {
+        relativePath, filePath: undefined, [mediaKey]: undefined, [proofKey]: { bytes, sha256 },
+      } }]);
+      expect(mocks.resolveIndexedAssetPath).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([false, true])('重新打开外部改名的根目录原图，重复摘要时保留旧引用（%s）', async (ambiguous) => {
+    const owner = 'p2-11111111-1111-4111-8111-111111111111', canvasId = 'c2-22222222-2222-4222-8222-222222222222';
+    const storageRootRef = 'r2-11111111-1111-4111-8111-111111111111';
+    const relativePath = '生成图像.png', renamed = '傻狍子.png', proof = { bytes: 10, sha256: 'a'.repeat(64) };
+    const names = ambiguous ? [renamed, '另一个候选.png'] : [renamed, '同字节数的另一张图.png'];
+    mocks.getNativeProjectOwner.mockReturnValue(owner);
+    mocks.nativeSelection.mockResolvedValue({ project: { id: owner, storageRootRef, storageBindings: [{ rootRef: storageRootRef }] },
+      canvas: { id: canvasId, storageRootRef } });
+    mocks.exists.mockImplementation(async (path) => !path.endsWith(relativePath));
+    mocks.readDir.mockResolvedValue([...names.map((name) => ({ name, isFile: true, isSymlink: false })),
+      { name: 'imports', isFile: false, isDirectory: true, isSymlink: false }]);
+    mocks.lstat.mockResolvedValue({ isFile: true, isSymlink: false, size: proof.bytes });
+    mocks.invoke.mockImplementation(async (_command: string, input: { selectedPaths: string[] }) => input.selectedPaths
+      .filter((path) => names.includes(path))
+      .map((path) => ({ path, bytes: proof.bytes, sha256: path === renamed || ambiguous ? proof.sha256 : 'b'.repeat(64) })));
+    const project: ProjectSaveData = { id: canvasId, name: '原画布', createdAt: 1, updatedAt: 1, edges: [],
+      nodes: [{ id: 'result', type: 'ai-image', data: { label: '生成图像', type: 'ai-image',
+        artifactId: 'native-media-44444444-4444-4444-8444-444444444444', relativePath, storageRootRef,
+        imageUrl: relativePath, output: relativePath, nativeRootImage: proof } }] };
+    const restored = await restoreProjectRecord(project);
+    if (ambiguous) {
+      expect(restored.nodes).toMatchObject([{ data: { relativePath, filePath: undefined, imageUrl: undefined } }]);
+    } else {
+      const url = `asset://localhost/project/data/${renamed}`;
+      expect(restored.nodes).toMatchObject([{ data: { relativePath: renamed, fileName: renamed, label: '傻狍子',
+        filePath: `/project/data/${renamed}`, imageUrl: url, output: url, nativeRootImage: proof } }]);
+      expect((await serializeProjectRecord(restored)).nodes).toMatchObject([{ data: { relativePath: renamed, imageUrl: renamed } }]);
+    }
+    expect(mocks.invoke).toHaveBeenCalledWith('inspect_project_archive_assets', { assetsDir: '/project/data', selectedPaths: names });
+    expect(mocks.scanDirectoryFiles).not.toHaveBeenCalled();
+  });
+
   it('新结构风格参考图仅用模型允许的字段持久化，并恢复可用文件', async () => {
     mocks.getNativeProjectOwner.mockReturnValue('native-owner');
     mocks.identifyAsset.mockResolvedValue({ assetId: 'style-asset', relativePath: 'style.png' });
@@ -365,6 +492,188 @@ describe('project loading tolerates asset recovery failures', () => {
     const restored = await restoreProjectRecord(persisted);
     expect(restored.settings?.visualStyle?.styleReference).toEqual({ filePath: '/project/data/style.png',
       imageUrl: 'asset://localhost/project/data/style.png', fileName: 'style.png', enabled: true });
+  });
+
+  it('项目源文件索引不可用时，重开的风格参考图仍可保存', async () => {
+    mocks.getNativeProjectOwner.mockReturnValue('native-owner');
+    const relativePath = 'imports/package-root-0/style.png';
+    const styleReference = { filePath: relativePath, imageUrl: relativePath, fileName: 'style.png', enabled: true };
+    const record: ProjectSaveData = { id: 'native-canvas', name: '导入的风格', createdAt: 1, updatedAt: 2,
+      edges: [], nodes: [], settings: { visualStyle: { styleReference } } };
+
+    const restored = await restoreProjectRecord(record);
+    expect(restored.settings?.visualStyle?.styleReference).toMatchObject({
+      filePath: '/project/data/' + relativePath, imageUrl: 'asset://localhost/project/data/' + relativePath,
+    });
+    const saved = await serializeProjectRecord(restored);
+    expect(saved.settings?.visualStyle?.styleReference).toEqual(styleReference);
+  });
+
+  it.each([true, false])('分集风格图按正文子根重开和保存（图片存在：%s）', async (available) => {
+    const owner = 'p2-11111111-1111-4111-8111-111111111111';
+    const canvasId = 'c2-22222222-2222-4222-8222-222222222222';
+    const primary = 'r2-11111111-1111-4111-8111-111111111111';
+    const child = 'r2-33333333-3333-4333-8333-333333333333';
+    const relativePath = 'imports/package-root/style.png';
+    const styleReference = { filePath: relativePath, imageUrl: relativePath, fileName: 'style.png', enabled: true };
+    const scopedPath = '/project/data/roots/' + child + '/' + relativePath;
+    const primaryPath = '/project/data/' + relativePath;
+    mocks.getNativeProjectOwner.mockReturnValue(owner);
+    mocks.nativeSelection.mockResolvedValue({ project: { id: owner, storageRootRef: primary,
+      storageBindings: [primary, child].map((rootRef) => ({ rootRef })) }, canvas: { id: canvasId, storageRootRef: primary },
+      episode: { id: 'episode', settingsPolicy: { mode: 'inherit', overrides: {
+        visualStyle: { styleReference: { op: 'set', value: styleReference } },
+      } } } });
+    mocks.nativeEpisodeContent.mockResolvedValue({ content: { storageRootRef: child } });
+    mocks.invoke.mockResolvedValue('/project/data/roots/' + child);
+    mocks.exists.mockImplementation(async (path) => path === primaryPath || (available && path === scopedPath));
+    const record: ProjectSaveData = { id: canvasId, name: '导入的分集风格', createdAt: 1, updatedAt: 2,
+      edges: [], nodes: [], settings: { visualStyle: { styleReference } } };
+
+    const restored = await restoreProjectRecord(record);
+    expect(restored.settings?.visualStyle?.styleReference).toMatchObject({
+      filePath: available ? scopedPath : relativePath, imageUrl: available ? 'asset://localhost' + scopedPath : undefined,
+    });
+    const saved = await serializeProjectRecord(restored);
+    expect(saved.settings?.visualStyle?.styleReference).toEqual({
+      ...styleReference, imageUrl: available ? relativePath : undefined,
+    });
+    expect(mocks.exists).not.toHaveBeenCalledWith(primaryPath);
+  });
+
+  it.each(['节点', '场景和道具'] as const)('项目源文件索引不可用时，重开的%s素材仍可落入原生仓储', async (kind) => {
+    const factory = new IDBFactory();
+    const initial = await createNativeProject({ name: '导入的素材', projectId: 'p2-11111111-1111-4111-8111-111111111111',
+      canvasId: 'c2-22222222-2222-4222-8222-222222222222' }, { factory });
+    const canvas = initial.canvas!;
+    mocks.getNativeProjectOwner.mockReturnValue(initial.project.id);
+    mocks.nativeSelection.mockResolvedValue({ project: initial.project, canvas });
+    const prefix = 'imports/package-root-0/';
+    const reference = (filename: string) => ({ relativePath: prefix + filename, url: prefix + filename });
+    const base = { name: '参考图资产', key: 'asset', summary: '', visualNotes: '', importance: 'supporting', confirmed: true,
+      source: 'manual', createdAt: 1, updatedAt: 1 };
+    const imageAsset = (id: string, kind: 'scene' | 'prop') => ({ ...base, id, kind, referenceImages: [{
+      id: id + '-reference', relativePath: prefix + id + '.png', imageUrl: prefix + id + '.png', createdAt: 1, updatedAt: 1,
+    }] });
+    const record: ProjectSaveData = { id: canvas.id, name: '导入的素材', createdAt: 1, updatedAt: 2, edges: [], groups: [],
+      nodes: kind === '节点' ? [{ id: 'image', type: 'ai-image', position: { x: 0, y: 0 }, data: {
+        type: 'ai-image', relativePath: prefix + 'image.png', imageUrl: prefix + 'image.png',
+        storyboardOverrides: [reference('override.png')],
+        shotlistRows: [{ id: 'shot-1', frame: { ...reference('shot.png'), kind: 'image' }, video: { ...reference('shot.mp4'), kind: 'video' } }],
+        videoReferences: [{ ...reference('video.png'), id: 'voice', kind: 'frame', role: 'reference' }],
+        runninghubOutputs: [{ ...reference('rh.png'), kind: 'image' }],
+        workflowApiOutputs: [{ ...reference('wf.png'), kind: 'image' }],
+      } }] : [],
+      dramaAssets: kind === '场景和道具' ? normalizeDramaAssetLibrary({ scenes: [imageAsset('scene', 'scene')],
+        props: [imageAsset('prop', 'prop')] }) : undefined };
+
+    const restored = await restoreProjectRecord(record);
+    const saved = await serializeProjectRecord(restored);
+    await saveNativeProjectView({ projectId: initial.project.id, expectedProjectEpoch: initial.project.epoch,
+      canvasId: canvas.id, episodeId: null, expectedCanvasEpoch: canvas.epoch, expectedCanvasRevision: canvas.revision,
+      document: { nodes: saved.nodes as unknown[], edges: [], groups: [] },
+      ...(kind === '场景和道具' ? { shared: { expectedRevisions: { assets: 0 }, patch: { dramaAssets: saved.dramaAssets } } } : {}),
+    }, { factory });
+
+    const captured = (await readNativeProjectCapture(initial.project.id, { factory }))!.aggregate;
+    if (kind === '节点') {
+      expect(captured.canvases[0].nodes).toMatchObject([{ data: { relativePath: prefix + 'image.png', imageUrl: prefix + 'image.png',
+        storyboardOverrides: [reference('override.png')],
+        shotlistRows: [{ frame: reference('shot.png'), video: reference('shot.mp4') }],
+        videoReferences: [reference('video.png')], runninghubOutputs: [reference('rh.png')], workflowApiOutputs: [reference('wf.png')],
+      } }]);
+    } else {
+      expect(captured.content.dramaAssets?.scenes[0]).toMatchObject({ relativePath: prefix + 'scene.png', imageUrl: prefix + 'scene.png' });
+      expect(captured.content.dramaAssets?.props[0]).toMatchObject({ relativePath: prefix + 'prop.png', imageUrl: prefix + 'prop.png' });
+    }
+    expect(JSON.stringify(captured)).not.toMatch(/asset:\/\/localhost|\/project\/data/);
+  });
+
+  it('导演截图已有相对引用，重开后部分缺图仍保留原槽位并允许保存', async () => {
+    mocks.getNativeProjectOwner.mockReturnValue('native-owner');
+    const paths = ['imports/package-root-0/shown.png', 'imports/package-root-0/missing.png'];
+    mocks.exists.mockImplementation(async (path) => path.endsWith('shown.png'));
+    const record: ProjectSaveData = { id: 'native-canvas', name: '导演截图', createdAt: 1, updatedAt: 2, edges: [],
+      nodes: [{ id: 'director', data: { type: 'ai-director', directorCaptureRelativePaths: paths, directorCaptureUrls: paths } }] };
+
+    const restored = await restoreProjectRecord(record);
+    expect(restored.nodes).toMatchObject([{ data: {
+      directorCaptureFilePaths: ['/project/data/' + paths[0], ''], directorCaptureUrls: ['asset://localhost/project/data/' + paths[0], ''],
+    } }]);
+    const saved = await serializeProjectRecord(restored);
+    expect(saved.nodes).toMatchObject([{ data: { directorCaptureRelativePaths: paths, directorCaptureUrls: paths } }]);
+    expect(JSON.stringify(saved.nodes)).not.toContain('/project/data/');
+  });
+
+  it('导演截图新加入的缺图没有持久引用时仍拒绝保存', async () => {
+    mocks.getNativeProjectOwner.mockReturnValue('native-owner');
+    mocks.exists.mockImplementation(async (path) => path.endsWith('shown.png'));
+    const record: ProjectSaveData = { id: 'native-canvas', name: '导演截图', createdAt: 1, updatedAt: 2, edges: [],
+      nodes: [{ id: 'director', data: { type: 'ai-director', directorCaptureRelativePaths: ['shown.png'],
+        directorCaptureFilePaths: ['/project/data/shown.png', '/project/data/missing.png'],
+        directorCaptureUrls: ['asset://localhost/project/data/shown.png', 'asset://localhost/project/data/missing.png'],
+      } }] };
+    const before = structuredClone(record);
+
+    await expect(serializeProjectRecord(record)).rejects.toThrow('导演台素材不属于当前项目');
+    expect(record).toEqual(before);
+  });
+
+  it('主画布接收已绑定子根内的本地媒体时保存原子根，无须再复制到主根', async () => {
+    const owner = 'p2-11111111-1111-4111-8111-111111111111';
+    const canvasId = 'c2-22222222-2222-4222-8222-222222222222';
+    const primary = 'r2-11111111-1111-4111-8111-111111111111';
+    const child = 'r2-33333333-3333-4333-8333-333333333333';
+    const relativePath = 'imports/package-root/shared-name.png';
+    const directory = '/project/data/roots/' + child;
+    const filePath = directory + '/' + relativePath;
+    mocks.getNativeProjectOwner.mockReturnValue(owner);
+    mocks.nativeSelection.mockResolvedValue({ project: { id: owner, storageRootRef: primary,
+      storageBindings: [primary, child].map((rootRef) => ({ rootRef })) }, canvas: { id: canvasId, storageRootRef: primary } });
+    mocks.invoke.mockResolvedValue(directory);
+    mocks.exists.mockImplementation(async (path) => path === filePath);
+    mocks.identifyAsset.mockResolvedValue({ assetId: 'asset-child', relativePath });
+    const saved = await serializeProjectRecord({ id: canvasId, name: '主画布', createdAt: 1, updatedAt: 2, edges: [],
+      nodes: [{ id: 'node', data: { type: 'ai-image', filePath, imageUrl: 'asset://localhost' + filePath } }] });
+    expect(mocks.copyFileToProjectData).not.toHaveBeenCalled();
+    expect(saved.nodes).toMatchObject([{ data: { relativePath, storageRootRef: child, imageUrl: relativePath } }]);
+  });
+
+  it.each([true, false])('导入的普通媒体按原生画布子根重开和保存（子根文件存在：%s）', async (available) => {
+    const owner = 'p2-11111111-1111-4111-8111-111111111111';
+    const canvasId = 'c2-22222222-2222-4222-8222-222222222222';
+    const primary = 'r2-11111111-1111-4111-8111-111111111111';
+    const child = 'r2-33333333-3333-4333-8333-333333333333';
+    const nested = 'r2-44444444-4444-4444-8444-444444444444';
+    const relativePath = 'imports/package-root/shared-name.png';
+    const decoyPath = '/project/data/' + relativePath;
+    const childPath = '/project/data/roots/' + child + '/' + relativePath;
+    const nestedPath = '/project/data/roots/' + nested + '/' + relativePath;
+    mocks.getNativeProjectOwner.mockReturnValue(owner);
+    mocks.nativeSelection.mockResolvedValue({ project: { id: owner, storageRootRef: primary,
+      storageBindings: [primary, child, nested].map((rootRef) => ({ rootRef })) }, canvas: { id: canvasId, storageRootRef: child } });
+    mocks.invoke.mockImplementation(async (command: string, { rootRef }: { rootRef: string }) => {
+      if (command !== 'resolve_native_project_media_subroot') throw new Error('unexpected native command');
+      return '/project/data/roots/' + rootRef;
+    });
+    mocks.exists.mockImplementation(async (path) => path === decoyPath || path === nestedPath || (available && path === childPath));
+    const record: ProjectSaveData = { id: canvasId, name: '导入的子根画布', createdAt: 1, updatedAt: 2, edges: [],
+      nodes: [{ id: 'node', data: { type: 'ai-image', relativePath, imageUrl: relativePath,
+        storyboardOverrides: [{ storageRootRef: nested, relativePath, url: relativePath }],
+      } }] };
+
+    const restored = await restoreProjectRecord(record);
+    expect(restored.nodes).toMatchObject([{ data: {
+      relativePath, imageUrl: available ? 'asset://localhost' + childPath : undefined,
+      storyboardOverrides: [{ storageRootRef: nested, relativePath, filePath: nestedPath, url: 'asset://localhost' + nestedPath }],
+    } }]);
+    expect((restored.nodes as Array<Node<BaseNodeData>>)[0].data.filePath).toBe(available ? childPath : undefined);
+    expect(mocks.exists).not.toHaveBeenCalledWith(decoyPath);
+
+    const saved = await serializeProjectRecord(restored);
+    expect(saved.nodes).toEqual(record.nodes);
+    expect(mocks.copyFileToProjectData).not.toHaveBeenCalled();
+    expect(mocks.exists).not.toHaveBeenCalledWith(decoyPath);
   });
 
   it('全局来源标记经重复归一化及 JSON 往返保留，明确改绑项目后不复活旧来源', () => {
@@ -716,6 +1025,33 @@ describe('project loading tolerates asset recovery failures', () => {
     const stored = await getProjectById(projectId) as { nodes: typeof restored };
     expect(stored.nodes[0].data.videoReferences[0].url).toBe(imageUrl);
     expect(stored.nodes[0].data.videoReferences[0]).not.toHaveProperty('assetId');
+  });
+
+  it('只保存画布时从共享库恢复旧视频引用，并跳过其他素材的文件检查', async () => {
+    mocks.getNativeProjectOwner.mockReturnValue('series');
+    const image = (id: string) => ({ id, kind: 'primary' as const, assetId: `asset-${id}`, relativePath: `${id}.png`,
+      imageUrl: `asset://localhost/project/data/${id}.png`, prompt: '', createdAt: 1, updatedAt: 2 });
+    const selected = image('selected');
+    const record: ProjectSaveData = {
+      id: 'canvas', parentId: 'series', name: '分集', createdAt: 1, updatedAt: 2, edges: [],
+      nodes: [{ id: 'video', data: { type: 'ai-video', videoReferences: [
+        { id: 'character:hero', kind: 'character', role: 'reference', url: selected.imageUrl },
+      ] } }],
+      dramaAssets: { version: 2, scenes: [], props: [], characters: [{
+        id: 'hero', kind: 'character', name: '主角', key: 'hero', identity: '', summary: '', visualNotes: '',
+        importance: 'main', confirmed: true, createdAt: 1, updatedAt: 2, source: 'manual',
+        primaryReferenceImageId: 'other', referenceImages: [selected, image('other')],
+      }] },
+    };
+
+    const saved = await serializeProjectRecord(record, { includeDramaAssets: false });
+
+    expect(saved.dramaAssets).toBeUndefined();
+    expect(saved.nodes).toMatchObject([{ data: { videoReferences: [
+      { assetId: selected.assetId, relativePath: selected.relativePath, url: selected.relativePath },
+    ] } }]);
+    expect(mocks.exists).toHaveBeenCalledExactlyOnceWith('/project/data/selected.png');
+    expect(mocks.identifyAsset).not.toHaveBeenCalled();
   });
 
   it('collapses character media file paths into asset ids when saving', async () => {
@@ -1093,7 +1429,7 @@ describe('project loading tolerates asset recovery failures', () => {
     expect(mocks.stat).toHaveBeenCalledExactlyOnceWith(currentPath);
     expect(mocks.identifyAsset).toHaveBeenCalledExactlyOnceWith(currentPath, {
       assetId: undefined, rootPath: directory, source: 'project', projectId, size: 10, mtimeMs: 20,
-    });
+    }, undefined);
     expect(mocks.readDir).toHaveBeenCalledExactlyOnceWith(directory);
     expect(mocks.exists).toHaveBeenCalledTimes(2);
     expect(await getAssetIndexByPath(oldPath)).toBeUndefined();
@@ -1164,380 +1500,165 @@ describe('project loading tolerates asset recovery failures', () => {
     }
   });
 
-  it('moves legacy inline generated media to a project file before saving', async () => {
-    mocks.exists.mockResolvedValueOnce(false).mockResolvedValue(true);
-    mocks.identifyAsset.mockImplementation(async (path: string) => ({
-      assetId: 'asset-generated',
-      relativePath: path.split('/').pop(),
-    }));
-    const projectId = `project-inline-${Date.now()}`;
-    const inline = 'data:image/png;base64,AQID';
-
-    await saveProject({
-      id: projectId,
-      name: 'Inline media migration',
-      createdAt: 1,
-      updatedAt: 2,
-      nodes: [{
-        id: 'image-node',
-        data: {
-          type: 'ai-image',
-          label: '自定义接口图片',
-          imageUrl: inline,
-          sourceUrl: inline,
-          thumbnailUrl: inline,
-          output: inline,
-        },
-      }],
-      edges: [],
-    });
-
-    const writtenPath = mocks.writeFile.mock.calls[0][0] as string;
-    expect(writtenPath).toMatch(/^\/project\/data\/embedded-image-[a-f0-9]{20}\.png$/);
-    expect(mocks.writeFile).toHaveBeenCalledWith(writtenPath, new Uint8Array([1, 2, 3]));
-    const record = await getProjectById(projectId) as { nodes: Array<{ data: Record<string, unknown> }> };
-    expect(record.nodes[0].data).toMatchObject({
-      assetId: 'asset-generated',
-      relativePath: writtenPath.split('/').pop(),
-      imageUrl: `asset://localhost${writtenPath}`,
-      sourceUrl: `asset://localhost${writtenPath}`,
-      thumbnailUrl: `asset://localhost${writtenPath}`,
-      output: `asset://localhost${writtenPath}`,
-    });
-    expect(record.nodes[0].data).not.toHaveProperty('filePath');
-    expect(JSON.stringify(record.nodes[0])).not.toContain('data:image');
-  });
-
-  it.each(['native', 'legacy'] as const)('marks %s inline-mask materialization for directory refresh without making a new autosave input', async (kind) => {
-    const sha256 = '039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81';
-    mocks.notifyProjectDiskChanged.mockClear();
-    mocks.getNativeProjectOwner.mockReturnValue(kind === 'native' ? 'native-owner' : undefined);
-    mocks.invoke.mockResolvedValue({ relativePath: `media/${sha256}.png`, sha256, bytes: 3, mimeType: 'image/png' });
-    mocks.exists.mockResolvedValue(false);
-    const record: ProjectSaveData = { id: 'mask-project', name: '遮罩物化', createdAt: 1, updatedAt: 2, edges: [],
-      nodes: [{ id: 'source', data: { type: 'ai-image', imageUrl: 'https://example.invalid/source.png', mattingMask: 'data:image/png;base64,AQID' } }] };
-    await serializeProjectRecord(record);
-    mocks.exists.mockResolvedValue(true);
-    await serializeProjectRecord(record);
-    expect(mocks.notifyProjectDiskChanged.mock.calls).toEqual(Array.from({ length: kind === 'native' ? 2 : 1 }, () => [
-      { source: 'save-materialization', projectId: record.id },
-    ]));
-    expect(record.nodes).toMatchObject([{ data: { mattingMask: 'data:image/png;base64,AQID' } }]);
-  });
-
-  it('新项目扩图垫图独立落盘并可保存重开，不替换结果媒体或增加素材节点', async () => {
+  it('新项目已有可移植 relativePath 即使缺盘或残留本机地址仍可剥离保存，且方舟 asset:// 引用不被误拒', async () => {
     const factory = new IDBFactory();
-    const initial = await createNativeProject({ name: '扩图垫图',
-      projectId: 'p2-11111111-1111-4111-8111-111111111111', canvasId: 'c2-22222222-2222-4222-8222-222222222222' }, { factory });
-    const sha256 = '039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81';
-    const relativePath = `media/${sha256}.png`;
+    const initial = await createNativeProject({
+      name: '导入后编辑项目',
+      projectId: 'p2-33333333-3333-4333-8333-333333333333',
+      canvasId: 'c2-44444444-4444-4444-8444-444444444444',
+    }, { factory });
+    const canvas = initial.canvas!;
     mocks.getNativeProjectOwner.mockReturnValue(initial.project.id);
-    mocks.nativeSelection.mockResolvedValue({ project: initial.project, canvas: initial.canvas });
-    mocks.invoke.mockResolvedValue({ relativePath, sha256, bytes: 3, mimeType: 'image/png' });
-    mocks.identifyAsset.mockImplementation(async (path: string) => ({ assetId: 'asset-outpaint',
-      relativePath: path.slice('/project/data/'.length) }));
-    const record: ProjectSaveData = { id: initial.canvas!.id, name: '扩图垫图', createdAt: 1, updatedAt: 2, edges: [], groups: [],
-      nodes: [{ id: 'result', type: 'ai-image', position: { x: 0, y: 0 }, data: { type: 'ai-image', role: 'generator',
-        assetId: 'asset-result', relativePath: 'result.png', imageUrl: 'asset://localhost/project/data/result.png',
-        outpaintInput: { url: 'data:image/png;base64,AQID', width: 1024, height: 768 } } }] };
-    const original = structuredClone(record);
-
-    const serialized = await serializeProjectRecord(record);
-    expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith('write_native_project_media', {
-      projectId: initial.project.id, mimeType: 'image/png', data: [1, 2, 3],
-    });
-    expect(serialized.nodes).toMatchObject([{ data: { imageUrl: 'result.png',
-      outpaintInput: { assetId: 'asset-outpaint', relativePath, url: relativePath,
-        storageRootRef: initial.project.storageRootRef, width: 1024, height: 768 } } }]);
-    expect(JSON.stringify(serialized.nodes)).not.toMatch(/data:image|asset:|\/project\/data/);
-    expect(record).toEqual(original);
-    await saveNativeProjectView({ projectId: initial.project.id, expectedProjectEpoch: initial.project.epoch,
-      canvasId: initial.canvas!.id, episodeId: null, expectedCanvasEpoch: initial.canvas!.epoch,
-      expectedCanvasRevision: initial.canvas!.revision,
-      document: { nodes: serialized.nodes as unknown[], edges: serialized.edges as unknown[], groups: (serialized.groups ?? []) as unknown[] } }, { factory });
-    const capture = await readNativeProjectCapture(initial.project.id, { factory });
-    const restored = await restoreProjectRecord({ ...serialized, nodes: capture!.aggregate.canvases[0].nodes });
-    expect(restored.nodes).toHaveLength(1);
-    expect(restored.nodes).toMatchObject([{ data: { imageUrl: 'asset://localhost/project/data/result.png',
-      outpaintInput: { assetId: 'asset-outpaint', relativePath,
-        url: `asset://localhost/project/data/${relativePath}`, width: 1024, height: 768 } } }]);
-    expect(mocks.writeFile).not.toHaveBeenCalled();
-
+    mocks.nativeSelection.mockResolvedValue({ project: initial.project, canvas });
+    mocks.getProjectDataDir.mockResolvedValue('C:/项目');
     mocks.exists.mockResolvedValue(false);
-    const missing = await restoreProjectRecord(serialized);
-    expect(missing.nodes).toMatchObject([{ data: { outpaintInput: { assetId: 'asset-outpaint', relativePath,
-      url: undefined, width: 1024, height: 768 } } }]);
-    expect((await serializeProjectRecord(missing)).nodes).toMatchObject([{ data: { outpaintInput: {
-      assetId: 'asset-outpaint', relativePath, url: undefined, width: 1024, height: 768,
-    } } }]);
-  });
 
-  it('新项目扩图垫图索引失败时拒绝保存本机路径，原输入保留', async () => {
-    mocks.getNativeProjectOwner.mockReturnValue('native-owner');
-    const rootRef = 'r2-11111111-1111-4111-8111-111111111111';
-    mocks.nativeSelection.mockResolvedValue({ project: { id: 'native-owner', storageRootRef: rootRef, storageBindings: [{ rootRef }] },
-      canvas: { id: 'native-canvas', storageRootRef: rootRef } });
-    const record: ProjectSaveData = { id: 'native-canvas', name: '扩图', createdAt: 1, updatedAt: 2, edges: [],
-      nodes: [{ id: 'result', data: { type: 'ai-image', outpaintInput: {
-        url: 'asset://localhost/project/data/padding.png', width: 1024, height: 768,
-      } } }] };
-    const original = structuredClone(record);
-    await expect(serializeProjectRecord(record)).rejects.toThrow('扩图垫图未能保存为项目素材');
-    expect(record).toEqual(original);
-  });
-
-  it('子根画布扩图新垫图绑定作品主根，已存在子根输入保持独立归属，异常根不回退', async () => {
-    const primary = 'r2-11111111-1111-4111-8111-111111111111', child = 'r2-33333333-3333-4333-8333-333333333333';
-    const unknown = 'r2-44444444-4444-4444-8444-444444444444';
-    const sha256 = '039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81';
-    mocks.getNativeProjectOwner.mockReturnValue('native-owner');
-    mocks.nativeSelection.mockResolvedValue({ project: { id: 'native-owner', storageRootRef: primary,
-      storageBindings: [{ rootRef: primary }, { rootRef: child }] }, canvas: { id: 'native-canvas', storageRootRef: child } });
-    mocks.invoke.mockImplementation(async (command: string) => command === 'resolve_native_project_media_subroot'
-      ? `/project/data/roots/${child}` : { relativePath: `media/${sha256}.png`, sha256, bytes: 3, mimeType: 'image/png' });
-    mocks.identifyAsset.mockImplementation(async (path: string, options: { rootPath: string }) => ({
-      assetId: 'asset-padding', relativePath: path.slice(options.rootPath.length + 1),
-    }));
-    const record = (outpaintInput: BaseNodeData['outpaintInput']): ProjectSaveData => ({ id: 'native-canvas', name: '子根画布',
-      createdAt: 1, updatedAt: 2, edges: [], nodes: [{ id: 'expanded', data: { type: 'ai-image', outpaintInput } }] });
-    const fresh = await serializeProjectRecord(record({ url: 'data:image/png;base64,AQID', width: 1024, height: 768 }));
-    expect(fresh.nodes).toMatchObject([{ data: { outpaintInput: { relativePath: `media/${sha256}.png`, storageRootRef: primary } } }]);
-    expect((await restoreProjectRecord(fresh)).nodes).toMatchObject([{ data: { outpaintInput: {
-      url: `asset://localhost/project/data/media/${sha256}.png`, storageRootRef: primary,
-    } } }]);
-
-    const existing = await serializeProjectRecord(record({ url: `asset://localhost/project/data/roots/${child}/padding.png`,
-      assetId: 'child-padding', relativePath: 'padding.png', storageRootRef: child, width: 1024, height: 768 }));
-    expect(existing.nodes).toMatchObject([{ data: { outpaintInput: { assetId: 'child-padding', url: 'padding.png', relativePath: 'padding.png', storageRootRef: child } } }]);
-    expect((await restoreProjectRecord(existing)).nodes).toMatchObject([{ data: { outpaintInput: {
-      url: `asset://localhost/project/data/roots/${child}/padding.png`, storageRootRef: child,
-    } } }]);
-    const invalid = record({ url: 'padding.png', relativePath: 'padding.png', storageRootRef: unknown, width: 1024, height: 768 });
-    await expect(serializeProjectRecord(invalid)).rejects.toThrow('根不属于该项目');
-    expect((await restoreProjectRecord(invalid)).nodes).toMatchObject([{ data: { outpaintInput: { url: undefined, storageRootRef: unknown } } }]);
-    expect(mocks.copyFileToProjectData).not.toHaveBeenCalled();
-    expect(mocks.writeFile).not.toHaveBeenCalled();
-  });
-
-  it('只有扩图垫图含临时媒体且无项目目录时仍拒绝落库', async () => {
-    mocks.getProjectDataDir.mockResolvedValue(null);
-    const id = `project-outpaint-no-directory-${Date.now()}`;
-    await expect(saveProject({ id, name: '扩图', createdAt: 1, updatedAt: 2, edges: [],
-      nodes: [{ id: 'result', data: { type: 'ai-image', outpaintInput: {
-        url: 'data:image/png;base64,AQID', width: 1024, height: 768,
-      } } }],
-    })).rejects.toThrow('没有项目目录');
-    expect(await getProjectById(id)).toBeUndefined();
-  });
-
-  it('creates the project directory before checking or writing inline media', async () => {
-    let directoryReady = false;
-    mocks.mkdir.mockImplementation(async () => {
-      await Promise.resolve();
-      directoryReady = true;
-    });
-    mocks.exists.mockImplementation(async () => {
-      if (!directoryReady) throw new Error('project directory is missing');
-      return false;
-    });
-    mocks.writeFile.mockImplementation(async () => {
-      if (!directoryReady) throw new Error('project directory is missing');
-    });
-    const projectId = `project-create-directory-${Date.now()}`;
-
-    await saveProject({
-      id: projectId, name: '新项目', createdAt: 1, updatedAt: 2,
-      nodes: [{ id: 'inline-node', data: { imageUrl: 'data:image/png;base64,AQID' } }],
-      edges: [],
-    });
-
-    expect(mocks.mkdir).toHaveBeenCalledExactlyOnceWith('/project/data', { recursive: true });
-    expect(mocks.writeFile).toHaveBeenCalledTimes(1);
-    expect(await getProjectById(projectId)).toBeDefined();
-  });
-
-  it.each(['mkdir', 'exists'] as const)('preserves the saved project when %s rejects access', async (operation) => {
-    const projectId = `project-access-denied-${operation}-${Date.now()}`;
-    const original = {
-      id: projectId, name: '已保存项目', createdAt: 1, updatedAt: 2,
-      nodes: [], edges: [],
-    };
-    await saveProjectToDb(original);
-    const denied = new Error('forbidden path');
-    mocks[operation].mockRejectedValue(denied);
-
-    await expect(saveProject({
-      ...original, updatedAt: 3,
-      nodes: [{ id: 'inline-node', data: { imageUrl: 'data:image/png;base64,AQID' } }],
-    })).rejects.toBe(denied);
-
-    expect(mocks.writeFile).not.toHaveBeenCalled();
-    expect(await getProjectById(projectId)).toMatchObject(original);
-  });
-
-  it('automatically migrates inline media when an existing project is loaded', async () => {
-    mocks.exists.mockResolvedValueOnce(false).mockResolvedValue(true);
-    mocks.identifyAsset.mockImplementation(async (path: string) => ({
-      assetId: 'asset-loaded',
-      relativePath: path.split('/').pop(),
-    }));
-    const projectId = `project-inline-load-${Date.now()}`;
-    const inline = 'data:video/mp4;base64,AQID';
-    await saveProjectToDb({
-      id: projectId,
-      name: 'Legacy inline video',
+    const record: ProjectSaveData = {
+      id: canvas.id,
+      name: '导入后编辑项目',
       createdAt: 1,
       updatedAt: 2,
       nodes: [{
-        id: 'video-node',
+        id: 'n-imported',
+        type: 'ai-video',
+        position: { x: 0, y: 0 },
         data: {
           type: 'ai-video',
-          label: '旧生成视频',
-          videoUrl: inline,
-          sourceUrl: inline,
-          output: inline,
+          relativePath: 'imports/op-root-0/clip.mp4',
+          filePath: 'D:/sender/clip.mp4',
+          videoUrl: 'http://asset.localhost/D%3A%2Fsender%2Fclip.mp4',
+          thumbnailUrl: 'file:///D:/sender/thumb.png',
+          videoReferences: [{
+            id: 'vref-1',
+            kind: 'volcengine-asset',
+            provider: 'volcengine',
+            assetId: 'asset-volc-001',
+            url: 'asset://asset-volc-001',
+            name: '方舟角色',
+          }],
         },
       }],
       edges: [],
-    });
+      groups: [],
+      dramaAssets: normalizeDramaAssetLibrary({
+        characters: [{
+          id: 'char-1',
+          kind: 'character',
+          name: '导入角色',
+          relativePath: 'imports/op-root-0/char.png',
+          filePath: 'D:/sender/char.png',
+          imageUrl: 'http://asset.localhost/D%3A%2Fsender%2Fchar.png',
+          referenceImages: [{
+            id: 'ref-1',
+            kind: 'primary',
+            relativePath: 'imports/op-root-0/char.png',
+            filePath: 'D:/sender/char.png',
+            imageUrl: 'http://asset.localhost/D%3A%2Fsender%2Fchar.png',
+            createdAt: 1,
+            updatedAt: 1,
+          }],
+          createdAt: 1,
+          updatedAt: 1,
+        }],
+      }),
+    };
 
-    const loaded = await loadProjectData(projectId);
-    const stored = await getProjectById(projectId) as { nodes: Array<{ data: Record<string, unknown> }> };
+    const serialized = await serializeProjectRecord(record);
+    await expect(saveNativeProjectView({
+      projectId: initial.project.id,
+      expectedProjectEpoch: initial.project.epoch,
+      canvasId: canvas.id,
+      episodeId: null,
+      expectedCanvasEpoch: canvas.epoch,
+      expectedCanvasRevision: canvas.revision,
+      document: {
+        nodes: serialized.nodes as unknown[],
+        edges: serialized.edges as unknown[],
+        groups: (serialized.groups ?? []) as unknown[],
+      },
+      shared: { expectedRevisions: { assets: 0 }, patch: { dramaAssets: serialized.dramaAssets } },
+    }, { factory })).resolves.toBeDefined();
 
-    const writtenPath = mocks.writeFile.mock.calls[0][0] as string;
-    expect(writtenPath).toMatch(/^\/project\/data\/embedded-video-[a-f0-9]{20}\.mp4$/);
-    expect(mocks.writeFile).toHaveBeenCalledWith(writtenPath, new Uint8Array([1, 2, 3]));
-    expect((loaded?.nodes as Array<{ data: Record<string, unknown> }>)[0].data).toMatchObject({
-      filePath: writtenPath,
-      videoUrl: `asset://localhost${writtenPath}`,
-      sourceUrl: `asset://localhost${writtenPath}`,
-      output: `asset://localhost${writtenPath}`,
-    });
-    expect(JSON.stringify(stored.nodes[0])).not.toContain('data:video');
+    const saved = (await readNativeProjectCapture(initial.project.id, { factory }))!;
+    const savedNode = saved.aggregate.canvases[0].nodes[0] as { data: Record<string, unknown> };
+    expect(savedNode.data.relativePath).toBe('imports/op-root-0/clip.mp4');
+    expect(savedNode.data.filePath).toBeUndefined();
+    expect(savedNode.data.videoUrl).toBe('imports/op-root-0/clip.mp4');
+    expect(savedNode.data.thumbnailUrl).toBeUndefined();
+    expect(savedNode.data.videoReferences).toMatchObject([{ kind: 'volcengine-asset', url: 'asset://asset-volc-001' }]);
+    const savedChar = saved.aggregate.content.dramaAssets?.characters[0];
+    expect(savedChar?.relativePath).toBe('imports/op-root-0/char.png');
+    expect(savedChar).not.toHaveProperty('filePath');
+    expect(savedChar?.referenceImages?.[0].filePath).toBeUndefined();
   });
 
-  it('migrates every explicit nested media field and reuses content-addressed files', async () => {
-    const existingPaths = new Set<string>();
-    mocks.exists.mockImplementation(async (path: string) => existingPaths.has(path));
-    mocks.writeFile.mockImplementation(async (path: string) => {
-      existingPaths.add(path);
-    });
-    mocks.identifyAsset.mockImplementation(async (path: string) => ({
-      assetId: `asset-${path.split('/').pop()}`,
-      relativePath: path.split('/').pop(),
-    }));
-    const projectId = `project-nested-inline-${Date.now()}`;
-    const first = 'data:image/png;base64,AQID';
-    const second = 'data:image/png;base64,BAUG';
-    const video = 'data:video/mp4;base64,BwgJ';
-    const project = {
-      id: projectId,
-      name: 'Nested inline media',
+  it('新项目节点遮罩与标注使用独立可移植相对路径往返，并在清空后不再复活', async () => {
+    mocks.getNativeProjectOwner.mockReturnValue('native-owner');
+    mocks.getProjectDataDir.mockResolvedValue('/project/data');
+    mocks.exists.mockResolvedValue(true);
+
+    const record: ProjectSaveData = {
+      id: 'native-canvas',
+      name: '遮罩标注往返',
       createdAt: 1,
       updatedAt: 2,
+      edges: [],
       nodes: [{
-        id: 'nested-node',
+        id: 'n-overlay',
+        type: 'ai-image',
         data: {
           type: 'ai-image',
-          imageUrl: first,
-          filePath: '/project/data/missing.png',
-          mattingMask: first,
-          annotation: second,
-          outpaintInput: { url: second, width: 1024, height: 768 },
-          storyboardOverrides: [{ url: first }],
-          shotlistRows: [{
-            id: 'shot-1',
-            shotNo: '1',
-            frame: { nodeId: 'source-1', kind: 'image', url: second },
-            video: { nodeId: 'video-source', kind: 'video', url: video },
-          }],
-          videoReferences: [{
-            id: 'reference-1',
-            url: first,
-            kind: 'frame',
-            role: 'reference',
-          }],
-          directorCaptureUrls: [second],
+          relativePath: 'media/base.png',
+          filePath: '/project/data/media/base.png',
+          imageUrl: 'asset://localhost/project/data/media/base.png',
+          mattingMaskRelativePath: 'media/mask.png',
+          mattingMask: 'asset://localhost/project/data/media/mask.png',
+          annotationRelativePath: 'media/anno.png',
+          annotation: 'asset://localhost/project/data/media/anno.png',
         },
       }],
-      edges: [],
-      settings: {
-        visualStyle: {
-          styleReference: { imageUrl: first, fileName: 'style.png' },
-        },
-      },
-    } as Parameters<typeof saveProject>[0];
-
-    await saveProject(project);
-    await saveProject(project);
-
-    expect(mocks.writeFile).toHaveBeenCalledTimes(3);
-    const record = await getProjectById(projectId) as unknown as {
-      nodes: Array<{ data: {
-        filePath?: string;
-        storyboardOverrides: Array<Record<string, unknown>>;
-        outpaintInput: Record<string, unknown>;
-        shotlistRows: Array<{ frame: Record<string, unknown>; video: Record<string, unknown> }>;
-        videoReferences: Array<{ url: string }>;
-        directorCaptureUrls: string[];
-      } }>;
-      settings: { visualStyle: { styleReference: Record<string, unknown> } };
     };
-    expect(JSON.stringify(record)).not.toContain('data:image');
-    expect(JSON.stringify(record)).not.toContain('data:video');
-    expect(record.nodes[0].data.filePath).not.toBe('/project/data/missing.png');
-    expect(record.nodes[0].data.outpaintInput).toMatchObject({ assetId: expect.any(String),
-      relativePath: expect.stringMatching(/^embedded-image-/),
-      url: expect.stringMatching(/^asset:\/\/localhost\/project\/data\/embedded-image-/), width: 1024, height: 768 });
-    expect(record.nodes[0].data.storyboardOverrides[0]).toEqual(expect.objectContaining({
-      assetId: expect.any(String),
-      relativePath: expect.stringMatching(/^embedded-image-/),
-      url: expect.stringMatching(/^asset:\/\/localhost\/project\/data\/embedded-image-/),
-    }));
-    expect(record.nodes[0].data.shotlistRows[0].frame).toEqual(expect.objectContaining({
-      assetId: expect.any(String),
-      relativePath: expect.stringMatching(/^embedded-image-/),
-    }));
-    expect(record.nodes[0].data.shotlistRows[0].video).toMatchObject({
-      nodeId: 'video-source', kind: 'video', assetId: expect.any(String),
-      relativePath: expect.stringMatching(/^embedded-video-/),
+
+    const serialized = await serializeProjectRecord(record);
+    const savedData = (serialized.nodes as Array<{ data: Record<string, unknown> }>)[0].data;
+    expect(savedData).toMatchObject({
+      relativePath: 'media/base.png',
+      mattingMaskRelativePath: 'media/mask.png',
+      mattingMask: 'media/mask.png',
+      annotationRelativePath: 'media/anno.png',
+      annotation: 'media/anno.png',
     });
-    expect(record.nodes[0].data.shotlistRows[0].video).not.toHaveProperty('filePath');
-    expect(record.nodes[0].data.videoReferences[0].url)
-      .toMatch(/^asset:\/\/localhost\/project\/data\/embedded-image-/);
-    expect(record.nodes[0].data.directorCaptureUrls[0])
-      .toMatch(/^asset:\/\/localhost\/project\/data\/embedded-image-/);
-    expect(record.settings.visualStyle.styleReference).toEqual(expect.objectContaining({
-      assetId: expect.any(String),
-      relativePath: expect.stringMatching(/^embedded-image-/),
-    }));
+
+    const restored = await restoreProjectRecord(serialized);
+    const restoredData = (restored.nodes as Array<{ data: Record<string, unknown> }>)[0].data;
+    expect(restoredData).toMatchObject({
+      mattingMaskRelativePath: 'media/mask.png',
+      mattingMask: 'asset://localhost/project/data/media/mask.png',
+      annotationRelativePath: 'media/anno.png',
+      annotation: 'asset://localhost/project/data/media/anno.png',
+    });
+
+    // 清空遮罩和标注后再次保存，应同步清除独立路径字段，重开后不复活。
+    const clearedRecord: ProjectSaveData = {
+      ...restored,
+      nodes: [{
+        ...(restored.nodes as Array<Record<string, unknown>>)[0],
+        data: {
+          ...restoredData,
+          mattingMask: undefined,
+          annotation: undefined,
+        },
+      }],
+    };
+    const clearedSerialized = await serializeProjectRecord(clearedRecord);
+    const clearedData = (clearedSerialized.nodes as Array<{ data: Record<string, unknown> }>)[0].data;
+    expect(clearedData.mattingMask).toBeUndefined();
+    expect(clearedData.mattingMaskRelativePath).toBeUndefined();
+    expect(clearedData.annotation).toBeUndefined();
+    expect(clearedData.annotationRelativePath).toBeUndefined();
   });
 
-  it('refuses to persist inline media when no project directory is available', async () => {
-    mocks.getProjectDataDir.mockResolvedValue(null);
-    const projectId = `project-no-directory-${Date.now()}`;
-
-    await expect(saveProject({
-      id: projectId,
-      name: 'No directory',
-      createdAt: 1,
-      updatedAt: 2,
-      nodes: [{ id: 'inline-node', data: { imageUrl: 'data:image/png;base64,AQID' } }],
-      edges: [],
-    })).rejects.toThrow('没有项目目录');
-    await expect(getProjectById(projectId)).resolves.toBeUndefined();
-  });
-
-  it('只有成片快照含临时媒体且无项目目录时拒绝保存', async () => {
-    mocks.getProjectDataDir.mockResolvedValue(null);
-    const projectId = `project-shot-video-no-directory-${Date.now()}`;
-    await expect(saveProject({ id: projectId, name: '临时成片', createdAt: 1, updatedAt: 2, edges: [],
-      nodes: [{ id: 'sheet', data: { type: 'ai-shotlist', shotlistRows: [{ id: 'shot-1', shotNo: '1',
-        video: { nodeId: 'source', kind: 'video', url: 'data:video/mp4;base64,BwgJ' },
-      }] } }],
-    })).rejects.toThrow('没有项目目录');
-    await expect(getProjectById(projectId)).resolves.toBeUndefined();
-  });
+  registerInlineMediaTests(mocks);
 
   it('persists the last successfully opened project in metadata', async () => {
     const projectId = `project-active-${Date.now()}`;

@@ -40,13 +40,42 @@ beforeEach(() => {
   mocks.upload.mockReset().mockImplementation(async (target, source, mediaKind) => ({ filename: 'rh/reference', url: uploadedUrl(source, mediaKind, target.baseUrl) }));
   mocks.persist.mockReset().mockImplementation(async (url: string) => ({ filePath: `project/${url.split('/').pop()}`, mediaUrl: `asset://localhost/${url.split('/').pop()}`, sourceUrl: url }));
   mocks.fetch.mockReset().mockImplementation(async (url: string, init: RequestInit) => {
-    if (url.endsWith('/query')) return json({ taskId, status: state, results: [{ url: `https://cdn.test/${JSON.parse(String(init.body)).taskId}.${{ image: 'png', video: 'mp4', audio: 'wav' }[kind]}` }] });
+    if (url.endsWith('/query')) {
+      const queriedId = JSON.parse(String(init.body)).taskId;
+      return json({ taskId: queriedId, status: state, results: [{ url: `https://cdn.test/${queriedId}.${{ image: 'png', video: 'mp4', audio: 'wav' }[kind]}` }] });
+    }
     return new Response(`{"taskId":${BigInt(taskId) + BigInt(serial++)},"status":"QUEUED"}`);
   });
 });
 afterEach(() => { cancelNodePolling('n1'); cancelNodePolling('runninghub-message-m1'); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe('RunningHub 标准媒体执行', () => {
+  it.each(['standard', 'prime'] as const)('HappyWan %s 文生、单尾帧及多模态走各自真实端点', async (tier) => {
+    setup('video');
+    const family = `alibaba/happywan-${tier}`;
+    const text = (operation: string, options: Record<string, string> = {}) => ({
+      provider: 'runninghub', model: `${family}/${operation}`, prompt: '准备一段演示视频', runninghubModelParameters: options,
+    } as const);
+    const prompt = '准备一段演示视频';
+    const tail = 'https://input.test/tail.png';
+    const video = 'https://input.test/shot.mp4';
+    const audio = 'https://input.test/voice.wav';
+    await executeRunningHubModel(text('text-to-video', { duration: '45', audio: 'false' }), 'video', prompt, {});
+    await executeRunningHubModel(text('image-to-video'), 'video', prompt, { image: [tail], imageRoles: ['last_frame'] });
+    await executeRunningHubModel(text('reference-to-video', { referenceTaskType: 'edit' }), 'video', prompt, { video: [video], audio: [audio] });
+    const [t2v, i2v, ref2v] = submitted();
+    expect(t2v[0]).toBe(`${connection.baseUrl}/openapi/v2/${family}/text-to-video`);
+    expect(i2v[0]).toBe(`${connection.baseUrl}/openapi/v2/${family}/image-to-video`);
+    expect(ref2v[0]).toBe(`${connection.baseUrl}/openapi/v2/${family}/reference-to-video`);
+    expect(JSON.parse(t2v[1].body as string)).toMatchObject({ duration: '45', audio: false, resolution: '720p' });
+    expect(JSON.parse(i2v[1].body as string)).toMatchObject({ lastFrameUrl: uploadedUrl(tail), aspectRatio: 'adaptive' });
+    expect(JSON.parse(i2v[1].body as string)).not.toHaveProperty('firstFrameUrl');
+    expect(JSON.parse(ref2v[1].body as string)).toMatchObject({ referenceTaskType: 'edit',
+      videoUrls: [uploadedUrl(video, 'video')], audioUrls: [uploadedUrl(audio, 'audio')] });
+    await expect(executeRunningHubModel(text('reference-to-video', { referenceTaskType: 'extend' }), 'video', prompt, { audio: [audio] }))
+      .rejects.toThrow('需要参考视频');
+    expect(submitted()).toHaveLength(3);
+  });
   it.each([1, 2])('%i 张正常连线图片及重复 @ 引用走参考图接口，保留参数和节点模型', async (count) => {
     setup('video');
     const model = 'runninghub/bytedance/seedance-2.0-global/image-to-video';
@@ -71,6 +100,18 @@ describe('RunningHub 标准媒体执行', () => {
     expect(body).not.toHaveProperty('lastFrameUrl');
     expect(useAppStore.getState().nodes[0].data.model).toBe(model);
     expect(pending()[0].runninghubModelId).toBe(model);
+  });
+  it('可灵 4.0 文生和全能模型使用各自接口，视频参考发送为 videoUrl 数组', async () => {
+    setup('video');
+    const prompt = '生成一段视频';
+    const video = 'https://input.test/reference.mp4';
+    await executeRunningHubModel({ provider: 'runninghub', model: 'kling-v4/text-to-video', prompt }, 'video', prompt, {});
+    await executeRunningHubModel({ provider: 'runninghub', model: 'kling-v4/omni-video', prompt }, 'video', prompt, { video: [video] });
+    const [text, omni] = submitted();
+    expect(text[0]).toBe(`${connection.baseUrl}/openapi/v2/kling-v4/text-to-video`);
+    expect(omni[0]).toBe(`${connection.baseUrl}/openapi/v2/kling-v4/omni-video`);
+    expect(JSON.parse(omni[1].body as string)).toMatchObject({ videoUrl: [uploadedUrl(video, 'video')], aspectRatio: 'adaptive', duration: '5' });
+    expect(JSON.parse(omni[1].body as string)).not.toHaveProperty('videoUrls');
   });
   it.each(['bytedance/seedance-2.0-global-fast', 'bytedance/seedance-2.5-global-token', 'rhart-video/sparkvideo-2.0'])('无角色旧图片数组和空帧参数也走同系列参考接口：%s', async (family) => {
     setup('video');
@@ -184,11 +225,38 @@ describe('RunningHub 标准媒体执行', () => {
         else if (s.type === 'array') values[field.name] = JSON.stringify(Array(Math.max(1, s.minItems ?? 0)).fill(s.items?.enum?.[0] ?? 'value'));
         else values[field.name] = 'x'.repeat(Math.max(20, s.minLength ?? 0)).slice(0, s.maxLength ?? 200);
       }
-      if (model.id.includes('doubao-seed-audio')) delete values.image_url;
+      if (model.id.includes('doubao-seed-audio')) {
+        delete values.image_url;
+        delete values.imageUrl;
+      }
       await expect(buildRunningHubModelRequest(connection, model, '测试模型输入的提示词足够长用于验证参数转换', values), model.id).resolves.toBeTypeOf('object');
     }
     expect(mocks.fetch).not.toHaveBeenCalled();
   });
+  it('Seedream 5.5 保留官方档位和自定义分辨率，在上传前拒绝无效组合', async () => {
+    const model = getRunningHubModel('seedream-v5.5/image-to-image')!;
+    const prompt = '保留人物并修改场景光线';
+    const reference = 'https://input.test/portrait.png';
+    await expect(buildRunningHubModelRequest(connection, model, prompt, { outputFormat: 'jpeg', background: 'transparent' }, { image: [reference] }))
+      .rejects.toThrow('透明背景需要 PNG');
+    await expect(buildRunningHubModelRequest(connection, model, prompt, { resolution: '', width: '3841', height: '2160' }, { image: [reference] }))
+      .rejects.toThrow('921600–8294400');
+    expect(mocks.upload).not.toHaveBeenCalled();
+    const body = await buildRunningHubModelRequest(connection, model, prompt, { resolution: '', width: '3840', height: '2160' }, { image: [reference] });
+    expect(body).toMatchObject({ width: 3840, height: 2160, outputFormat: 'png', imageUrls: [uploadedUrl(reference)] });
+    expect(body).not.toHaveProperty('resolution');
+  });
+
+  it('Seed Audio 1.5 按字段上传参考并拒绝音频与图片混用', async () => {
+    const model = getRunningHubModel('bytedance/doubao-seed-audio-1.5/audio-generation')!;
+    const references = { image: ['https://input.test/scene.png'], audio: ['https://input.test/voice.wav'] };
+    await expect(buildRunningHubModelRequest(connection, model, '为场景生成音频', {}, references)).rejects.toThrow('不能同时使用');
+    expect(mocks.upload).not.toHaveBeenCalled();
+    await expect(buildRunningHubModelRequest(connection, model, '参考录音生成音频', {}, { audio: references.audio })).resolves.toMatchObject({
+      audioUrls: [uploadedUrl(references.audio[0], 'audio')], outputFormat: 'wav', sampleRate: '44100',
+    });
+  });
+
   it('H3 首尾帧、显式覆盖和本地上传按合同执行，数量错误先于上传', async () => {
     const model = getRunningHubModel(ids.video)!;
     await expect(buildRunningHubModelRequest(connection, model, 'test', {}, {
@@ -312,8 +380,16 @@ describe('RunningHub 标准媒体执行', () => {
     expect(pending()).toEqual([]); expect(submitted()).toHaveLength(1); expect(useAppStore.getState().messages[0].mediaResult?.provider).toBe('runninghub');
   });
   it('查询兼容包装响应，批次失败不阻止其余成功任务保存', async () => {
-    mocks.fetch.mockResolvedValueOnce(json({ data: { status: 'FAILED' }, code: 200 })).mockResolvedValueOnce(json({ code: 0, data: { status: 'SUCCESS', results: [{ url: 'https://cdn.test/ok.png' }] } }));
+    mocks.fetch.mockResolvedValueOnce(json({ data: { taskId, status: 'FAILED' }, code: 200 })).mockResolvedValueOnce(json({ code: 0, data: { taskId: '2', status: 'SUCCESS', results: [{ url: 'https://cdn.test/ok.png' }] } }));
     await expect(queryRunningHubModel(connection, [taskId, '2'], 'image')).resolves.toEqual([{ url: 'https://cdn.test/ok.png', kind: 'image' }]);
     expect(parseRunningHubModelOutputs([{ url: 'https://cdn.test/x.mp4' }, { url: 'https://cdn.test/x.png' }, { url: 'javascript:evil' }], 'image')).toHaveLength(1);
+  });
+  it.each(['SUCCESS', 'FAILED'])('does not deliver or discard original task on wrong echoed %s', async (status) => {
+    mocks.fetch.mockResolvedValueOnce(json({ taskId, status: 'QUEUED' }))
+      .mockResolvedValueOnce(json({ taskId: '123', status, results: [{ url: 'https://cdn.test/wrong.png' }] }));
+    await expect(generate()).rejects.toThrow('未确认原任务 ID');
+    expect(pending()).toEqual([expect.objectContaining({ taskId })]);
+    expect(mocks.persist).not.toHaveBeenCalled();
+    expect(submitted()).toHaveLength(1);
   });
 });

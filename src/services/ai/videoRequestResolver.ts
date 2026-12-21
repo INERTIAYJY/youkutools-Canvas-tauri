@@ -14,6 +14,8 @@ import type {
   VideoModelCapability,
   VideoParameterCapabilityOverride,
 } from '../../types/aiTypes';
+import { mixedPromptPrefixLimit } from './imagePromptLimits';
+import { getGrsaiVideoCapability } from './grsaiModels';
 import {
   DEFAULT_VIDEO_DURATION_SECONDS,
   DEFAULT_VIDEO_FPS,
@@ -24,6 +26,17 @@ import {
 const LEGACY_VIDEO_RESOLUTION = 832;
 const LEGACY_VIDEO_RESOLUTION_PRESET = '720p';
 const LEGACY_VIDEO_ASPECT_RATIO = '16:9';
+
+function countPromptCharacters(prompt: string): number {
+  let count = prompt.length;
+  for (let index = 0; index < prompt.length; index += 1) {
+    if (prompt.codePointAt(index)! > 0xffff) {
+      count -= 1;
+      index += 1;
+    }
+  }
+  return count;
+}
 
 export type VideoSubmissionControlParams = Pick<
   AIVideoGenParams,
@@ -37,6 +50,7 @@ export type VideoSubmissionControlParams = Pick<
 
 export interface ResolveVideoSubmissionControlOptions extends VideoSubmissionControlParams {
   provider: string;
+  model?: string;
   workflowId?: string;
 }
 
@@ -49,15 +63,24 @@ export function resolveVideoSubmissionControls(
   options: ResolveVideoSubmissionControlOptions,
 ): VideoSubmissionControlParams {
   const directGeneralProtocol = options.provider === 'general' && !options.workflowId;
-  if (directGeneralProtocol || options.provider === 'workflow-api' || options.provider === 'muse') {
+  const grsaiCapability = options.provider === 'grsai' && !options.workflowId
+    ? getGrsaiVideoCapability(options.model) : undefined;
+  if (directGeneralProtocol || options.provider === 'workflow-api' || options.provider === 'muse'
+    || grsaiCapability?.supportsKeyframes) {
+    // Wan／Agnes 的显式秒数交给适配器校验，旧节点仅有帧数时按型号上限换算。
+    const legacyGrsaiDuration = grsaiCapability?.supportsKeyframes && options.seedanceDuration === undefined
+      ? options.videoFrames === undefined ? grsaiCapability.defaultDuration
+        : resolveVideoDurationSeconds(undefined, options.videoFrames, options.videoFps, grsaiCapability.maxDuration)
+      : undefined;
+    const seedanceDuration = options.seedanceDuration ?? legacyGrsaiDuration;
     return {
       videoResolution: options.videoResolution,
       videoFps: options.videoFps,
       // API 视频统一以 duration 为用户语义；有 duration 时不再同时提交可能陈旧的 legacy frameCount。
-      videoFrames: options.seedanceDuration === undefined ? options.videoFrames : undefined,
+      videoFrames: seedanceDuration === undefined ? options.videoFrames : undefined,
       seedanceResolution: options.seedanceResolution,
       seedanceRatio: options.seedanceRatio,
-      seedanceDuration: options.seedanceDuration,
+      seedanceDuration,
     };
   }
 
@@ -438,6 +461,10 @@ export function assertVideoModelCapability(capability: VideoModelCapability | un
           `${field}.${mode}.requiresRatio`,
         );
       }
+      if (modeCapability.ratioFromFirstFrame !== undefined && typeof modeCapability.ratioFromFirstFrame !== 'boolean') {
+        fail('INVALID_CAPABILITY', `模型能力 ${field}.${mode}.ratioFromFirstFrame 必须是布尔值`,
+          `${field}.${mode}.ratioFromFirstFrame`);
+      }
       if (modeCapability.automaticDurationOnly !== undefined
         && typeof modeCapability.automaticDurationOnly !== 'boolean') {
         fail(
@@ -494,6 +521,17 @@ export function assertVideoModelCapability(capability: VideoModelCapability | un
   }
 
   const promptMinimum = capability.inputConstraints?.promptMinCharacters;
+  const promptMaximum = capability.promptMaxCharacters;
+  if (promptMaximum !== undefined && (!Number.isSafeInteger(promptMaximum) || promptMaximum < 1
+    || promptMinimum !== undefined && promptMaximum < promptMinimum)) {
+    fail('INVALID_CAPABILITY', '模型能力 promptMaxCharacters 必须是正整数且不小于最少字符数',
+      'promptMaxCharacters', { value: promptMaximum });
+  }
+  const nonAsciiMaximum = capability.promptMaxNonAsciiCharacters;
+  if (nonAsciiMaximum !== undefined && (!Number.isSafeInteger(nonAsciiMaximum) || nonAsciiMaximum < 1
+    || promptMaximum === undefined || nonAsciiMaximum > promptMaximum)) {
+    fail('INVALID_CAPABILITY', '模型非 ASCII 提示词上限必须是正整数且不大于字符数上限', 'promptMaxNonAsciiCharacters');
+  }
   if (promptMinimum !== undefined && (!Number.isInteger(promptMinimum) || promptMinimum < 0)) {
     fail(
       'INVALID_CAPABILITY',
@@ -918,27 +956,43 @@ export function resolveCanonicalVideoRequest(
   const references = normalizeReferences(options.references ?? params.referenceMedia ?? []);
   const operation = resolveCanonicalVideoOperation(references);
   const inputMode = resolveCanonicalVideoInputMode(references);
+  if (capability?.supportsKeyframes === false && references.all.some((reference) =>
+    reference.role === 'first_frame' || reference.role === 'last_frame')) {
+    fail('INVALID_PARAMETER', '当前模型只接受普通参考素材，请调整素材角色或切换模型', 'references');
+  }
   assertReferenceCapabilities(references, capability, params.model);
   assertOperationSupported(operation, capability, params.model);
   assertReferenceCombinationSupported(references, capability, params.model);
 
   const minimumPromptLength = capability?.inputConstraints?.promptMinCharacters;
-  if (minimumPromptLength !== undefined && params.prompt.trim().length < minimumPromptLength) {
-    fail(
-      'INVALID_PARAMETER',
-      `提示词至少需要 ${minimumPromptLength} 个字符`,
-      'prompt',
-      { length: params.prompt.trim().length, minimum: minimumPromptLength },
-    );
+  if (minimumPromptLength !== undefined) {
+    const length = countPromptCharacters(params.prompt.trim());
+    if (length < minimumPromptLength) {
+      fail('INVALID_PARAMETER', `提示词至少需要 ${minimumPromptLength} 个字符`,
+        'prompt', { length, minimum: minimumPromptLength });
+    }
+  }
+
+  const maximum = capability?.promptMaxCharacters;
+  const nonAsciiMaximum = capability?.promptMaxNonAsciiCharacters;
+  const maximumPromptLength = maximum !== undefined && nonAsciiMaximum !== undefined
+    ? mixedPromptPrefixLimit(params.prompt, maximum, nonAsciiMaximum) : maximum;
+  if (maximumPromptLength !== undefined) {
+    const length = countPromptCharacters(params.prompt);
+    if (length > maximumPromptLength) {
+      fail('INVALID_PARAMETER', `提示词最多支持 ${maximumPromptLength} 个字符，请精简后重试`,
+        'prompt', { length, maximum: maximumPromptLength });
+    }
   }
 
   const inputModeCapability = capability?.inputModeCapabilities?.[inputMode];
   const operationCapability = capability?.operationCapabilities?.[operation];
+  const ratioFromFirstFrame = inputMode === 'keyframe'
+    && (inputModeCapability?.ratioFromFirstFrame ?? operationCapability?.ratioFromFirstFrame);
   const aspectRatio = resolveOptionalString(
-    params.seedanceRatio,
-    inputModeCapability?.defaultRatio
-      ?? operationCapability?.defaultRatio
-      ?? capability?.defaultRatio,
+    ratioFromFirstFrame ? undefined : params.seedanceRatio,
+    ratioFromFirstFrame ? undefined : inputModeCapability?.defaultRatio
+      ?? operationCapability?.defaultRatio ?? capability?.defaultRatio,
   );
   const resolutionPreset = resolveOptionalString(
     params.seedanceResolution,
@@ -951,7 +1005,7 @@ export function resolveCanonicalVideoRequest(
     'aspectRatio',
     '宽高比',
   );
-  if (inputModeCapability?.requiresRatio && aspectRatio.value === null) {
+  if (!ratioFromFirstFrame && inputModeCapability?.requiresRatio && aspectRatio.value === null) {
     fail(
       'INVALID_PARAMETER',
       `当前 ${inputMode} 输入模式必须指定宽高比`,

@@ -1,5 +1,5 @@
 /**
- * grsaiMedia — 回归测试：GRSAI H3 独立视频合同。
+ * grsaiMedia — 回归测试：GRSAI 视频合同。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AIVideoGenParams, VideoGenerationReferenceInput } from '../../src/types/aiTypes';
@@ -32,6 +32,7 @@ const mocks = vi.hoisted(() => {
   }),
   images: vi.fn(async (urls: string[]) => urls.map((url) => url.replace('asset://', 'https://uploads.example/'))),
   media: vi.fn(async (url: string) => url.replace('asset://', 'https://uploads.example/')),
+  probe: vi.fn(async () => ({ durationSeconds: 5 })),
   state: { config: { providers: { grsai: { name: 'GRSAI', apiKey: 'fixture-key', baseUrl: '' } } }, currentProjectId: 'project' },
 }; });
 vi.mock('../../src/store/useAppStore', () => ({ useAppStore: { getState: () => mocks.state } }));
@@ -39,8 +40,16 @@ vi.mock('../../src/services/pollManager', () => mocks);
 vi.mock('../../src/services/ai/httpTransport', () => ({ corsSafeFetch: mocks.fetch, logAiResponse: vi.fn() }));
 vi.mock('../../src/services/ai/imageUtils', () => ({ resolveImageUrlArray: mocks.images }));
 vi.mock('../../src/services/uploadService', () => ({ resolveMediaReferenceUrl: mocks.media }));
+vi.mock('../../src/services/ai/videoInputValidation', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/services/ai/videoInputValidation')>();
+  return {
+    ...actual,
+    assertVideoInputConstraints: (...[input, capability, name, options]: Parameters<typeof actual.assertVideoInputConstraints>) =>
+      actual.assertVideoInputConstraints(input, capability, name, { ...options, probeMediaMetadata: mocks.probe }),
+  };
+});
 import { grsaiMediaProviderAdapter } from '../../src/services/ai/providers/grsaiMedia';
-import { getGrsaiVideoCapability, GRSAI_H3_PROTOCOL } from '../../src/services/ai/grsaiModels';
+import { getGrsaiVideoCapability, getGrsaiVideoProtocol, GRSAI_H3_PROTOCOL } from '../../src/services/ai/grsaiModels';
 import { pollResolvedModelProtocol, validateModelExecutionProtocol } from '../../src/services/ai/modelProtocol';
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -85,7 +94,7 @@ describe('GRSAI H3 独立视频合同', () => {
 
   it.each([['480p', '16:9', 15, 'landscape'], ['768p', '9:16', 15, 'portrait'], ['1080p', '16:9', 10, 'landscape']] as const)('submits %s as async and persists a credential-free recovery descriptor', async (resolution, ratio, duration, wireRatio) => {
     mocks.fetch.mockResolvedValueOnce(json({ id: 'h3-task', status: 'running' }))
-      .mockResolvedValueOnce(json({ status: 'succeeded', results: [{ url: 'https://cdn.example/video.mp4' }] }));
+      .mockResolvedValueOnce(json({ id: 'h3-task', status: 'succeeded', results: [{ url: 'https://cdn.example/video.mp4' }] }));
     await expect(generate({ seedanceResolution: resolution, seedanceRatio: ratio, seedanceDuration: duration })).resolves.toMatchObject({ url: 'https://cdn.example/video.mp4', taskReceipt: { taskId: 'h3-task' } });
     expect(mocks.fetch.mock.calls[0][0]).toBe('https://grsai.dakka.com.cn/v1/api/generate');
     expect(JSON.parse(mocks.fetch.mock.calls[0][1].body)).toMatchObject({ model: 'minimax-h3', resolution, duration, aspectRatio: wireRatio, replyType: 'async' });
@@ -101,7 +110,7 @@ describe('GRSAI H3 独立视频合同', () => {
   it('keeps nine image and three audio references in order, preferring local references for upload', async () => {
     const images = Array.from({ length: 9 }, (_, i) => `asset://image-${i}.png`);
     const audios = Array.from({ length: 3 }, (_, i) => `asset://audio-${i}.mp3`);
-    mocks.fetch.mockResolvedValueOnce(json({ id: 'task', status: 'running' })).mockResolvedValueOnce(json({ status: 'succeeded', results: [{ url: 'https://cdn.example/video.mp4' }] }));
+    mocks.fetch.mockResolvedValueOnce(json({ id: 'task', status: 'running' })).mockResolvedValueOnce(json({ id: 'task', status: 'succeeded', results: [{ url: 'https://cdn.example/video.mp4' }] }));
     await generate({}, { operation: 'image-to-video', imageUrls: images, audioUrls: audios, references: [
       ...images.map((url) => ({ kind: 'image' as const, role: 'reference' as const, url, origin: 'prompt' as const })),
       ...audios.map((url) => ({ kind: 'audio' as const, role: 'reference_audio' as const, url, origin: 'prompt' as const })),
@@ -128,7 +137,7 @@ describe('GRSAI H3 独立视频合同', () => {
   });
 
   it.each(['failed', 'violation'])('propagates %s without submitting again', async (status) => {
-    mocks.fetch.mockResolvedValueOnce(json({ id: 'task', status: 'running' })).mockResolvedValueOnce(json({ status, error: '供应商拒绝' }));
+    mocks.fetch.mockResolvedValueOnce(json({ id: 'task', status: 'running' })).mockResolvedValueOnce(json({ id: 'task', status, error: '供应商拒绝' }));
     await expect(generate()).rejects.toThrow('供应商拒绝');
     expect(mocks.fetch.mock.calls.filter(([, init]) => init.method === 'POST')).toHaveLength(1);
   });
@@ -145,6 +154,15 @@ describe('GRSAI H3 独立视频合同', () => {
     await expect(generate()).rejects.toMatchObject({ name: 'MediaTaskPausedError', reason: 'submit_unknown' });
     expect(mocks.fetch).toHaveBeenCalledTimes(1);
   });
+  it.each([['succeeded', 'wrong-task'], ['failed', 'wrong-task'], ['succeeded', undefined]])(
+    'keeps the original receipt when %s does not echo its own ID', async (status, id) => {
+      mocks.fetch.mockResolvedValueOnce(json({ id: 'retained-task', status: 'running' }))
+        .mockResolvedValueOnce(json({ id, status, results: [{ url: 'https://cdn.example/wrong.mp4' }] }));
+      await expect(generate()).rejects.toMatchObject({ name: 'MediaTaskPausedError', taskReceipt: { taskId: 'retained-task' } });
+      expect(mocks.removeFailedMediaTask).not.toHaveBeenCalled();
+      expect(mocks.fetch.mock.calls.filter(([, init]) => init.method === 'POST')).toHaveLength(1);
+    },
+  );
 
   it('fails immediately for a documented structured submission rejection', async () => {
     mocks.fetch.mockResolvedValueOnce(json({ error: { code: 'rate_limit_exceeded', message: '当前请求被拒绝' } }, 429));
@@ -165,7 +183,7 @@ describe('GRSAI H3 独立视频合同', () => {
 
   it('reuses the saved query descriptor with the current Key and never submits during recovery', async () => {
     mocks.fetch.mockResolvedValueOnce(json({ id: 'recover-task', status: 'running' }))
-      .mockResolvedValueOnce(json({ status: 'succeeded', results: [{ url: 'https://cdn.example/video.mp4' }] }));
+      .mockResolvedValueOnce(json({ id: 'recover-task', status: 'succeeded', results: [{ url: 'https://cdn.example/video.mp4' }] }));
     await generate();
     const saved = JSON.parse(JSON.stringify(mocks.updatePendingTask.mock.calls.find(([, patch]) => patch.taskId === 'recover-task')?.[1]));
     mocks.fetch.mockReset();
@@ -184,5 +202,54 @@ describe('GRSAI H3 独立视频合同', () => {
     await expect(generate({}, {}, controller.signal)).rejects.toThrow();
     expect(mocks.registerNodePolling).toHaveBeenCalledWith('node', controller.signal);
     expect(mocks.fetch).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('GRSAI Wan 与 Agnes 视频合同', () => {
+  it.each([['wan-3.0', '1080p', 30], ['agnes-video-2.5', '2k', 12]] as const)(
+    'submits %s with independent frames and a reference video, then queries the original task', async (model, resolution, duration) => {
+      const start = 'asset://first.png';
+      const startData = 'data:image/png;base64,aQ==';
+      const end = 'https://cdn.example/last.png';
+      const video = 'https://cdn.example/input.mp4';
+      mocks.media.mockImplementationOnce(async () => video).mockImplementationOnce(async () => startData);
+      mocks.fetch.mockResolvedValueOnce(json({ id: 'new-video', status: 'running' }))
+        .mockResolvedValueOnce(json({ id: 'new-video', status: 'succeeded', results: [{ url: 'https://cdn.example/result.mp4' }] }));
+
+      expect(validateModelExecutionProtocol(getGrsaiVideoProtocol(model))).toEqual([]);
+      await expect(generate({ model: `grsai/${model}`, seedanceResolution: resolution, seedanceDuration: duration, seedanceRatio: '21:9' }, {
+        operation: 'video-to-video', imageUrls: [start, end], videoUrls: [video],
+        references: [
+          { kind: 'image', role: 'first_frame', url: start, origin: 'prompt' },
+          { kind: 'image', role: 'last_frame', url: end, origin: 'prompt' },
+          { kind: 'video', role: 'reference', url: video, origin: 'prompt' },
+        ],
+      })).resolves.toMatchObject({ url: 'https://cdn.example/result.mp4', taskReceipt: { taskId: 'new-video' } });
+
+      expect(mocks.media).toHaveBeenCalledWith(start, expect.objectContaining({ provider: 'grsai', kind: 'image', mode: 'dataUrl', dataUrlBudget: expect.any(Object) }));
+      expect(JSON.parse(mocks.fetch.mock.calls[0][1].body)).toEqual({
+        model, prompt: '短片', aspectRatio: '21:9', resolution, duration, firstFrame: startData, lastFrame: end,
+        videos: [{ url: video }], replyType: 'async',
+      });
+      expect(mocks.fetch.mock.calls[1][0]).toBe('https://grsai.dakka.com.cn/v1/api/result?id=new-video');
+    },
+  );
+
+  it('rejects a keyframe combined with ordinary reference audio before preparing media', async () => {
+    await expect(generate({ model: 'grsai/agnes-video-2.5' }, {
+      references: [{ kind: 'image', role: 'first_frame', url: 'asset://frame.png', origin: 'prompt' }],
+      audioUrls: ['asset://audio.mp3'],
+    })).rejects.toThrow('首尾帧与普通参考图、参考音频互斥');
+    expect(mocks.media).not.toHaveBeenCalled();
+    expect(mocks.fetch).not.toHaveBeenCalled();
+  });
+
+  it('rejects Wan reference videos with more than 15 seconds in total before submitting', async () => {
+    mocks.probe.mockResolvedValueOnce({ durationSeconds: 8 }).mockResolvedValueOnce({ durationSeconds: 8 });
+    await expect(generate({ model: 'grsai/wan-3.0' }, {
+      operation: 'video-to-video', videoUrls: ['https://cdn.example/first.mp4', 'https://cdn.example/second.mp4'],
+    })).rejects.toThrow('参考视频合计时长为 16 秒');
+    expect(mocks.media).not.toHaveBeenCalled();
+    expect(mocks.fetch).not.toHaveBeenCalled();
   });
 });

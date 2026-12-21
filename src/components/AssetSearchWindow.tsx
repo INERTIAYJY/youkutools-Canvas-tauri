@@ -6,7 +6,6 @@
  * 不依赖主窗口的 zustand store，直接复用 fileService / IndexedDB（同源共享）。
  */
 import { useState, useEffect, useCallback, useMemo, useRef, useDeferredValue, type DragEvent } from 'react';
-import { motion, AnimatePresence } from 'framer-motion';
 import {
   loadConfigWithoutSecrets as loadConfig,
   saveConfig,
@@ -25,13 +24,14 @@ import { loadAssetSearchFiles, type AssetSearchEntry as SearchEntry } from '../s
 import { getAllAssetMeta } from '../services/indexedDbService';
 import { startAssetDrag, prepareDragIcon } from '../utils/assetDrag';
 import { ALL_CATEGORIES, CATEGORY_ICONS, shortFolderName } from '../utils/assetFormat';
-import { springSmooth, fadeFast } from '../utils/motion';
 import AssetThumb from './shared/AssetThumb';
 import Select from './shared/Select';
 import type { AppConfig } from '../types';
 import { getLocale, setLocale, t as translate, useT } from '../i18n';
 import { useResourceVideoPreview } from '../hooks/useResourceVideoPreview';
+import { useTooltipAutoPlacement } from '../hooks/useTooltipAutoPlacement';
 import { distributeToColumns } from './assets/waterfallColumns';
+import AssetAddMenu from './assets/AssetAddMenu';
 import { applyAppearanceTheme } from '../services/appearance/appearanceRuntime';
 import { getAppearanceForConfig } from '../services/appearance/appearanceMigration';
 import { syncPerformanceModeRuntime } from '../services/performanceModeRuntime';
@@ -50,6 +50,7 @@ interface SourceOption {
 
 export default function AssetSearchWindow() {
   const t = useT();
+  useTooltipAutoPlacement();
   const locale = getLocale();
   const [files, setFiles] = useState<SearchEntry[]>([]);
   const [tagMap, setTagMap] = useState<Record<string, string[]>>({});
@@ -140,17 +141,6 @@ export default function AssetSearchWindow() {
   const [busy, setBusy] = useState(false);
   const [folderSaveError, setFolderSaveError] = useState<string | null>(null);
   const pendingFolder = useRef<string | null>(null);
-  const addWrapRef = useRef<HTMLDivElement | null>(null);
-
-  // 点击外部关闭「添加」菜单
-  useEffect(() => {
-    if (!addMenuOpen) return;
-    const onDown = (e: MouseEvent) => {
-      if (addWrapRef.current && !addWrapRef.current.contains(e.target as Node)) setAddMenuOpen(false);
-    };
-    document.addEventListener('mousedown', onDown);
-    return () => document.removeEventListener('mousedown', onDown);
-  }, [addMenuOpen]);
 
   const handleAddFiles = useCallback(async () => {
     setAddMenuOpen(false);
@@ -287,7 +277,7 @@ export default function AssetSearchWindow() {
         <span className="asset-search-total">{filtered.length} / {files.length}</span>
         <span className="asset-search-hint">{translate("拖拽至画布可创建节点")}</span>
         <div className="asset-search-winctrls">
-          <button type="button" className="asset-search-refresh" onClick={loadAll} disabled={loading} data-tooltip={translate("刷新")}>
+          <button type="button" className="asset-search-refresh" onClick={loadAll} disabled={loading} aria-label={translate("刷新")} data-tooltip={translate("刷新")}>
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
               <polyline points="23 4 23 10 17 10" /><polyline points="1 20 1 14 7 14" />
               <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
@@ -340,32 +330,8 @@ export default function AssetSearchWindow() {
           title={translate("按项目 / 文件夹筛选")}
         />
 
-        <div className="assets-add-wrap" ref={addWrapRef}>
-          <motion.button
-            type="button" className="assets-add-btn" disabled={busy}
-            onClick={() => setAddMenuOpen((v) => !v)}
-            whileHover={{ scale: 1.03 }} whileTap={{ scale: 0.97 }}
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
-              <line x1="12" y1="5" x2="12" y2="19" /><line x1="5" y1="12" x2="19" y2="12" />
-            </svg>
-            {translate("添加")}
-          </motion.button>
-          <AnimatePresence>
-            {addMenuOpen && (
-              <motion.div
-                className="assets-add-menu"
-                initial={{ opacity: 0, y: -6, scale: 0.96 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{ opacity: 0, y: -6, scale: 0.96, transition: fadeFast }}
-                transition={springSmooth}
-              >
-                <button type="button" onClick={handleAddFiles}>{translate("📄 添加文件")}</button>
-                <button type="button" onClick={handleAddFolder}>{translate("📁 添加文件夹")}</button>
-              </motion.div>
-            )}
-          </AnimatePresence>
-        </div>
+        <AssetAddMenu open={addMenuOpen} setOpen={setAddMenuOpen} disabled={busy}
+          buttonClassName="assets-add-btn" onAddFiles={handleAddFiles} onAddFolder={handleAddFolder} />
       </div>
 
       <div className="assets-category-row asset-search-cats">
@@ -451,7 +417,7 @@ function SearchCard({ file, onReveal, onDragStart, videoExpanded, onVideoExpande
         videoPresentation="inline"
         name={file.name} category={file.category} size={file.size} badge={sourceLabel}>
         <div className="assets-card-actions">
-          <button type="button" className="assets-card-action-btn" data-tooltip={translate("在文件夹中显示")} onClick={onReveal}>
+          <button type="button" className="assets-card-action-btn" aria-label={translate("在文件夹中显示")} data-tooltip={translate("在文件夹中显示")} onClick={onReveal}>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
               <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
             </svg>

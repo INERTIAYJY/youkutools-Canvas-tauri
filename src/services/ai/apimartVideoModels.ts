@@ -41,12 +41,13 @@ export interface ApimartSeedanceCapability {
   /** 支持 AIGC 水印字段（watermark/aigc_watermark）。 */
   watermarkField?: 'watermark' | 'aigc_watermark';
   defaultWatermark?: boolean;
-  /** Seedance 2.0/2.5 用 image_with_roles 数组传递首/尾帧（而非独立字段）。 */
+  /** 按角色收集图片，再映射到该模型使用的数组格式。 */
   imageWithRoles?: boolean;
   /** Omni 使用独立的参考素材与时长合同，不套用 Seedance 首尾帧互斥规则。 */
-  omniVariant?: 'flash' | 'ext' | 'preview';
+  omniVariant?: 'flash' | 'ext' | 'preview' | 'flash-1.2' | 'ext-1.2';
   durationMode?: 'automatic' | 'without-video';
-  requestVariant?: 'flux3' | 'happyhorse' | 'wan3' | 'kling-turbo' | 'pixverse' | 'grok';
+  requestVariant?: 'flux3' | 'happyhorse' | 'wan3' | 'kling-v3' | 'kling-turbo' | 'pixverse' | 'grok'
+    | 'h3' | 'magi' | 'happywan' | 'seedance-flash' | 'zoe' | 'kling-v4';
   inputConstraints?: VideoModelCapability['inputConstraints'];
   inputModeCapabilities?: VideoModelCapability['inputModeCapabilities'];
   operationCapabilities?: VideoModelCapability['operationCapabilities'];
@@ -59,6 +60,16 @@ export const APIMART_OMNI_MODELS: readonly ProviderModelSelection[] = [
     description: '最高 4K，4/6/8/10 秒；1 或 3 张参考图，单视频参考时由模型决定时长' },
   { id: 'gemini-omni-flash-preview', name: 'Gemini Omni Flash Preview', category: 'video', provider: 'apimart',
     description: '720p，时长自动；最多 16 张参考图和 1 个参考视频' },
+];
+
+const OMNI_12_FLASH_ID = 'gemini-omni-1.2-flash';
+const OMNI_12_EXT_ID = 'gemini-omni-1.2-flash-ext';
+
+export const APIMART_OMNI_12_MODELS: readonly ProviderModelSelection[] = [
+  { id: OMNI_12_FLASH_ID, name: 'Gemini Omni 1.2 Flash', category: 'video', provider: 'apimart',
+    description: '3–15 秒，最高 4K，支持首尾帧、最多 10 张图片和单视频编辑' },
+  { id: OMNI_12_EXT_ID, name: 'Gemini Omni 1.2 Flash Ext', category: 'video', provider: 'apimart',
+    description: '3–15 秒，最高 4K，支持首尾帧、最多 10 张参考图和单视频编辑' },
 ];
 
 export function isLegacyApimartOmni(model: string): boolean {
@@ -101,6 +112,43 @@ const SD_1_RESOLUTIONS = ['480p', '720p', '1080p'] as const;
 // MiniMax-H3 分辨率（2K / 768P），宽高比不支持 adaptive，仅具体比例
 const H3_RESOLUTIONS = ['2K', '768P'] as const;
 const H3_RATIOS = ['16:9', '4:3', '1:1', '3:4', '9:16', '21:9'] as const;
+
+function createApimartSeedance10ProCapability(modelId: string): ApimartSeedanceCapability {
+  return {
+    modelId,
+    resolutions: SD_1_RESOLUTIONS,
+    defaultResolution: '1080p',
+    ratios: COMMON_RATIOS,
+    defaultRatio: '16:9',
+    ratioField: 'aspect_ratio',
+    minDuration: 2,
+    maxDuration: 12,
+    defaultDuration: 5,
+    operations: ['text-to-video', 'image-to-video'],
+    maxImageReferences: 9,
+  };
+}
+
+function createApimartMiniMaxH3Capability(modelId: string): ApimartSeedanceCapability {
+  return {
+    modelId,
+    resolutions: H3_RESOLUTIONS,
+    defaultResolution: '2K',
+    ratios: H3_RATIOS,
+    defaultRatio: '16:9',
+    ratioField: 'aspect_ratio',
+    minDuration: 4,
+    maxDuration: 15,
+    defaultDuration: 5,
+    operations: ['text-to-video', 'image-to-video', 'video-to-video'],
+    maxImageReferences: 9,
+    maxVideoReferences: 3,
+    maxAudioReferences: 3,
+    frameFields: { first: 'first_frame_image', last: 'last_frame_image' },
+    watermarkField: 'watermark',
+    defaultWatermark: false,
+  };
+}
 
 function createApimartSeedance2Capability(
   variant: SeedanceModelVariant,
@@ -148,13 +196,104 @@ const OMNI_CAPABILITY: ApimartSeedanceCapability = {
   inputConstraints: { referenceVideo: { durationSeconds: { max: 10 } } },
 };
 
+const OMNI_12_CAPABILITY: ApimartSeedanceCapability = {
+  ...OMNI_CAPABILITY, modelId: OMNI_12_FLASH_ID, omniVariant: 'flash-1.2',
+  maxDuration: 15, defaultDuration: 10, durationMode: undefined,
+  inputConstraints: { referenceVideo: { durationSeconds: { max: 15 } } },
+};
+
 const NEW_VIDEO_BASE: ApimartSeedanceCapability = {
   modelId: '', resolutions: ['720p', '1080p'], defaultResolution: '720p',
   ratios: ['16:9', '9:16', '1:1', '4:3', '3:4'], defaultRatio: '16:9', ratioField: 'aspect_ratio',
   minDuration: 3, maxDuration: 15, defaultDuration: 5,
   operations: ['text-to-video', 'image-to-video'], maxImageReferences: 9,
 };
+const KLING_V3_MODES: Record<string, string> = { '720p': 'std', '1080p': 'pro', '4k': '4k' };
+const H3_REFERENCE_CONSTRAINTS = {
+  promptMinCharacters: 1,
+  referenceVideo: { durationSeconds: { min: 2, max: 15 }, totalDurationSeconds: { max: 15 } },
+  referenceAudio: { durationSeconds: { min: 2, max: 15 }, totalDurationSeconds: { max: 15 } },
+};
 const NEW_VIDEO_CAPABILITIES: Record<string, ApimartSeedanceCapability> = {
+  // https://apimart.ai/model/kling-4-0 and https://apimart.ai/model/kling-4-0-flash
+  ...Object.fromEntries(['kling-v4', 'kling-v4-flash'].map((modelId) => {
+    const flash = modelId.endsWith('-flash');
+    return [modelId, {
+      ...NEW_VIDEO_BASE, modelId, requestVariant: 'kling-v4',
+      resolutions: flash ? ['720p'] : ['720p', '1080p'], defaultResolution: '720p',
+      ratios: ['16:9', '9:16', '1:1', '21:9', 'auto'], defaultRatio: '16:9',
+      minDuration: 3, maxDuration: flash ? 20 : 30,
+      operations: ['text-to-video', 'image-to-video', 'video-to-video'], imageWithRoles: true,
+      inputModeCapabilities: { keyframe: { ratioFromFirstFrame: true },
+        text: { ratios: ['16:9', '9:16', '1:1', '21:9'] } },
+      maxImageReferences: 10, maxVideoReferences: 5, maxAudioReferences: 0,
+      inputConstraints: { referenceVideo: { durationSeconds: { min: 3, max: flash ? 20 : 30 },
+        totalDurationSeconds: { max: flash ? 20 : 30 } } },
+    } satisfies ApimartSeedanceCapability];
+  })),
+  // https://apimart.ai/model/apimart-zoe — 仅普通生成；草稿、转正式与编辑不复用此合同。
+  'apimart-zoe': {
+    ...NEW_VIDEO_BASE, modelId: 'apimart-zoe', requestVariant: 'zoe',
+    resolutions: ['480p', '720p', '1080p', '2k', '4k'], defaultResolution: '720p',
+    ratios: COMMON_RATIOS, defaultRatio: '16:9', minDuration: 4, maxDuration: 30, automaticDurationValue: -1,
+    operations: ['text-to-video', 'image-to-video', 'video-to-video'],
+    imageWithRoles: true, audioField: 'audio', allowsAudioOnly: false,
+    maxImageReferences: 30, maxVideoReferences: 10, maxAudioReferences: 10,
+    inputConstraints: { promptMinCharacters: 1,
+      referenceVideo: { width: { min: 300, max: 6000 }, durationSeconds: { min: 1.8, max: 15.2 } },
+      referenceAudio: { durationSeconds: { min: 1.8, max: 15.2 }, totalDurationSeconds: { max: 30.2 } },
+    },
+  },
+  'minimax-h3-lite': {
+    ...createApimartMiniMaxH3Capability('MiniMax-H3-Lite'), requestVariant: 'h3',
+    resolutions: ['480P', '768P'], defaultResolution: '768P',
+    inputConstraints: H3_REFERENCE_CONSTRAINTS, inputModeCapabilities: { keyframe: { ratioFromFirstFrame: true } },
+  },
+  'minimax-h3-max': {
+    ...createApimartMiniMaxH3Capability('MiniMax-H3-Max'), requestVariant: 'h3',
+    resolutions: ['480P', '768P', '1080P'], defaultResolution: '768P', minDuration: 5,
+    inputConstraints: H3_REFERENCE_CONSTRAINTS, inputModeCapabilities: { keyframe: { ratioFromFirstFrame: true } },
+  },
+  'magi-2': {
+    ...NEW_VIDEO_BASE, modelId: 'magi-2', requestVariant: 'magi',
+    resolutions: ['1080p'], defaultResolution: '1080p', ratios: H3_RATIOS,
+    minDuration: 4, maxDuration: 30, operations: ['text-to-video', 'image-to-video', 'video-to-video'],
+    imageWithRoles: true, audioField: 'generate_audio', defaultAudio: true, allowsAudioOnly: true,
+    maxImageReferences: 10, maxVideoReferences: 5, maxAudioReferences: 5,
+    inputModeCapabilities: { keyframe: { ratioFromFirstFrame: true } },
+    inputConstraints: {
+      promptMinCharacters: 1,
+      referenceVideo: { durationSeconds: { min: 2, max: 30 }, totalDurationSeconds: { max: 30 } },
+      referenceAudio: { durationSeconds: { min: 2, max: 30 }, totalDurationSeconds: { max: 30 } },
+    },
+  },
+  'seedance-2-5-flash': {
+    ...NEW_VIDEO_BASE, modelId: 'seedance-2-5-flash', requestVariant: 'seedance-flash',
+    resolutions: ['480p', '720p'], defaultResolution: '720p',
+    ratios: COMMON_RATIOS, defaultRatio: 'adaptive', ratioField: 'size',
+    minDuration: 4, maxDuration: 30, automaticDurationValue: -1,
+    operations: ['text-to-video', 'image-to-video', 'video-to-video'],
+    imageWithRoles: true, audioField: 'generate_audio', defaultAudio: true, allowsAudioOnly: true,
+    maxImageReferences: 10, maxVideoReferences: 5, maxAudioReferences: 5,
+    inputModeCapabilities: { keyframe: { ratios: ['adaptive'], defaultRatio: 'adaptive' } },
+    inputConstraints: {
+      promptMinCharacters: 1,
+      referenceVideo: { durationSeconds: { min: 2, max: 30 }, totalDurationSeconds: { max: 30 } },
+      referenceAudio: { durationSeconds: { min: 2, max: 30 }, totalDurationSeconds: { max: 30 } },
+    },
+  },
+  ...Object.fromEntries(['happywan', 'happywan-prime'].map((modelId) => [modelId, {
+    ...NEW_VIDEO_BASE, modelId, requestVariant: 'happywan' as const,
+    resolutions: ['480P', '720P', '1080P'], defaultResolution: '1080P',
+    ratios: COMMON_RATIOS, defaultRatio: 'adaptive', minDuration: 2, maxDuration: 45, automaticDurationValue: -1,
+    operations: ['text-to-video', 'image-to-video', 'video-to-video'] as const,
+    imageWithRoles: true, audioField: 'audio' as const, defaultAudio: true, allowsAudioOnly: true,
+    maxImageReferences: 50, maxVideoReferences: 10, maxAudioReferences: 10,
+    inputConstraints: {
+      referenceVideo: { durationSeconds: { min: 2, max: 45 }, totalDurationSeconds: { max: 45 } },
+      referenceAudio: { durationSeconds: { min: 2, max: 45 }, totalDurationSeconds: { max: 45 } },
+    },
+  }])),
   'flux-3-video': {
     ...NEW_VIDEO_BASE, modelId: 'flux-3-video', requestVariant: 'flux3',
     resolutions: ['hd', 'fhd'], defaultResolution: 'hd',
@@ -185,6 +324,11 @@ const NEW_VIDEO_CAPABILITIES: Record<string, ApimartSeedanceCapability> = {
       referenceAudio: { durationSeconds: { min: 1, max: 15 }, totalDurationSeconds: { max: 15 } },
     },
   }])),
+  'kling-v3': {
+    ...NEW_VIDEO_BASE, modelId: 'kling-v3', requestVariant: 'kling-v3',
+    resolutions: Object.keys(KLING_V3_MODES), ratios: ['16:9', '9:16', '1:1'], maxImageReferences: 2,
+    imageWithRoles: true, audioField: 'audio', defaultAudio: false,
+  },
   'kling-3.0-turbo': {
     ...NEW_VIDEO_BASE, modelId: 'kling-3.0-turbo', requestVariant: 'kling-turbo',
     ratios: ['16:9', '9:16', '1:1'], maxImageReferences: 1,
@@ -205,6 +349,18 @@ const NEW_VIDEO_CAPABILITIES: Record<string, ApimartSeedanceCapability> = {
   },
 };
 
+export const APIMART_VIDEO_CATALOG_ADDITIONS: readonly ProviderModelSelection[] = [
+  ['MiniMax-H3-Lite', 'MiniMax H3 Lite', '480P/768P，4–15 秒，支持首尾帧与多模态参考'],
+  ['MiniMax-H3-Max', 'MiniMax H3 Max', '480P/768P/1080P，5–15 秒，支持首尾帧与多模态参考'],
+  ['magi-2', 'MAGI-2', '1080p，4–30 秒，支持首尾帧与图片、视频和音频参考'],
+  ['apimart-zoe', 'APIMart Zoe', '最高 4K，4–30 秒，支持首尾帧和多模态参考'],
+  ['kling-v4', 'Kling 4.0', '720p/1080p，3–30 秒，支持首尾帧及图片、视频参考'],
+  ['kling-v4-flash', 'Kling 4.0 Flash', '720p，3–20 秒，支持首帧及图片、视频参考'],
+  ['seedance-2-5-flash', 'Seedance 2.5 Flash', '480p/720p，4–30 秒或自动时长，支持首尾帧与多模态参考'],
+  ['happywan', 'HappyWan Standard', '480P/720P/1080P，2–45 秒，支持首尾帧与多模态参考'],
+  ['happywan-prime', 'HappyWan Prime', '480P/720P/1080P，2–45 秒，支持首尾帧与多模态参考'],
+].map(([id, name, description]): ProviderModelSelection => ({ id, name, description, category: 'video', provider: 'apimart' }));
+
 export const APIMART_UPDATED_VIDEO_MODELS: readonly ProviderModelSelection[] = [
   ['flux-3-video', 'FLUX 3 Video', '5–20 秒，支持图片关键帧、视频续写和同步音频'],
   ['happyhorse-1.0', 'HappyHorse 1.0', '3–15 秒，支持参考图与视频编辑'],
@@ -214,7 +370,8 @@ export const APIMART_UPDATED_VIDEO_MODELS: readonly ProviderModelSelection[] = [
   ['kling-3.0-turbo', 'Kling 3.0 Turbo', '3–15 秒，720p/1080p，支持显式首帧'],
   ['pixverse-v6', 'Pixverse V6', '1–15 秒，支持多图参考和首尾帧过渡'],
   ['grok-imagine-1.5-video-ext', 'Grok Imagine 1.5 Video', '6–15 秒，最多 7 张参考图'],
-].map(([id, name, description]) => ({ id, name, description, category: 'video', provider: 'apimart' }));
+].map(([id, name, description]): ProviderModelSelection => ({ id, name, description, category: 'video', provider: 'apimart' }))
+  .concat(APIMART_OMNI_12_MODELS, APIMART_VIDEO_CATALOG_ADDITIONS);
 
 const APIMART_SEEDANCE_CAPABILITIES: Record<string, ApimartSeedanceCapability> = {
   ...NEW_VIDEO_CAPABILITIES,
@@ -234,32 +391,10 @@ const APIMART_SEEDANCE_CAPABILITIES: Record<string, ApimartSeedanceCapability> =
     omniVariant: 'preview', resolutions: ['720p'], maxImageReferences: 16,
     inputConstraints: { referenceVideo: { durationSeconds: { min: 1, max: 24 } } },
   },
-  'doubao-seedance-1-0-pro-fast': {
-    modelId: 'doubao-seedance-1-0-pro-fast',
-    resolutions: SD_1_RESOLUTIONS,
-    defaultResolution: '1080p',
-    ratios: COMMON_RATIOS,
-    defaultRatio: '16:9',
-    ratioField: 'aspect_ratio',
-    minDuration: 2,
-    maxDuration: 12,
-    defaultDuration: 5,
-    operations: ['text-to-video', 'image-to-video'],
-    maxImageReferences: 9,
-  },
-  'doubao-seedance-1-0-pro-quality': {
-    modelId: 'doubao-seedance-1-0-pro-quality',
-    resolutions: SD_1_RESOLUTIONS,
-    defaultResolution: '1080p',
-    ratios: COMMON_RATIOS,
-    defaultRatio: '16:9',
-    ratioField: 'aspect_ratio',
-    minDuration: 2,
-    maxDuration: 12,
-    defaultDuration: 5,
-    operations: ['text-to-video', 'image-to-video'],
-    maxImageReferences: 9,
-  },
+  [OMNI_12_FLASH_ID]: OMNI_12_CAPABILITY,
+  [OMNI_12_EXT_ID]: { ...OMNI_12_CAPABILITY, modelId: OMNI_12_EXT_ID, omniVariant: 'ext-1.2' },
+  'doubao-seedance-1-0-pro-fast': createApimartSeedance10ProCapability('doubao-seedance-1-0-pro-fast'),
+  'doubao-seedance-1-0-pro-quality': createApimartSeedance10ProCapability('doubao-seedance-1-0-pro-quality'),
   'doubao-seedance-1-5-pro': {
     modelId: 'doubao-seedance-1-5-pro',
     resolutions: SD_1_RESOLUTIONS,
@@ -279,60 +414,9 @@ const APIMART_SEEDANCE_CAPABILITIES: Record<string, ApimartSeedanceCapability> =
   'doubao-seedance-2.0-fast': createApimartSeedance2Capability('2.0-fast', 'doubao-seedance-2.0-fast'),
   'doubao-seedance-2.0-mini': createApimartSeedance2Capability('2.0-mini', 'doubao-seedance-2.0-mini'),
   'doubao-seedance-2.5': createApimartSeedance2Capability('2.5', 'doubao-seedance-2.5'),
-  'minimax-h3': {
-    modelId: 'MiniMax-H3',
-    resolutions: H3_RESOLUTIONS,
-    defaultResolution: '2K',
-    ratios: H3_RATIOS,
-    defaultRatio: '16:9',
-    ratioField: 'aspect_ratio',
-    minDuration: 4,
-    maxDuration: 15,
-    defaultDuration: 5,
-    operations: ['text-to-video', 'image-to-video', 'video-to-video'],
-    maxImageReferences: 9,
-    maxVideoReferences: 3,
-    maxAudioReferences: 3,
-    frameFields: { first: 'first_frame_image', last: 'last_frame_image' },
-    watermarkField: 'watermark',
-    defaultWatermark: false,
-  },
-  'minimax-h3-context-ir': {
-    modelId: 'MiniMax-H3-Context-IR',
-    resolutions: H3_RESOLUTIONS,
-    defaultResolution: '2K',
-    ratios: H3_RATIOS,
-    defaultRatio: '16:9',
-    ratioField: 'aspect_ratio',
-    minDuration: 4,
-    maxDuration: 15,
-    defaultDuration: 5,
-    operations: ['text-to-video', 'image-to-video', 'video-to-video'],
-    maxImageReferences: 9,
-    maxVideoReferences: 3,
-    maxAudioReferences: 3,
-    frameFields: { first: 'first_frame_image', last: 'last_frame_image' },
-    watermarkField: 'watermark',
-    defaultWatermark: false,
-  },
-  'minimax-h3-regeneration': {
-    modelId: 'MiniMax-H3-Regeneration',
-    resolutions: H3_RESOLUTIONS,
-    defaultResolution: '2K',
-    ratios: H3_RATIOS,
-    defaultRatio: '16:9',
-    ratioField: 'aspect_ratio',
-    minDuration: 4,
-    maxDuration: 15,
-    defaultDuration: 5,
-    operations: ['text-to-video', 'image-to-video', 'video-to-video'],
-    maxImageReferences: 9,
-    maxVideoReferences: 3,
-    maxAudioReferences: 3,
-    frameFields: { first: 'first_frame_image', last: 'last_frame_image' },
-    watermarkField: 'watermark',
-    defaultWatermark: false,
-  },
+  'minimax-h3': createApimartMiniMaxH3Capability('MiniMax-H3'),
+  'minimax-h3-context-ir': createApimartMiniMaxH3Capability('MiniMax-H3-Context-IR'),
+  'minimax-h3-regeneration': createApimartMiniMaxH3Capability('MiniMax-H3-Regeneration'),
 };
 
 function normalizeModelId(model: string): string {
@@ -350,38 +434,6 @@ export function getApimartSeedanceCapability(
 
 export function isApimartSeedanceModel(model?: string): boolean {
   return Boolean(getApimartSeedanceCapability(model));
-}
-
-/**
- * 将通用视频模型的能力声明（VideoModelCapability）适配为 UI 参数面板消费的能力视图。
- * 缺省字段按通用 Seedance 兜底补齐，使 general 模型也能按声明约束时长/分辨率/比例。
- */
-export function toSeedanceCapabilityView(
-  capability: VideoModelCapability | undefined,
-): ApimartSeedanceCapability | undefined {
-  if (!capability) return undefined;
-  const resolutions = capability.resolutions?.length ? capability.resolutions : ['480p', '720p', '1080p'];
-  return {
-    modelId: '',
-    resolutions,
-    defaultResolution: capability.defaultResolution ?? resolutions[resolutions.length - 1],
-    ratios: capability.ratios?.length ? capability.ratios : ['16:9', '9:16', '1:1', '4:3', '3:4', '21:9', 'adaptive'],
-    defaultRatio: capability.defaultRatio ?? '16:9',
-    ratioField: 'size',
-    ...(capability.durations?.length ? { durations: capability.durations } : {}),
-    minDuration: capability.minDuration ?? Math.min(...(capability.durations ?? [2])),
-    maxDuration: capability.maxDuration ?? Math.max(...(capability.durations ?? [15])),
-    defaultDuration: capability.defaultDuration ?? capability.durations?.[0] ?? 5,
-    automaticDurationValue: capability.automaticDurationValue,
-    audioField: capability.supportsAudio === false ? undefined : 'generate_audio',
-    defaultAudio: capability.supportsAudio === false ? false : true,
-    operations: ['text-to-video', 'image-to-video', 'video-to-video'],
-    maxImageReferences: capability.maxImageReferences ?? 9,
-    maxVideoReferences: capability.maxVideoReferences ?? 3,
-    maxAudioReferences: capability.maxAudioReferences ?? 3,
-    inputModeCapabilities: capability.inputModeCapabilities,
-    operationCapabilities: capability.operationCapabilities,
-  };
 }
 
 export function buildApimartSeedanceRequest(
@@ -512,9 +564,12 @@ function buildUpdatedVideoRequest(
   const first = params.firstFrameUrl?.trim() || firstRoles[0]?.url.trim();
   const last = params.lastFrameUrl?.trim() || lastRoles[0]?.url.trim();
   const hasFrames = Boolean(first || last);
-  if (last && !first) throw new Error('尾帧必须同时提供首帧');
-  if (hasFrames && !['happyhorse', 'wan3', 'kling-turbo', 'pixverse'].includes(variant ?? '')) throw new Error('该模型不支持显式首尾帧');
+  if (last && !first && variant !== 'happywan') throw new Error('尾帧必须同时提供首帧');
+  if (hasFrames && !['happyhorse', 'wan3', 'kling-v3', 'kling-turbo', 'pixverse', 'h3', 'magi', 'happywan', 'seedance-flash', 'zoe', 'kling-v4'].includes(variant ?? '')) {
+    throw new Error('该模型不支持显式首尾帧');
+  }
   if (last && (variant === 'happyhorse' || variant === 'kling-turbo')) throw new Error('该模型仅支持首帧，不支持尾帧');
+  if (last && capability.modelId === 'kling-v4-flash') throw new Error('Kling 4.0 Flash 仅支持首帧，不支持尾帧');
   if (hasFrames && (images.length || videos.length || audios.length)) throw new Error('首尾帧与参考素材不能同时使用');
   if (images.length > capability.maxImageReferences) throw new Error(`最多支持 ${capability.maxImageReferences} 张参考图`);
   if (videos.length > (capability.maxVideoReferences ?? 0)) throw new Error(`最多支持 ${capability.maxVideoReferences ?? 0} 个参考视频`);
@@ -522,7 +577,9 @@ function buildUpdatedVideoRequest(
   if (params.operation && !capability.operations.includes(params.operation)) throw new Error(`该模型不支持 ${params.operation}`);
   const allUrls = [...images, ...videos, ...audios, ...(first ? [first] : []), ...(last ? [last] : [])];
   if (allUrls.some((url) => !isRemoteMediaUrl(url))) throw new Error('参考素材必须是可访问的 HTTP/HTTPS URL');
-  const requiresPrompt = variant === 'pixverse' || (variant === 'happyhorse' && !first) || !allUrls.length;
+  const requiresPrompt = variant === 'kling-v3' || variant === 'pixverse' || variant === 'h3' || variant === 'magi' || variant === 'seedance-flash' || variant === 'zoe'
+    || (variant === 'kling-v4' && !hasFrames)
+    || (variant === 'happyhorse' && !first) || !allUrls.length;
   if (!prompt.trim() && requiresPrompt) throw new Error('提示词不能为空');
   const resolutionInput = params.resolution?.toLowerCase();
   const resolutionAlias = variant === 'flux3' && resolutionInput
@@ -538,10 +595,41 @@ function buildUpdatedVideoRequest(
   if (!Number.isInteger(duration) || duration !== capability.automaticDurationValue
     && (duration < capability.minDuration || duration > capability.maxDuration)) throw new Error('视频时长超出模型支持范围');
   const body: Record<string, unknown> = {
-    model: capability.modelId, prompt, resolution, duration, [capability.ratioField]: ratio,
+    model: capability.modelId, prompt, duration, [capability.ratioField]: ratio,
+    ...(variant === 'kling-v3' ? { mode: KLING_V3_MODES[resolution] } : { resolution }),
   };
   if (capability.audioField) body[capability.audioField] = params.generateAudio ?? capability.defaultAudio;
-  if (variant === 'wan3') {
+  if (variant === 'h3') {
+    if (audios.length && !images.length && !videos.length) throw new Error('参考音频不能单独使用，请搭配参考图或参考视频');
+    if (first) { body.first_frame_image = first; delete body.aspect_ratio; }
+    if (last) body.last_frame_image = last;
+    if (images.length) body.image_urls = images;
+    if (videos.length) body.video_urls = videos;
+    if (audios.length) body.audio_urls = audios;
+    body.watermark = params.watermark ?? false;
+  } else if (variant === 'magi' || variant === 'happywan' || variant === 'seedance-flash' || variant === 'zoe' || variant === 'kling-v4') {
+    if (variant === 'zoe' && audios.length && !images.length && !videos.length) {
+      throw new Error('参考音频不能单独使用，请搭配参考图或参考视频');
+    }
+    if (hasFrames) {
+      body.image_with_roles = [
+        ...(first ? [{ url: first, role: 'first_frame' }] : []),
+        ...(last ? [{ url: last, role: 'last_frame' }] : []),
+      ];
+      if (variant === 'magi' || variant === 'kling-v4') delete body.aspect_ratio;
+      if (variant === 'seedance-flash') body.size = 'adaptive';
+    } else if (images.length || videos.length || audios.length) {
+      body.omni_reference_task_type = 'reference';
+      if (images.length) {
+        body.image_urls = images;
+        if (variant === 'happywan') body.generation_type = 'reference';
+      }
+      if (videos.length) body.video_urls = videos;
+      if (audios.length) body.audio_urls = audios;
+    } else if (variant === 'kling-v4' && ratio === 'auto') {
+      delete body.aspect_ratio;
+    }
+  } else if (variant === 'wan3') {
     if (hasFrames) body.image_with_roles = [
       ...(first ? [{ url: first, role: 'first_frame' }] : []),
       ...(last ? [{ url: last, role: 'last_frame' }] : []),
@@ -556,6 +644,9 @@ function buildUpdatedVideoRequest(
       if (images.length > 5) throw new Error('HappyHorse 视频编辑最多支持 5 张参考图');
       body.video_url = videos[0]; delete body.duration; delete body.aspect_ratio;
     }
+  } else if (variant === 'kling-v3') {
+    const frames = first ? [first, ...(last ? [last] : [])] : images;
+    if (frames.length) body.image_urls = frames;
   } else if (variant === 'kling-turbo') {
     if (images.length) throw new Error('Kling Turbo 请将图片明确设置为首帧');
     if (first) { body.first_frame_image = first; delete body.aspect_ratio; }
@@ -578,6 +669,8 @@ function buildOmniRequest(
   prompt: string,
   params: ApimartSeedanceRequestParams,
 ): Record<string, unknown> {
+  const variant = capability.omniVariant;
+  const isOmni12 = variant === 'flash-1.2' || variant === 'ext-1.2';
   const images = (params.imageUrls ?? []).filter(Boolean);
   const videos = (params.videoUrls ?? []).filter(Boolean);
   const first = params.firstFrameUrl?.trim();
@@ -586,9 +679,10 @@ function buildOmniRequest(
   if (params.audioUrls?.length) throw new Error('Omni 不支持参考音频');
   if (params.operation && !capability.operations.includes(params.operation)) throw new Error('Omni 不支持该生成方式');
   if (videos.length > 1) throw new Error('Omni 最多支持 1 个参考视频');
+  if (isOmni12 && !prompt.trim()) throw new Error('Omni 1.2 提示词不能为空');
   if (!prompt.trim() && !images.length && !videos.length && !first && !last) throw new Error('提示词或参考素材至少提供一项');
-  if (capability.omniVariant === 'ext' && !prompt.trim()) throw new Error('Omni Ext 提示词不能为空');
-  if (last && capability.omniVariant !== 'flash') throw new Error('该 Omni 模型不支持尾帧，请使用 Gemini Omni 1.1 Flash');
+  if (variant === 'ext' && !prompt.trim()) throw new Error('Omni Ext 提示词不能为空');
+  if (last && (variant === 'ext' || variant === 'preview')) throw new Error('该 Omni 模型不支持尾帧，请使用 Gemini Omni 1.1 Flash');
   if (last && !first) throw new Error('Omni 尾帧必须同时提供首帧');
   if (images.length + Number(Boolean(first)) + Number(Boolean(last)) > capability.maxImageReferences) {
     throw new Error(`Omni 图片与首尾帧合计最多 ${capability.maxImageReferences} 张`);
@@ -603,7 +697,24 @@ function buildOmniRequest(
   if (!capability.ratios.includes(ratio)) throw new Error('Omni 比例仅支持 16:9 / 9:16');
   const body: Record<string, unknown> = { model: capability.modelId, prompt, resolution };
   if (!videos.length) body.aspect_ratio = ratio;
-  if (capability.omniVariant === 'ext') {
+  if (isOmni12) {
+    if (variant === 'ext-1.2' && first && (images.length || videos.length)) {
+      throw new Error('Omni 1.2 Ext 首尾帧不能混用普通参考图或视频');
+    }
+    if (first) body.first_frame_image = first;
+    if (last) body.last_frame_image = last;
+    if (images.length) body.image_urls = images;
+    if (!videos.length) {
+      const duration = params.duration ?? capability.defaultDuration;
+      const maxDuration = last ? 10 : capability.maxDuration;
+      if (duration === undefined || !Number.isInteger(duration) || duration < capability.minDuration || duration > maxDuration) {
+        throw new Error(`Omni 1.2 时长必须是 ${capability.minDuration}–${maxDuration} 秒的整数`);
+      }
+      body.duration = duration;
+    } else if (variant === 'ext-1.2') {
+      body.omni_reference_task_type = 'edit';
+    }
+  } else if (variant === 'ext') {
     if (first && images.length) throw new Error('Omni Ext 首帧模式不能混用参考图');
     const referenceImages = first ? [first] : images;
     if (referenceImages.length && ![1, 3].includes(referenceImages.length)) throw new Error('Omni Ext 参考图只能为 1 张或 3 张');
@@ -618,7 +729,7 @@ function buildOmniRequest(
       }
       body.duration = duration;
     }
-  } else if (capability.omniVariant === 'flash') {
+  } else if (variant === 'flash') {
     if (first) body.first_frame_image = first;
     if (last) body.last_frame_image = last;
     if (images.length) body.image_urls = images;

@@ -1,7 +1,8 @@
 /**
  * shotlistPromptService — 回归测试：分镜表精确镜头提示词。
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import * as imageCrops from '../../src/components/nodes/shared/image/imageUtils';
 import type { BaseNodeData } from '../../src/types';
 import { buildShotlistRowMentionId, parseShotlistRowMentionId } from '../../src/types/shotlist';
 import { applyGenerationCameraPrompt, expandShotlistRowMentions, resolveSingleShotlistRowReference } from '../../src/services/shotlistPromptService';
@@ -22,7 +23,84 @@ const frame: { id: string; data: BaseNodeData } = { id: 'frame', data: {
 } };
 const mention = '@{sheet/shot/stable-row:本集分镜·第1镜}';
 
+it('对话和生成请求各自裁一次同一格，重复引用沿用第一次的图片编号', async () => {
+  const urls = ['data:image/png;base64,QQ==', 'data:image/png;base64,Qg=='];
+  const crop = vi.spyOn(imageCrops, 'cropImageCell').mockImplementation(async (_url, col) => ({
+    dataUrl: urls[col], width: 1, height: 1,
+  }));
+  useAppStore.setState(useAppStore.getInitialState(), true);
+  useAppStore.setState({ nodes: [{ id: 'grid', type: 'ai-storyboard', position: { x: 0, y: 0 },
+    data: { type: 'ai-storyboard', label: '分镜', imageUrl: 'grid.png', storyboardRows: 1, storyboardCols: 2 } }] });
+  const prompt = '@{grid/cell/1:右} @{grid/cell/0:左} @{grid/cell/1:再看右格}';
+  try {
+    const chat = await resolvePromptToChatContent(prompt);
+    expect(chat.textContent).toBe('图片1 图片2 图片1');
+    expect(chat.content).toEqual([{ type: 'text', text: chat.textContent },
+      ...[urls[1], urls[0]].map((url) => ({ type: 'image_url', image_url: { url } }))]);
+    expect(crop.mock.calls.map(([, col]) => col)).toEqual([1, 0]);
+    crop.mockClear();
+    const generation = await resolvePromptWithMediaRefs(prompt, { preserveBindings: true });
+    expect(generation.prompt).toBe(chat.textContent);
+    expect(generation.imageUrls).toEqual([urls[1], urls[0]]);
+    expect(generation.segments?.flatMap((part) => typeof part === 'string' ? [] : [part.reference.url])).toEqual([urls[1], urls[0], urls[1]]);
+    expect(crop.mock.calls.map(([, col]) => col)).toEqual([1, 0]);
+  } finally {
+    crop.mockRestore();
+    useAppStore.setState(useAppStore.getInitialState(), true);
+  }
+});
+
+it('不同分镜格共用覆盖图时按实际图片编号，并保留每次引用的分镜格', async () => {
+  const shared = 'data:image/png;base64,QQ==', other = 'data:image/png;base64,Qg==';
+  useAppStore.setState(useAppStore.getInitialState(), true);
+  useAppStore.setState({ nodes: [{ id: 'grid', type: 'ai-storyboard', position: { x: 0, y: 0 },
+    data: { type: 'ai-storyboard', label: '分镜', storyboardRows: 1, storyboardCols: 3,
+      storyboardOverrides: [{ url: shared }, { url: other }, { url: shared }] } }] });
+  const prompt = '原文图片3 @{grid/cell/2:右} @{grid/cell/0:左} @{grid/cell/1:中} @{grid/cell/0:再看左格}';
+  const expected = '原文图片3 图片1 图片1 图片2 图片1';
+  try {
+    const image = await resolvePromptWithImageRefs(prompt);
+    expect(image.prompt).toBe(expected);
+    expect(image.imageUrls).toEqual([shared, other]);
+    const video = await resolvePromptWithMediaRefs(prompt, { preserveBindings: true });
+    expect(video.prompt).toBe(expected);
+    expect(video.imageUrls).toEqual(image.imageUrls);
+    expect(video.segments?.flatMap((part) => typeof part === 'string' ? [] : [part.reference.sourceNodeId]))
+      .toEqual(['grid/cell/2', 'grid/cell/0', 'grid/cell/1', 'grid/cell/0']);
+    const chat = await resolvePromptToChatContent(prompt);
+    expect(chat.textContent).toBe(expected);
+    expect(chat.content).toEqual([{ type: 'text', text: expected },
+      ...[shared, other].map((url) => ({ type: 'image_url', image_url: { url } }))]);
+  } finally {
+    useAppStore.setState(useAppStore.getInitialState(), true);
+  }
+});
+
 describe('分镜表精确镜头提示词', () => {
+  it.each([
+    ['文生视频', '', 'integrated_multimodal_description'],
+    ['首帧', 'For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.', 'integrated_multimodal_description'],
+    ['首尾帧', 'How the reference pictures align with the target video — Picture 1 (from Shot 1) aligns with the 0.00-second mark of the target video; Picture 2 (from Shot 1) aligns with the 8.00-second mark of the target video.', 'integrated_multimodal_description'],
+    ['尾帧', 'How the reference pictures align with the target video — <Picture 1> (from [Shot 1]) aligns with the 6.00-second mark of the target video.', 'integrated_multimodal_description'],
+    ['参考', 'subject_definitions: <Subject 1> is a woman.\n\nsummary: A woman speaks.\n\nretention_analysis: Keep her appearance.', 'detailed_description'],
+  ])('H3 %s 只在画面段合并一次最新摄影参数', (_mode, prefix, visualSection) => {
+    const text = [prefix, `${visualSection}: [Shot 1] She says <d>[Chinese] 回家吧。</d> against soft shadows.`,
+      'overall_soundscape: Light wind.', 'non_diegetic_music: N/A'].filter(Boolean).join('\n\n');
+    const settings = { cinematography: { cameraId: 'arri-alexa-35', depthOfField: 'shallow' as const } };
+    const result = applyGenerationCameraPrompt(text, [], settings);
+    const [visual, sound] = result.split('overall_soundscape:');
+    expect(visual).toContain('camera reference: ARRI ALEXA 35');
+    expect(visual).toContain('<d>[Chinese] 回家吧。</d>');
+    expect(sound).toBe(' Light wind.\n\nnon_diegetic_music: N/A');
+    expect(applyGenerationCameraPrompt(result, [], settings)).toBe(result);
+
+    const edited = applyGenerationCameraPrompt(result, [], { cinematography: { depthOfField: 'deep' } });
+    expect(edited.match(/Camera settings:/g)).toHaveLength(1);
+    expect(edited).not.toContain('ARRI ALEXA 35');
+    expect(edited.split('overall_soundscape:')[0]).toContain('deep depth of field');
+    expect(text).not.toContain('Camera settings:');
+  });
+
   it('普通视频与精确镜头引用都编译视频自己的器材和效果，覆盖只写入本次请求', () => {
     const node = sheet();
     node.data.shotlistCinematography = { cameraId: 'arri-alexa-35', focalLengthMm: 85, apertureT: 2.8 };

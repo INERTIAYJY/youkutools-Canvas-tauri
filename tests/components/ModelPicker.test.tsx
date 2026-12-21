@@ -34,6 +34,37 @@ vi.mock('react', async () => ({
 vi.mock('react-dom', () => ({ createPortal: (child: unknown) => child }));
 
 import ModelPicker, { ModelMenu } from '../../src/components/shared/ModelPicker';
+import { trackModelMenuPosition } from '../../src/components/shared/modelMenuPosition';
+
+describe('模型菜单与触发按钮的间距', () => {
+  it.each([false, true])('上下翻转、靠右避让与卸载（玻璃 %s）', (glass) => {
+    vi.stubGlobal('window', Object.assign(new EventTarget(), { innerWidth: 800, innerHeight: 700 }));
+    vi.stubGlobal('document', new EventTarget());
+    let top = 500;
+    const trigger = { getBoundingClientRect: () => ({ top, bottom: top + 32, left: 620 }) } as HTMLElement;
+    const panel = {
+      style: {}, dataset: glass ? { liquidMenu: '' } : {}, offsetWidth: 380, offsetHeight: 360,
+    } as HTMLElement;
+    const stop = trackModelMenuPosition(trigger, panel);
+    const gap = glass ? 12 : 4;
+    expect(panel.style.width).toBe('380px');
+    expect(panel.style.maxHeight).toBe('360px');
+    expect(panel.style.left).toBe('412px');
+    expect(panel.style.top).toBe(`${top - gap - 360}px`);
+    expect(panel.dataset.placement).toBe('above');
+    top = 80;
+    document.dispatchEvent(new Event('scroll'));
+    expect(panel.style.top).toBe(`${top + 32 + gap}px`);
+    expect(panel.dataset.placement).toBe('below');
+    top = 334;
+    window.dispatchEvent(new Event('resize'));
+    expect(panel.style.maxHeight).toBe(`${334 - gap - 8}px`);
+    stop();
+    top = 500;
+    window.dispatchEvent(new Event('resize'));
+    expect(panel.style.maxHeight).toBe(`${334 - gap - 8}px`);
+  });
+});
 
 interface ElementLike { type: unknown; props: Record<string, unknown> & { children?: unknown } }
 function elements(node: unknown): ElementLike[] {
@@ -91,6 +122,23 @@ beforeEach(() => {
 });
 
 describe('公共 ModelMenu', () => {
+  it('空目录只展示宿主提供的操作，操作获得焦点并独立于模型选择', () => {
+    const action = { label: '打开设置', onClick: vi.fn() };
+    const options = props({ groups: [], emptyText: '当前没有可选模型', emptyAction: action });
+    const nodes = renderMenu(options);
+    const button = nodes.find((node) => node.props.role === 'menuitem')!;
+    expect(button.props.children).toBe(action.label);
+    expect(button.props['data-model-menu-control']).toBe('');
+    const control = fakeControl();
+    hooks.refs[0].current = fakeMenu([control]);
+    hooks.layouts.splice(0).forEach((fn) => fn());
+    expect(control.focus).toHaveBeenCalledExactlyOnceWith({ preventScroll: true });
+    invoke(button, 'onClick', event());
+    expect(action.onClick).toHaveBeenCalledOnce();
+    expect(options.onChange).not.toHaveBeenCalled();
+    expect(renderMenu(props({ groups: [] })).some((node) => node.props.role === 'menuitem')).toBe(false);
+  });
+
   it('折叠内容不进入焦点树，禁用厂商不会展开或选中', () => {
     const options = props({ expandedGroupIds: ['locked'] });
     const nodes = renderMenu(options);

@@ -1,15 +1,18 @@
 //! 项目内可重建的缩略图缓存；原图读取授权与派生文件写入始终在原生侧复核。
 
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine};
+use image::codecs::{jpeg::JpegDecoder, png::PngDecoder, webp::WebPDecoder};
+use image::{DynamicImage, ImageDecoder, ImageFormat, Limits};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Runtime, Webview};
-use tauri::ipc::{InvokeBody, Request};
+use tauri::ipc::{InvokeBody, InvokeResponseBody, Request, Response};
 
 use crate::path_policy::{
     authorize_existing_plain_directory, authorize_existing_plain_file, ensure_trusted_caller,
@@ -20,10 +23,26 @@ const CACHE_DIRECTORY: &str = ".thumbnail";
 const CACHE_MAGIC: &[u8; 8] = b"ACTHMB01";
 const CACHE_HEADER_BYTES: usize = 8 + 32 + 4 + 4 + 32;
 const MAX_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
-const MAX_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
+// 与 canvasImagePreviewCache.ts 的 MAX_ENCODED_BYTES 配套，超过它的小图也不能直显。
+const WEBVIEW_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_NATIVE_SOURCE_EDGE: u32 = 16_384;
+const MAX_NATIVE_SOURCE_PIXELS: u64 = 160_000_000;
+// 9984 × 6144 的 JPEG/WebP 含解码工作区会超过 512 MiB；这是单任务上限，按需分配。
+const NATIVE_PREVIEW_WORKING_BYTES: u64 = 1024 * 1024 * 1024;
+const PNG_DECODER_WORKING_BYTES: u64 = 16 * 1024 * 1024;
+// JPEG 的渐进系数和 WebP 的解码临时表面可能随原图像素数增长。
+const JPEG_WEBP_SCRATCH_BYTES_PER_PIXEL: u64 = 8;
 const WRITE_METADATA_HEADER: &str = "x-aic-thumbnail-meta";
 const MAX_WRITE_METADATA_BYTES: usize = 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static NATIVE_PREVIEW_SLOT: Mutex<()> = Mutex::new(());
+#[cfg(windows)]
+const HIDE_CACHE_ERROR: &str = "无法隐藏缩略图缓存目录";
+#[cfg(windows)]
+const AGENT_WORKSPACE_DIRECTORY: &str = ".agent-workspace";
+#[cfg(windows)]
+const AGENT_WORKSPACE_ERROR: &str = "无法创建或隐藏项目 Agent 工作目录";
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -206,7 +225,7 @@ fn read_cache(
     validate_descendant(root, &path, false).ok()?;
     // 从 macOS/Linux 移来的点目录，在 Windows 上首次命中时也补齐隐藏属性。
     #[cfg(windows)]
-    windows_files::hide(&root.join(CACHE_DIRECTORY)).ok()?;
+    windows_files::hide_directory(&root.join(CACHE_DIRECTORY), HIDE_CACHE_ERROR).ok()?;
     let mut file = File::open(&path).ok()?;
     let size = file.metadata().ok()?.len();
     if size <= CACHE_HEADER_BYTES as u64 || size > (CACHE_HEADER_BYTES + MAX_PREVIEW_BYTES) as u64 {
@@ -236,45 +255,266 @@ fn read_cache(
     Some((bytes, width, height))
 }
 
+fn reserve_native_decode(
+    limits: &mut Limits,
+    width: u32,
+    height: u32,
+    decoded_bytes: u64,
+    scratch_bytes_per_pixel: u64,
+) -> Option<()> {
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels == 0 || pixels > MAX_NATIVE_SOURCE_PIXELS {
+        return None;
+    }
+    limits.check_dimensions(width, height).ok()?;
+    let padded_pixels = u64::from(width.next_multiple_of(32)) * u64::from(height.next_multiple_of(32));
+    let scratch = padded_pixels.checked_mul(scratch_bytes_per_pixel)?;
+    limits.reserve(decoded_bytes.checked_add(scratch)?).ok()
+}
+
+fn decode_native_preview(
+    mut decoder: impl ImageDecoder,
+    mut limits: Limits,
+    max_edge: u32,
+    source_bytes: u64,
+    scratch_bytes_per_pixel: u64,
+) -> Option<(Vec<u8>, u32, u32)> {
+    let (width, height) = decoder.dimensions();
+    // 小图沿用前端受限直显。文件体积超出 WebView 预算时仍须原生转码，不能放大。
+    let fits = width.max(height) <= max_edge;
+    if fits && source_bytes <= WEBVIEW_SOURCE_BYTES {
+        return None;
+    }
+    reserve_native_decode(&mut limits, width, height, decoder.total_bytes(), scratch_bytes_per_pixel)?;
+    decoder.set_limits(limits).ok()?;
+    let orientation = decoder.orientation().ok();
+    let mut preview = {
+        let original = DynamicImage::from_decoder(decoder).ok()?;
+        if fits { original } else { original.thumbnail(max_edge, max_edge) }
+    };
+    // 旋转小图，避免为原图再分配一份解码缓冲。
+    if let Some(orientation) = orientation {
+        preview.apply_orientation(orientation);
+    }
+    let mut preview = DynamicImage::ImageRgba8(preview.into_rgba8());
+    let mut encoded = Cursor::new(Vec::new());
+    preview.write_to(&mut encoded, ImageFormat::Png).ok()?;
+    if encoded.get_ref().len() > MAX_PREVIEW_BYTES {
+        preview = preview.thumbnail(max_edge / 2, max_edge / 2);
+        encoded = Cursor::new(Vec::new());
+        preview.write_to(&mut encoded, ImageFormat::Png).ok()?;
+    }
+    (encoded.get_ref().len() <= MAX_PREVIEW_BYTES)
+        .then(|| (encoded.into_inner(), preview.width(), preview.height()))
+}
+
+fn read_native_preview_input(root: &Path, source: &Path) -> Option<Vec<u8>> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    let _parent_leases = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).share_mode(FILE_SHARE_READ.0);
+        windows_files::pin_directory_chain(source.parent()?, "无法安全读取缩略图原图").ok()?
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW | O_NONBLOCK：拒绝跟随末级链接或阻塞在被替换的管道上。
+        #[cfg(target_os = "macos")]
+        options.custom_flags(0x100 | 0x4);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        options.custom_flags(0x20000 | 0x800);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        options.custom_flags(0x8000 | 0x800);
+    }
+    validate_descendant(root, source, false).ok()?;
+    let file = options.open(source).ok()?;
+    let metadata = file.metadata().ok()?;
+    let size = metadata.len();
+    if !metadata.is_file() || is_link(&metadata) || size == 0 || size > MAX_SOURCE_BYTES {
+        return None;
+    }
+    let current = || {
+        validate_descendant(root, source, false).ok()?;
+        if crate::path_policy::canonicalize_simplified(source).ok()? != source {
+            return None;
+        }
+        let latest = fs::symlink_metadata(source).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.dev() != latest.dev() || metadata.ino() != latest.ino() {
+                return None;
+            }
+        }
+        (size == latest.len() && metadata.modified().ok()? == latest.modified().ok()?).then_some(())
+    };
+    current()?;
+    let mut bytes = Vec::with_capacity(size as usize);
+    (&file).take(size + 1).read_to_end(&mut bytes).ok()?;
+    current()?;
+    (bytes.len() as u64 == size).then_some(bytes)
+}
+
+fn native_preview(root: &Path, source: &Path, max_edge: u32) -> Option<(Vec<u8>, u32, u32)> {
+    // 低内存模式的首次预览与超限原图共用同一个解码槽，且只返回小图。
+    let _permit = NATIVE_PREVIEW_SLOT.try_lock().ok()?;
+    let bytes = read_native_preview_input(root, source)?;
+    let size = bytes.len() as u64;
+    let format = image::guess_format(&bytes).ok()?;
+    let input = Cursor::new(bytes);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_NATIVE_SOURCE_EDGE);
+    limits.max_image_height = Some(MAX_NATIVE_SOURCE_EDGE);
+    // 预留缩放与旋转两份高位深像素、编码输出，以及 PNG 解码器的独立工作区。
+    let preview = u64::from(max_edge).pow(2).checked_mul(32)?;
+    let decoder = if format == ImageFormat::Png { PNG_DECODER_WORKING_BYTES } else { 0 };
+    limits.max_alloc = Some(NATIVE_PREVIEW_WORKING_BYTES.checked_sub(size)?.checked_sub(preview)?
+        .checked_sub(MAX_PREVIEW_BYTES as u64)?.checked_sub(decoder)?);
+    match format {
+        ImageFormat::Png => {
+            let mut png_limits = limits.clone();
+            png_limits.max_alloc = Some(PNG_DECODER_WORKING_BYTES);
+            let decoder = PngDecoder::with_limits(input, png_limits).ok()?;
+            if decoder.is_apng().ok()? {
+                return None;
+            }
+            limits.reserve(PNG_DECODER_WORKING_BYTES).ok()?;
+            decode_native_preview(decoder, limits, max_edge, size, 0)
+        }
+        ImageFormat::Jpeg => decode_native_preview(
+            JpegDecoder::new(input).ok()?, limits, max_edge, size, JPEG_WEBP_SCRATCH_BYTES_PER_PIXEL,
+        ),
+        ImageFormat::WebP => {
+            let decoder = WebPDecoder::new(input).ok()?;
+            if decoder.has_animation() {
+                return None;
+            }
+            decode_native_preview(decoder, limits, max_edge, size, JPEG_WEBP_SCRATCH_BYTES_PER_PIXEL)
+        }
+        _ => None,
+    }
+}
+
 #[cfg(windows)]
 mod windows_files {
-    use std::os::windows::ffi::OsStrExt;
-    use std::path::Path;
+    use std::fs::{File, OpenOptions};
+    use std::mem::size_of;
+    use std::os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    };
+    use std::path::{Component, Path, Prefix};
+    use windows::{
+        core::PCWSTR,
+        Win32::{
+            Foundation::{HANDLE, MAX_PATH},
+            Storage::FileSystem::{
+                FileBasicInfo, MoveFileExW, SetFileInformationByHandle, FILE_ATTRIBUTE_HIDDEN,
+                FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+                FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+                MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+            },
+        },
+    };
 
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetFileAttributesW(path: *const u16) -> u32;
-        fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32;
-        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
-    }
+    use super::is_link;
 
-    fn wide(path: &Path) -> Vec<u16> {
-        path.as_os_str().encode_wide().chain(Some(0)).collect()
-    }
-
-    pub fn hide(path: &Path) -> Result<(), String> {
-        let path = wide(path);
-        // SAFETY: 两个调用只使用存活且以 NUL 终止的 UTF-16 路径，不持有指针。
-        let attributes = unsafe { GetFileAttributesW(path.as_ptr()) };
-        if attributes == u32::MAX {
-            return Err("无法隐藏缩略图缓存目录".into());
+    fn wide(path: &Path) -> std::io::Result<Vec<u16>> {
+        let mut encoded: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        if encoded.len() < MAX_PATH as usize {
+            return Ok(encoded);
         }
-        if attributes & 0x2 == 0
-            && unsafe { SetFileAttributesW(path.as_ptr(), attributes | 0x2) } == 0
-        {
-            return Err("无法隐藏缩略图缓存目录".into());
+        let absolute = std::path::absolute(path)?;
+        let Some(Component::Prefix(prefix)) = absolute.components().next() else {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        };
+        let (verbatim, skip) = match prefix.kind() {
+            Prefix::Disk(_) => (r"\\?\", 0),
+            Prefix::UNC(..) => (r"\\?\UNC\", 2),
+            _ => ("", 0),
+        };
+        encoded.clear();
+        encoded.extend(verbatim.encode_utf16());
+        encoded.extend(absolute.as_os_str().encode_wide().skip(skip).chain(Some(0)));
+        Ok(encoded)
+    }
+
+    fn directory_attributes(file: &File, error: &'static str) -> Result<u32, String> {
+        let info = file.metadata().map_err(|_| error)?;
+        if !info.is_dir() || is_link(&info) {
+            return Err(error.into());
+        }
+        Ok(info.file_attributes())
+    }
+
+    fn pin_directory(path: &Path, access: u32, error: &'static str) -> Result<File, String> {
+        // 句柄不跟随重解析点，也不共享 DELETE，避免已核对路径在修改期间换位。
+        let file = OpenOptions::new()
+            .access_mode(access)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+            .open(path)
+            .map_err(|_| error)?;
+        directory_attributes(&file, error)?;
+        Ok(file)
+    }
+
+    pub fn pin_directory_chain(path: &Path, error: &'static str) -> Result<Vec<File>, String> {
+        let mut ancestors: Vec<_> = path
+            .ancestors()
+            .filter(|path| !path.as_os_str().is_empty())
+            .collect();
+        ancestors.reverse();
+        ancestors
+            .into_iter()
+            .map(|path| pin_directory(path, FILE_READ_ATTRIBUTES.0, error))
+            .collect()
+    }
+
+    pub fn hide_directory(path: &Path, error: &'static str) -> Result<(), String> {
+        let reader = pin_directory(path, FILE_READ_ATTRIBUTES.0, error)?;
+        if directory_attributes(&reader, error)? & FILE_ATTRIBUTE_HIDDEN.0 != 0 {
+            return Ok(());
+        }
+        let writer = pin_directory(path, FILE_READ_ATTRIBUTES.0 | FILE_WRITE_ATTRIBUTES.0, error)?;
+        let info = FILE_BASIC_INFO {
+            FileAttributes: directory_attributes(&writer, error)? | FILE_ATTRIBUTE_HIDDEN.0,
+            // FILE_BASIC_INFO 中的零时间字段保持原值。
+            ..Default::default()
+        };
+        // SAFETY: FILE_BASIC_INFO 的布局与 FileBasicInfo 一致，句柄和缓冲区在调用期间有效。
+        unsafe {
+            SetFileInformationByHandle(
+                HANDLE(writer.as_raw_handle()),
+                FileBasicInfo,
+                std::ptr::addr_of!(info).cast(),
+                size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        }
+        .map_err(|_| error)?;
+        if directory_attributes(&writer, error)? & FILE_ATTRIBUTE_HIDDEN.0 == 0 {
+            return Err(error.into());
         }
         Ok(())
     }
 
     pub fn replace(source: &Path, destination: &Path) -> Result<(), String> {
-        let source = wide(source);
-        let destination = wide(destination);
+        const ERROR: &str = "缩略图缓存原子写入失败";
+        let source = wide(source).map_err(|_| ERROR)?;
+        let destination = wide(destination).map_err(|_| ERROR)?;
         // SAFETY: 路径均来自已验证的同一缓存目录，UTF-16 缓冲区存活至调用返回。
-        if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), 0x1 | 0x8) } == 0 {
-            return Err("缩略图缓存原子写入失败".into());
+        unsafe {
+            MoveFileExW(
+                PCWSTR(source.as_ptr()),
+                PCWSTR(destination.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
         }
-        Ok(())
+        .map_err(|_| ERROR.into())
     }
 }
 
@@ -287,7 +527,7 @@ fn ensure_cache_directory(root: &Path) -> Result<PathBuf, String> {
     }
     validate_descendant(root, &directory, true)?;
     #[cfg(windows)]
-    windows_files::hide(&directory)?;
+    windows_files::hide_directory(&directory, HIDE_CACHE_ERROR)?;
     Ok(directory)
 }
 
@@ -309,7 +549,7 @@ pub(crate) fn read_cache_file(root: &Path, name: &str, max_bytes: usize) -> Opti
     let path = root.join(CACHE_DIRECTORY).join(name);
     validate_descendant(root, &path, false).ok()?;
     #[cfg(windows)]
-    windows_files::hide(&root.join(CACHE_DIRECTORY)).ok()?;
+    windows_files::hide_directory(&root.join(CACHE_DIRECTORY), HIDE_CACHE_ERROR).ok()?;
     let file = File::open(path).ok()?;
     let size = file.metadata().ok()?.len();
     if size == 0 || size > max_bytes as u64 {
@@ -397,7 +637,7 @@ fn publish_cache_parts(
         Ok(true)
     })();
     // 只清理本次 create_new 创建的临时文件，从不遍历或删除缓存目录里的用户文件。
-    if validate_descendant(root, &temporary, false).is_ok() {
+    if !matches!(result, Ok(true)) && validate_descendant(root, &temporary, false).is_ok() {
         let _ = fs::remove_file(&temporary);
     }
     result
@@ -422,6 +662,143 @@ fn ensure_main<R: Runtime>(webview: &Webview<R>) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn agent_workspace_project_root<R: Runtime>(
+    webview: &Webview<R>,
+    project_dir: &str,
+    native_project_id: Option<String>,
+) -> Result<PathBuf, String> {
+    use crate::path_policy::{canonicalize_simplified, verified_user_storage_root};
+    use tauri::Manager;
+
+    let app = webview.app_handle();
+    let requested = Path::new(project_dir);
+    if requested
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(AGENT_WORKSPACE_ERROR.into());
+    }
+    let root = authorize_existing_plain_directory(app, project_dir).map_err(|_| AGENT_WORKSPACE_ERROR)?;
+    for ancestor in requested.ancestors().filter(|path| !path.as_os_str().is_empty()) {
+        let info = fs::symlink_metadata(ancestor).map_err(|_| AGENT_WORKSPACE_ERROR)?;
+        if !info.is_dir() || is_link(&info) {
+            return Err(AGENT_WORKSPACE_ERROR.into());
+        }
+    }
+    if let Some(id) = native_project_id {
+        let bound_root =
+            crate::native_project_media::resolve_native_project_media_root(webview.clone(), id)
+                .map_err(|_| AGENT_WORKSPACE_ERROR)?;
+        if root != PathBuf::from(bound_root) {
+            return Err(AGENT_WORKSPACE_ERROR.into());
+        }
+    } else {
+        // 旧项目的素材根没有原生登记，必须处于当前设置的保存根下，且不能经过新项目目录。
+        let base = match verified_user_storage_root(app).map_err(|_| AGENT_WORKSPACE_ERROR)? {
+            Some(base) => base,
+            None => app
+                .path()
+                .app_data_dir()
+                .map_err(|_| AGENT_WORKSPACE_ERROR)?
+                .join("data"),
+        };
+        let base = canonicalize_simplified(&base).map_err(|_| AGENT_WORKSPACE_ERROR)?;
+        if !root.starts_with(&base) || root == base {
+            return Err(AGENT_WORKSPACE_ERROR.into());
+        }
+        for ancestor in root.ancestors().take_while(|path| *path != base.as_path()) {
+            if !matches!(
+                fs::symlink_metadata(ancestor.join(".ai-canvas-native-project.json")),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Err(AGENT_WORKSPACE_ERROR.into());
+            }
+        }
+    }
+    Ok(root)
+}
+
+#[cfg(windows)]
+fn ensure_agent_workspace_directory(root: &Path) -> Result<(), String> {
+    let _root_guards = windows_files::pin_directory_chain(root, AGENT_WORKSPACE_ERROR)?;
+    let directory = root.join(AGENT_WORKSPACE_DIRECTORY);
+    match fs::create_dir(&directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return Err(AGENT_WORKSPACE_ERROR.into()),
+    }
+    validate_descendant(root, &directory, true).map_err(|_| AGENT_WORKSPACE_ERROR)?;
+    windows_files::hide_directory(&directory, AGENT_WORKSPACE_ERROR)
+}
+
+#[tauri::command]
+pub async fn prepare_project_agent_workspace<R: Runtime>(
+    webview: Webview<R>,
+    project_dir: String,
+    native_project_id: Option<String>,
+) -> Result<(), String> {
+    ensure_trusted_caller(&webview)?;
+    if webview.label() != "main" {
+        return Err("项目 Agent 工作目录仅允许主窗口准备".into());
+    }
+    #[cfg(windows)]
+    {
+        crate::io_queue::NATIVE_WRITE.run("项目工作目录准备失败", move || {
+            let root = agent_workspace_project_root(&webview, &project_dir, native_project_id)?;
+            ensure_agent_workspace_directory(&root)
+        }).await
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (project_dir, native_project_id);
+        Ok(())
+    }
+}
+
+fn prepare_thumbnail(
+    root: &Path,
+    source: &Path,
+    max_edge: u32,
+    generate_on_miss: bool,
+) -> Result<PreparedThumbnail, String> {
+    let identity = source_identity(root, source, max_edge)?;
+    let cached = read_cache(root, &identity, max_edge).or_else(|| {
+        if !generate_on_miss {
+            return None;
+        }
+        let preview = native_preview(root, source, max_edge)?;
+        // 缓存写入失败时仍可返回小图，最终返回前统一复核原图版本。
+        let _ = write_cache(root, source, max_edge, &hex(&identity.version), &preview.0);
+        Some(preview)
+    });
+    let current = source_identity(root, source, max_edge)?;
+    let cached = cached.filter(|_| identity.version == current.version);
+    Ok(PreparedThumbnail {
+        source_version: hex(&current.version),
+        width: cached.as_ref().map(|(_, width, _)| *width),
+        height: cached.as_ref().map(|(_, _, height)| *height),
+        cached_bytes: cached.map(|(bytes, _, _)| bytes),
+    })
+}
+
+fn thumbnail_response(thumbnail: PreparedThumbnail, binary: bool) -> Result<Response, String> {
+    // 命中时直接返回 64 字节十六进制版本、两个小端 u32 和图片，避免大 JSON 数组。
+    // 未命中时仍返回源版本，供前端写入时复核。磁盘缓存头与此传输格式互相独立。
+    if let (true, Some(bytes), Some(width), Some(height)) =
+        (binary, &thumbnail.cached_bytes, thumbnail.width, thumbnail.height)
+    {
+        let mut output = Vec::with_capacity(64 + 4 + 4 + bytes.len());
+        output.extend_from_slice(thumbnail.source_version.as_bytes());
+        output.extend_from_slice(&width.to_le_bytes());
+        output.extend_from_slice(&height.to_le_bytes());
+        output.extend_from_slice(bytes);
+        return Ok(Response::new(InvokeResponseBody::Raw(output)));
+    }
+    let json = serde_json::to_string(&thumbnail).map_err(|_| "缩略图响应编码失败")?;
+    Ok(Response::new(InvokeResponseBody::Json(json)))
+}
+
 #[tauri::command]
 pub async fn prepare_project_thumbnail<R: Runtime>(
     webview: Webview<R>,
@@ -429,24 +806,15 @@ pub async fn prepare_project_thumbnail<R: Runtime>(
     project_dir: String,
     source_path: String,
     max_edge: u32,
-) -> Result<PreparedThumbnail, String> {
+    generate_on_miss: Option<bool>,
+    binary: Option<bool>,
+) -> Result<Response, String> {
     ensure_main(&webview)?;
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::io_queue::THUMBNAIL.run("缩略图缓存读取任务失败", move || {
         let (root, source) = authorized_source(&app, &project_dir, &source_path)?;
-        let identity = source_identity(&root, &source, max_edge)?;
-        let cached = read_cache(&root, &identity, max_edge);
-        // 读取缓存时原图同样可能改变；此时返回新版本的 miss，前端重新派生。
-        let current = source_identity(&root, &source, max_edge)?;
-        let cached = cached.filter(|_| identity.version == current.version);
-        Ok(PreparedThumbnail {
-            source_version: hex(&current.version),
-            width: cached.as_ref().map(|(_, width, _)| *width),
-            height: cached.as_ref().map(|(_, _, height)| *height),
-            cached_bytes: cached.map(|(bytes, _, _)| bytes),
-        })
-    })
-    .await
-    .map_err(|_| "缩略图缓存读取任务失败")?
+        let thumbnail = prepare_thumbnail(&root, &source, max_edge, generate_on_miss.unwrap_or(false))?;
+        thumbnail_response(thumbnail, binary.unwrap_or(false))
+    }).await
 }
 
 #[tauri::command]
@@ -458,12 +826,10 @@ pub async fn write_project_thumbnail<R: Runtime>(
     ensure_main(&webview)?;
     let (metadata, bytes) = thumbnail_write_input(request.body(), request.headers())?;
     let bytes = bytes.to_vec();
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::io_queue::THUMBNAIL.run("缩略图缓存写入任务失败", move || {
         let (root, source) = authorized_source(&app, &metadata.project_dir, &metadata.source_path)?;
         write_cache(&root, &source, metadata.max_edge, &metadata.source_version, &bytes)
-    })
-    .await
-    .map_err(|_| "缩略图缓存写入任务失败")?
+    }).await
 }
 
 #[cfg(test)]
@@ -501,6 +867,30 @@ mod tests {
             let _ = fs::remove_dir_all(resolved);
         }
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn agent_workspace_sets_the_windows_hidden_attribute_and_keeps_existing_content() {
+        use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+
+        let fixture = Fixture::new();
+        let workspace = fixture.0.join(AGENT_WORKSPACE_DIRECTORY);
+        fs::write(&workspace, b"occupied").unwrap();
+        assert!(ensure_agent_workspace_directory(&fixture.0).is_err());
+        assert_eq!(fs::read(&workspace).unwrap(), b"occupied");
+        fs::remove_file(&workspace).unwrap();
+
+        ensure_agent_workspace_directory(&fixture.0).unwrap();
+        assert_ne!(
+            fs::symlink_metadata(&workspace).unwrap().file_attributes() & FILE_ATTRIBUTE_HIDDEN.0,
+            0
+        );
+        fs::write(workspace.join("artifact.json"), b"{}").unwrap();
+        ensure_agent_workspace_directory(&fixture.0).unwrap();
+        assert_eq!(fs::read(workspace.join("artifact.json")).unwrap(), b"{}");
+    }
+
     fn png(width: u32, height: u32) -> Vec<u8> {
         let image = image::DynamicImage::new_rgba8(width, height);
         let mut output = Cursor::new(Vec::new());
@@ -611,6 +1001,107 @@ mod tests {
     }
 
     #[test]
+    fn native_preview_rejects_excessive_dimensions_pixels_and_working_sets() {
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(MAX_NATIVE_SOURCE_EDGE);
+        limits.max_image_height = Some(MAX_NATIVE_SOURCE_EDGE);
+        limits.max_alloc = Some(NATIVE_PREVIEW_WORKING_BYTES);
+        assert!(reserve_native_decode(&mut limits, 16_385, 1, 16_385, 0).is_none());
+        assert!(reserve_native_decode(&mut limits, 1, 16_385, 16_385, 0).is_none());
+        assert!(reserve_native_decode(&mut limits, 16_000, 10_001, 160_016_000, 0).is_none());
+        assert!(reserve_native_decode(&mut limits, 12_000, 8_000, 384_000_000, 8).is_none());
+        assert!(reserve_native_decode(&mut limits, 9984, 6144, 9984 * 6144 * 4, 8).is_some());
+    }
+
+    #[test]
+    fn small_dimensions_over_the_webview_file_budget_still_get_a_native_preview() {
+        let decoder = || PngDecoder::new(Cursor::new(png(48, 24))).unwrap();
+        assert!(decode_native_preview(decoder(), Limits::default(), 512, WEBVIEW_SOURCE_BYTES, 0).is_none());
+        let (_, width, height) =
+            decode_native_preview(decoder(), Limits::default(), 512, WEBVIEW_SOURCE_BYTES + 1, 0).unwrap();
+        assert_eq!((width, height), (48, 24));
+    }
+
+    #[test]
+    fn binary_response_preserves_dimensions_version_and_payload_with_json_fallback() {
+        use tauri::ipc::IpcResponse;
+        let bytes = png(256, 128);
+        let hit = || PreparedThumbnail {
+            source_version: "a".repeat(64),
+            cached_bytes: Some(bytes.clone()),
+            width: Some(256),
+            height: Some(128),
+        };
+        let response = thumbnail_response(hit(), true).unwrap().body().unwrap();
+        let InvokeResponseBody::Raw(raw) = response else { panic!("expected binary preview") };
+        assert_eq!(&raw[..64], "a".repeat(64).as_bytes());
+        assert_eq!(&raw[64..68], &256_u32.to_le_bytes());
+        assert_eq!(&raw[68..72], &128_u32.to_le_bytes());
+        assert_eq!(&raw[72..], bytes);
+        let miss = PreparedThumbnail { cached_bytes: None, width: None, height: None, ..hit() };
+        for (preview, binary) in [(hit(), false), (miss, true)] {
+            let expected = serde_json::to_string(&preview).unwrap();
+            let response = thumbnail_response(preview, binary).unwrap().body().unwrap();
+            assert!(matches!(response, InvokeResponseBody::Json(json) if json == expected));
+        }
+    }
+
+    // 端到端夹具共用生产代码的 try_lock，不能让并行测试互相抢占。
+    static PREVIEW_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn previews_a_wide_jpeg_above_the_old_working_budget_and_reuses_it() {
+        let project = Fixture::new();
+        let root = crate::path_policy::canonicalize_simplified(&project.0).unwrap();
+        let source = root.join("wide.jpg");
+        // 灰度图也需要预留 9984 × 6144 × (1 + 8) 字节，超过旧的 512 MiB。
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode(&vec![127; 9984 * 6144], 9984, 6144, image::ExtendedColorType::L8)
+            .unwrap();
+        fs::write(&source, &jpeg).unwrap();
+        let _guard = PREVIEW_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let first = prepare_thumbnail(&root, &source, 512, true).unwrap();
+        assert_eq!((first.width, first.height), (Some(512), Some(315)));
+        let cached = prepare_thumbnail(&root, &source, 512, false).unwrap();
+        assert!(first.cached_bytes.is_some());
+        assert_eq!(cached.cached_bytes, first.cached_bytes);
+        assert_eq!(fs::read(&source).unwrap(), jpeg);
+    }
+
+    #[test]
+    fn generated_grid_uses_a_preview_but_a_small_source_is_not_enlarged() {
+        let project = Fixture::new();
+        let root = crate::path_policy::canonicalize_simplified(&project.0).unwrap();
+        let source = root.join("source.png");
+        let _guard = PREVIEW_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        fs::write(&source, png(1920, 1088)).unwrap();
+        let grid = prepare_thumbnail(&root, &source, 512, true).unwrap();
+        assert_eq!((grid.width, grid.height), (Some(512), Some(290)));
+        fs::write(&source, png(128, 64)).unwrap();
+        let small = prepare_thumbnail(&root, &source, 512, true).unwrap();
+        assert!(small.cached_bytes.is_none());
+    }
+
+    #[test]
+    fn generates_and_reuses_a_preview_for_an_existing_large_png() {
+        let _guard = PREVIEW_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let project = Fixture::new();
+        let root = crate::path_policy::canonicalize_simplified(&project.0).unwrap();
+        let source = root.join("source.png");
+        // 原图超出 WebView 的单边限制，但夹具像素数和内存开销很小。
+        let original = png(8193, 128);
+        fs::write(&source, &original).unwrap();
+        assert!(prepare_thumbnail(&root, &source, 512, false).unwrap().cached_bytes.is_none());
+        let generated = prepare_thumbnail(&root, &source, 512, true).unwrap();
+        assert_eq!((generated.width, generated.height), (Some(512), Some(8)));
+        let cached = prepare_thumbnail(&root, &source, 512, false).unwrap();
+        assert!(generated.cached_bytes.is_some());
+        assert_eq!(cached.cached_bytes, generated.cached_bytes);
+        assert_eq!(fs::read(&source).unwrap(), original);
+    }
+
+    #[test]
     fn publishes_all_parts_and_keeps_the_previous_file_when_stale() {
         let project = Fixture::new();
         assert!(publish_cache_parts(&project.0, "parts.cache", &[b"header".as_slice(), b"".as_slice(), b"payload".as_slice()], || Ok(true)).unwrap());
@@ -621,6 +1112,35 @@ mod tests {
         assert!(publish_cache_file(&project.0, "sprite.json", b"single part", || Ok(true)).unwrap());
         assert_eq!(fs::read(directory.join("sprite.json")).unwrap(), b"single part");
         assert!(fs::read_dir(directory).unwrap().all(|entry| !entry.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn publishes_and_cleans_up_cache_on_long_windows_paths() {
+        use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt};
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let fixture = Fixture::new();
+        let project = fixture.0.join("深".repeat(72)).join("project".repeat(20));
+        fs::create_dir_all(&project).unwrap();
+        let root = crate::path_policy::canonicalize_simplified(&project).unwrap();
+        let directory = root.join(CACHE_DIRECTORY);
+        let name = "sprite-v1-preview.json";
+        let destination = directory.join(name);
+        assert!(destination.as_os_str().encode_wide().count() >= 260);
+        assert!(publish_cache_file(&root, name, b"first", || Ok(true)).unwrap());
+        assert!(publish_cache_file(&root, name, b"updated", || Ok(true)).unwrap());
+
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(&destination)
+            .unwrap();
+        assert!(publish_cache_file(&root, name, b"blocked", || Ok(true)).is_err());
+        drop(held);
+
+        assert_eq!(read_cache_file(&root, name, 64).unwrap(), b"updated");
+        assert_eq!(fs::read_dir(directory).unwrap().count(), 1);
     }
 
     #[test]

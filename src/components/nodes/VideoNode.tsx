@@ -14,10 +14,12 @@ import GooeyBtn from './shared/GooeyBtn';
 import ResizeHandle from './shared/ResizeHandle';
 import VideoPlayer from '../shared/VideoPlayer';
 import ViewportImage from '../shared/ViewportImage';
-import { acquireComfyMediaSource } from '../../services/comfyMediaSource';
+import { acquireComfyMediaSource } from '../../services/comfyWorkflow/comfyMediaSource';
 import VideoNodeToolbar, { type CaptureFramePosition } from './shared/VideoNodeToolbar';
 import NodeToolbarShell from './shared/NodeToolbarShell';
 import { useVideoAudioExtraction } from './shared/video/useVideoAudioExtraction';
+import { useVideoDepthExtraction } from './shared/video/useVideoDepthExtraction';
+import ModelDownloadDialog from '../shared/ModelDownloadDialog';
 import {
   acquireCanvasVideoPoster,
   releaseCanvasVideo,
@@ -29,7 +31,7 @@ import { useNodeRename } from './shared/useNodeRename';
 import { useSourceFileUpload } from './shared/useSourceFileUpload';
 import { computeImageNodeDimensions, generateId, useAppStore } from '../../store/useAppStore';
 import { blobToDataUrl, derivedNodePlacement } from '../../store/store.utils';
-import { seekVideoTo } from '../../utils/videoSeek';
+import { afterVideoFramePresented, seekVideoTo } from '../../utils/videoSeek';
 import { downloadUrlAndSave, saveDataUrlToProjectData, buildNodeFileName } from '../../services/fileService';
 import { copyFile as copyFileToClipboard } from '../../services/clipboardService';
 import { playableVideoUrl, repairUnplayableVideoFile } from '../../services/videoPlaybackCompat';
@@ -60,7 +62,7 @@ import VideoTaskStatus from './shared/VideoTaskStatus';
 import VideoEditorTransitionRecovery from './shared/VideoEditorTransitionRecovery';
 import { COMFY_REFMOD_MIME } from '../../utils/comfyRefmod';
 import { readComfyRefmodDragPayload } from '../../utils/comfyRefmodDrag';
-import { appendRefmodsToVideoNode } from '../../services/comfyRefmodNodeService';
+import { appendRefmodsToVideoNode } from '../../services/comfyWorkflow/comfyRefmodNodeService';
 import { useComfyRefmodBindingRequest } from '../../hooks/useComfyRefmodBindingRequest';
 const ComfyRefmodBindingDialog = lazy(() => import('./shared/ComfyRefmodBindingDialog'));
 
@@ -70,6 +72,7 @@ const VIDEO_NODE_MAX_DIMENSION = 320;
 const VIDEO_NODE_MIN_WIDTH = 180;
 const VIDEO_NODE_MIN_HEIGHT = 110;
 const VIDEO_FRAME_MAX_DIMENSION = 1280;
+const VIDEO_FRAME_CAPTURE_TIMEOUT_MS = 15_000;
 
 function fitVideoFrameDimensions(
   video: Pick<HTMLVideoElement, 'videoWidth' | 'videoHeight'>,
@@ -116,6 +119,20 @@ function fitVideoNodeToShortSide(
   return { nodeWidth: Math.round(height * videoWidth / videoHeight), nodeHeight: height };
 }
 
+async function encodeFrameCanvas(canvas: HTMLCanvasElement | OffscreenCanvas) {
+  const { width, height } = canvas;
+  const blob = 'convertToBlob' in canvas
+    ? await canvas.convertToBlob({ type: 'image/jpeg', quality: 0.9 })
+    : await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (result) => result ? resolve(result) : reject(new Error('无法编码视频帧')),
+        'image/jpeg',
+        0.9,
+      );
+    });
+  return { dataUrl: await blobToDataUrl(blob), width, height };
+}
+
 async function captureVideoFrame(
   video: HTMLVideoElement,
 ): Promise<{ dataUrl: string; width: number; height: number }> {
@@ -124,21 +141,11 @@ async function captureVideoFrame(
   canvas.width = width;
   canvas.height = height;
 
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    throw new Error('无法创建截帧画布');
-  }
-
-  ctx.drawImage(video, 0, 0, width, height);
   try {
-    const blob = await new Promise<Blob>((resolve, reject) => {
-      canvas.toBlob(
-        (result) => result ? resolve(result) : reject(new Error('无法编码视频帧')),
-        'image/jpeg',
-        0.9,
-      );
-    });
-    return { dataUrl: await blobToDataUrl(blob), width, height };
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) throw new Error('无法创建截帧画布');
+    ctx.drawImage(video, 0, 0, width, height);
+    return await encodeFrameCanvas(canvas);
   } finally {
     // 立即释放 backing store，不把 1280px RGBA 表面留给 GC 猜测回收时机。
     canvas.width = 1;
@@ -155,11 +162,10 @@ const CAPTURE_FRAME_LABELS: Record<CaptureFramePosition, string> = {
   last: '尾帧',
 };
 
-function resolveCaptureTime(video: HTMLVideoElement, position: CaptureFramePosition): number {
-  if (position === 'current') return video.currentTime;
+function resolveCaptureTime(video: HTMLVideoElement, position: CaptureFramePosition, clickTime: number): number {
   if (position === 'first') return 0;
-  const duration = Number.isFinite(video.duration) ? video.duration : 0;
-  return duration > 0 ? Math.max(0, duration - LAST_FRAME_BACKOFF) : video.currentTime;
+  const end = Number.isFinite(video.duration) && video.duration > 0 ? Math.max(0, video.duration - 0.001) : clickTime;
+  return position === 'last' ? end : Math.min(clickTime, end);
 }
 
 /**
@@ -172,6 +178,44 @@ async function captureFrameAtTime(
 ): Promise<{ dataUrl: string; width: number; height: number }> {
   await seekVideoTo(video, targetTime);
   return await captureVideoFrame(video);
+}
+
+async function capturePresentedFrame(video: HTMLVideoElement, time: number, signal: AbortSignal) {
+  await seekVideoTo(video, time);
+  signal.throwIfAborted();
+  await waitForCanvasVideoReady(video, signal);
+  await new Promise<void>((resolve, reject) => {
+    let cancelPresentation: (() => void) | undefined;
+    const cleanup = () => {
+      video.removeEventListener('seeked', present);
+      signal.removeEventListener('abort', abort);
+      cancelPresentation?.();
+    };
+    const abort = () => { cleanup(); reject(signal.reason); };
+    const present = () => {
+      cancelPresentation = afterVideoFramePresented(video, () => { cleanup(); resolve(); });
+    };
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) abort();
+    else if (video.seeking) video.addEventListener('seeked', present, { once: true });
+    else present();
+  });
+  signal.throwIfAborted();
+  return captureVideoFrame(video);
+}
+
+async function captureDecodedFrame(url: string, position: CaptureFramePosition, clickTime: number, signal: AbortSignal) {
+  const { decodeVideoFrameAt } = await import('../../services/videoEditorMediaService');
+  const time = position === 'first' ? 0 : position === 'last' ? 'last' : clickTime;
+  const frame = await decodeVideoFrameAt(url, time, VIDEO_FRAME_MAX_DIMENSION, signal);
+  if (!frame) return null;
+  try {
+    signal.throwIfAborted();
+    return await encodeFrameCanvas(frame.canvas);
+  } finally {
+    frame.canvas.width = 1;
+    frame.canvas.height = 1;
+  }
 }
 
 function isTaintedCanvasError(error: unknown): boolean {
@@ -187,70 +231,20 @@ function restoreVideoTime(video: HTMLVideoElement, time: number): void {
   if (video.readyState > 0) video.currentTime = time;
 }
 
-async function captureFrameFromVideoUrl(url: string, currentTime: number): Promise<{ dataUrl: string; width: number; height: number }> {
-  const lease = await acquireComfyMediaSource(url, AbortSignal.timeout(15_000));
+async function captureFrameFromVideoUrl(url: string, position: CaptureFramePosition, clickTime: number, signal: AbortSignal) {
+  const video = document.createElement('video');
+  const lease = await acquireComfyMediaSource(url, signal);
   try {
-    return await new Promise<{ dataUrl: string; width: number; height: number }>((resolve, reject) => {
-      const video = document.createElement('video');
-      let settled = false;
-      let captureStarted = false;
-      let timer = 0;
-      const cleanup = () => {
-        window.clearTimeout(timer);
-        releaseVideoElement(video);
-      };
-      const fail = (error: unknown) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(error);
-      };
-      const done = () => {
-        if (settled || captureStarted) return;
-        captureStarted = true;
-        void captureVideoFrame(video).then(
-          (frame) => {
-            if (settled) return;
-            settled = true;
-            cleanup();
-            resolve(frame);
-          },
-          (error) => {
-            if (settled) return;
-            settled = true;
-            cleanup();
-            reject(error);
-          },
-        );
-      };
-
-      timer = window.setTimeout(() => fail(new Error('本地视频加载超时')), 15000);
-      video.crossOrigin = 'anonymous';
-      video.muted = true;
-      video.playsInline = true;
-      video.preload = 'auto';
-      video.addEventListener('error', () => fail(new Error('本地视频加载失败')), { once: true });
-      video.addEventListener('loadedmetadata', () => {
-        const duration = Number.isFinite(video.duration) ? video.duration : 0;
-        const targetTime = duration > 0
-          ? Math.min(Math.max(currentTime, 0), Math.max(duration - 0.01, 0))
-          : 0;
-
-        if (Math.abs(video.currentTime - targetTime) < 0.01) {
-          if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
-            done();
-          } else {
-            video.addEventListener('loadeddata', done, { once: true });
-          }
-          return;
-        }
-
-        video.addEventListener('seeked', done, { once: true });
-        video.currentTime = targetTime;
-      }, { once: true });
-      video.src = lease.src;
-    });
-  } finally { lease.release(); }
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'auto';
+    video.src = lease.src;
+    await waitForCanvasVideoReady(video, signal);
+    return await capturePresentedFrame(video, resolveCaptureTime(video, position, clickTime), signal);
+  } finally {
+    releaseVideoElement(video);
+    lease.release();
+  }
 }
 
 function AIVideoNode({ id, data, selected }: { id: string; data: BaseNodeData; selected?: boolean }) {
@@ -304,9 +298,12 @@ function AIVideoNode({ id, data, selected }: { id: string; data: BaseNodeData; s
   }, [id, projectId, refmodBinding.requestMapping]);
   const isSource = data.role === 'source';
   const fallbackDimensions = computeVideoNodeDimensions(data.videoWidth ?? 0, data.videoHeight ?? 0);
+  const emptyRatio = data.seedanceRatio ?? (
+    data.shotlistProductionSource?.kind === 'video' ? '16:9' : undefined
+  );
   // 旧项目可能保存了横屏框尺寸；空节点展示跟随当前比例，成片继续使用真实媒体尺寸。
   const emptyDimensions = !isSource && !data.videoUrl && !data.thumbnailUrl
-    ? videoNodeDimensionsForAspectRatio(data.seedanceRatio, data.nodeWidth ?? fallbackDimensions.nodeWidth)
+    ? videoNodeDimensionsForAspectRatio(emptyRatio, data.nodeWidth ?? fallbackDimensions.nodeWidth)
     : null;
   const nodeWidth = emptyDimensions?.nodeWidth ?? data.nodeWidth ?? fallbackDimensions.nodeWidth;
   const nodeHeight = emptyDimensions?.nodeHeight ?? data.nodeHeight ?? fallbackDimensions.nodeHeight;
@@ -550,6 +547,7 @@ function AIVideoNode({ id, data, selected }: { id: string; data: BaseNodeData; s
      ════════════════════════════════════════════ */
   const [isReversingPrompt, setIsReversingPrompt] = useState(false);
   const { isExtractingAudio, handleExtractAudio } = useVideoAudioExtraction(id, data.videoUrl);
+  const { depthProgress, handleExtractDepth, depthModelDialog } = useVideoDepthExtraction(id, data.videoUrl, data.filePath);
   const handleOpenFullscreen = useCallback(() => {
     if (!data.videoUrl && !data.thumbnailUrl) return;
     const compactVideo = videoRef.current;
@@ -778,14 +776,19 @@ function AIVideoNode({ id, data, selected }: { id: string; data: BaseNodeData; s
   }, [data.filePath, t]);
 
   const handleCaptureFrame = useCallback(async (position: CaptureFramePosition = 'current') => {
+    if (pendingVideoOperations.current.size) return;
     const store = useAppStore.getState();
-    const video = videoRef.current ?? activateCompactVideo();
+    const videoUrl = data.videoUrl;
     const frameLabel = t(CAPTURE_FRAME_LABELS[position]);
 
-    if (!video || !data.videoUrl) {
+    if (!videoUrl || getCanvasNodeById(store.nodes, id)?.data.videoUrl !== videoUrl) {
       store.showToast(t('没有可截取的视频'), 'error');
       return;
     }
+    const player = videoRef.current;
+    const saved = compactPlaybackRestoreRef.current;
+    const clickTime = player && player.readyState > 0
+      ? player.currentTime : saved?.source === videoUrl ? saved.currentTime : 0;
 
     const controller = new AbortController();
     const derivation = registerCanvasDerivation(store, id, { onCancel: () => controller.abort() });
@@ -794,21 +797,22 @@ function AIVideoNode({ id, data, selected }: { id: string; data: BaseNodeData; s
       return;
     }
     pendingVideoOperations.current.add(controller);
+    let fallbackPlayer: HTMLVideoElement | null = null;
     try {
-      try {
-        await waitForCanvasVideoReady(video, controller.signal);
-      } catch {
-        if (!controller.signal.aborted && isCanvasDerivationFresh(derivation, useAppStore.getState())) {
-          store.showToast(t('视频尚未加载到可截取的帧'), 'error');
-        }
-        return;
-      }
-      if (controller.signal.aborted || !isCanvasDerivationFresh(derivation, useAppStore.getState())) return;
-      const captureTime = resolveCaptureTime(video, position);
       const ensureFresh = () => {
-        const fresh = !controller.signal.aborted && isCanvasDerivationFresh(derivation, useAppStore.getState());
+        const state = useAppStore.getState();
+        const fresh = !controller.signal.aborted && isCanvasDerivationFresh(derivation, state)
+          && getCanvasNodeById(state.nodes, id)?.data.videoUrl === videoUrl;
         if (!fresh) cancelCanvasDerivation(derivation);
         return fresh;
+      };
+      const deadline = () => AbortSignal.any([controller.signal, AbortSignal.timeout(VIDEO_FRAME_CAPTURE_TIMEOUT_MS)]);
+      const tryDecodedFrame = async (url: string) => {
+        try {
+          return await captureDecodedFrame(url, position, clickTime, deadline());
+        } catch {
+          return null;
+        }
       };
 
       const createFrameNode = async (
@@ -862,16 +866,35 @@ function AIVideoNode({ id, data, selected }: { id: string; data: BaseNodeData; s
         return true;
       };
 
-      const restoreTime = video.currentTime;
       try {
-        const frame = await captureFrameAtTime(video, captureTime);
+        let frame = await tryDecodedFrame(videoUrl);
         if (!ensureFresh()) return;
-        restoreVideoTime(video, restoreTime);
+        if (!frame) {
+          const signal = deadline();
+          const livePlayer = videoRef.current;
+          // 播放中从独立元素读点击时刻，避免 seek 打断节点预览。
+          fallbackPlayer = livePlayer?.paused ? livePlayer : null;
+          if (fallbackPlayer) {
+            const video = fallbackPlayer;
+            await waitForCanvasVideoReady(video, signal);
+            if (!ensureFresh()) return;
+            const restoreTime = video.currentTime;
+            try {
+              frame = await capturePresentedFrame(video, resolveCaptureTime(video, position, clickTime), signal);
+            } finally {
+              if (ensureFresh() && videoRef.current === video && video.currentTime !== restoreTime) {
+                restoreVideoTime(video, restoreTime);
+              }
+            }
+          } else {
+            frame = await captureFrameFromVideoUrl(videoUrl, position, clickTime, signal);
+          }
+        }
+        if (!ensureFresh()) return;
         const created = await createFrameNode(frame);
         if (created) useAppStore.getState().showToast(t('已截取{frame}为图像节点', { frame: frameLabel }), 'success');
       } catch (error) {
         if (!ensureFresh()) return;
-        restoreVideoTime(video, restoreTime);
         if (!isTaintedCanvasError(error)) {
           cancelCanvasDerivation(derivation);
           const message = error instanceof Error ? error.message : t('截取{frame}失败', { frame: frameLabel });
@@ -882,7 +905,7 @@ function AIVideoNode({ id, data, selected }: { id: string; data: BaseNodeData; s
         }
 
         if (!ensureFresh()) return;
-        const remoteUrl = isRemoteMediaUrl(data.sourceUrl) ? data.sourceUrl : data.videoUrl;
+        const remoteUrl = isRemoteMediaUrl(data.sourceUrl) ? data.sourceUrl : videoUrl;
         if (!isRemoteMediaUrl(remoteUrl)) {
           cancelCanvasDerivation(derivation);
           const message = error instanceof Error ? error.message : t('本地资源截帧失败');
@@ -904,7 +927,9 @@ function AIVideoNode({ id, data, selected }: { id: string; data: BaseNodeData; s
         }
 
         try {
-          const frame = await captureFrameFromVideoUrl(saved.assetUrl, captureTime);
+          const decoded = await tryDecodedFrame(saved.assetUrl);
+          if (!ensureFresh()) return;
+          const frame = decoded ?? await captureFrameFromVideoUrl(saved.assetUrl, position, clickTime, deadline());
           if (!ensureFresh()) return;
           const created = await createFrameNode(frame, {
             videoUrl: saved.assetUrl,
@@ -924,9 +949,11 @@ function AIVideoNode({ id, data, selected }: { id: string; data: BaseNodeData; s
     } finally {
       pendingVideoOperations.current.delete(controller);
       cancelCanvasDerivation(derivation);
-      if (pendingVideoOperations.current.size === 0 && videoRef.current === video && video.paused) setActivatedSource(null);
+      if (fallbackPlayer?.paused && pendingVideoOperations.current.size === 0 && videoRef.current === fallbackPlayer) {
+        setActivatedSource(null);
+      }
     }
-  }, [activateCompactVideo, data.sourceUrl, data.videoUrl, displayLabel, id, nodeWidth, t]);
+  }, [data.sourceUrl, data.videoUrl, displayLabel, id, nodeWidth, t]);
 
   // 反推提示词：抽首/中/尾三帧当序列喂给文本模型，让它把画面和运动一起还原
   const handleShowPrompt = useCallback(() => {
@@ -941,14 +968,24 @@ function AIVideoNode({ id, data, selected }: { id: string; data: BaseNodeData; s
 
   const handleReversePrompt = useCallback(async () => {
     const store = useAppStore.getState();
+    if (store.reversePromptRequest || pendingVideoOperations.current.size) return;
+    const videoUrl = data.videoUrl;
+    if (!videoUrl || getCanvasNodeById(store.nodes, id)?.data.videoUrl !== videoUrl) {
+      store.showToast(t('没有可反推的视频'), 'error');
+      return;
+    }
     const video = videoRef.current ?? activateCompactVideo();
-    if (!video || !data.videoUrl) {
+    if (!video) {
       store.showToast(t('没有可反推的视频'), 'error');
       return;
     }
     const controller = new AbortController();
     const derivation = registerCanvasDerivation(store, id, { onCancel: () => controller.abort() });
     if (!derivation) return;
+    const isSourceCurrent = (state: ReturnType<typeof useAppStore.getState>) => (
+      !controller.signal.aborted && isCanvasDerivationFresh(derivation, state)
+      && getCanvasNodeById(state.nodes, id)?.data.videoUrl === videoUrl
+    );
     pendingVideoOperations.current.add(controller);
     setIsReversingPrompt(true);
     let restoreTime = video.currentTime;
@@ -961,24 +998,26 @@ function AIVideoNode({ id, data, selected }: { id: string; data: BaseNodeData; s
         : [video.currentTime];
       const frames: string[] = [];
       for (const time of times) {
-        if (controller.signal.aborted || !isCanvasDerivationFresh(derivation, useAppStore.getState())) return;
+        if (!isSourceCurrent(useAppStore.getState())) return;
         frames.push((await captureFrameAtTime(video, time)).dataUrl);
       }
-      if (controller.signal.aborted || !isCanvasDerivationFresh(derivation, useAppStore.getState())) return;
-      useAppStore.getState().setReversePromptRequest({
+      const current = useAppStore.getState();
+      if (!isSourceCurrent(current) || current.reversePromptRequest) return;
+      current.setReversePromptRequest({
         sourceNodeId: id,
         kind: 'video',
+        videoUrl,
         imageUrls: frames,
       });
     } catch (error) {
-      if (controller.signal.aborted || !isCanvasDerivationFresh(derivation, useAppStore.getState())) return;
+      if (!isSourceCurrent(useAppStore.getState())) return;
       const message = isTaintedCanvasError(error)
         ? t('远程视频受跨域限制，请先把视频本地化后再反推')
         : error instanceof Error ? error.message : t('读取视频帧失败');
       useAppStore.getState().showToast(message, 'error');
     } finally {
       // 三帧一次性取完再复位，中间来回跳会让 seek 互相打架
-      if (!controller.signal.aborted) restoreVideoTime(video, restoreTime);
+      if (isSourceCurrent(useAppStore.getState())) restoreVideoTime(video, restoreTime);
       pendingVideoOperations.current.delete(controller);
       completeCanvasDerivation(derivation);
       setIsReversingPrompt(false);
@@ -1011,6 +1050,8 @@ function AIVideoNode({ id, data, selected }: { id: string; data: BaseNodeData; s
             onCaptureFrame={handleCaptureFrame}
             onExtractAudio={handleExtractAudio}
             isExtractingAudio={isExtractingAudio}
+            onExtractDepth={handleExtractDepth}
+            depthProgress={depthProgress}
             onFullscreen={handleOpenFullscreen}
             onCopyFile={handleCopyFile}
             onReversePrompt={handleReversePrompt}
@@ -1159,6 +1200,9 @@ function AIVideoNode({ id, data, selected }: { id: string; data: BaseNodeData; s
           ) : null)}
         </div>
       </FullscreenOverlay>
+      {(depthModelDialog.showPrompt || depthModelDialog.showDownloading) && (
+        <ModelDownloadDialog type="videoDepth" {...depthModelDialog} />
+      )}
     </div>
   );
 }

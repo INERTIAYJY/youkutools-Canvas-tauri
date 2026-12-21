@@ -51,6 +51,7 @@ pub struct ConsoleLine {
 pub struct ComfyUIRuntimeStartResult {
     run_id: Option<String>,
     status: RuntimeStatus,
+    stop_requested: bool,
     port: u16,
     message: String,
 }
@@ -60,6 +61,7 @@ pub struct ComfyUIRuntimeStartResult {
 pub struct ComfyUIRuntimeSnapshot {
     run_id: Option<String>,
     status: RuntimeStatus,
+    stop_requested: bool,
     port: u16,
     exit_code: Option<i32>,
     lines: Vec<ConsoleLine>,
@@ -115,7 +117,8 @@ impl RuntimeRun {
     }
 
     fn start_result(&self) -> ComfyUIRuntimeStartResult {
-        ComfyUIRuntimeStartResult { run_id: Some(self.id.clone()), status: self.status, port: self.port, message: self.message.clone() }
+        ComfyUIRuntimeStartResult { run_id: Some(self.id.clone()), status: self.status, stop_requested: self.stop_requested,
+            port: self.port, message: self.message.clone() }
     }
 
     fn snapshot(&self, run_id: Option<&str>, after: Option<u64>) -> ComfyUIRuntimeSnapshot {
@@ -123,7 +126,8 @@ impl RuntimeRun {
         let lines: Vec<_> = self.lines.iter().filter(|line| line.sequence > after).take(SNAPSHOT_LINES).cloned().collect();
         let next_sequence = lines.last().map_or(after, |line| line.sequence);
         ComfyUIRuntimeSnapshot {
-            run_id: Some(self.id.clone()), status: self.status, port: self.port, exit_code: self.exit_code,
+            run_id: Some(self.id.clone()), status: self.status, stop_requested: self.stop_requested,
+            port: self.port, exit_code: self.exit_code,
             truncated: self.lines.front().is_some_and(|line| line.sequence > after.saturating_add(1)),
             lines, next_sequence, message: self.message.clone(),
         }
@@ -171,8 +175,10 @@ fn is_comfyui_stats(bytes: &[u8]) -> bool {
 
 /// 仅在 spawn_blocking 或 supervise 原生线程调用；不把 HTTP 客户端带进异步运行时。
 fn probe_comfyui_port(port: u16) -> PortService {
+    // Windows 的空闲回环端口也可能要两秒才明确拒绝连接。
+    let connect_timeout = if cfg!(windows) { Duration::from_secs(3) } else { Duration::from_millis(100) };
     match TcpStream::connect_timeout(
-        &SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port), Duration::from_millis(100),
+        &SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port), connect_timeout,
     ) {
         Ok(connection) => drop(connection),
         Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => return PortService::Free,
@@ -314,13 +320,21 @@ impl OutputFramer {
 fn start_reader(
     pipe: impl Read + Send + 'static,
     shared: Arc<RuntimeShared>, id: String, stream: ConsoleStream, installation: PathBuf,
+    shared_models: Option<(PathBuf, PathBuf)>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new().name("comfyui-output".into()).spawn(move || {
         let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
         let mut pipe = pipe;
         let mut framer = OutputFramer::default();
         let mut chunk = [0u8; 4096];
-        let emit = |bytes: &[u8]| shared.append(&id, stream, sanitize_output(bytes, &installation, home.as_deref()));
+        let emit = |bytes: &[u8]| {
+            let text = if let Some((config, root)) = &shared_models {
+                let text = replace_path_prefix(&String::from_utf8_lossy(bytes), config, "<共享模型配置>");
+                let text = replace_path_prefix(&text, root, "<共享模型目录>");
+                sanitize_output(text.as_bytes(), &installation, home.as_deref())
+            } else { sanitize_output(bytes, &installation, home.as_deref()) };
+            shared.append(&id, stream, text);
+        };
         loop {
             match pipe.read(&mut chunk) {
                 Ok(0) => break,
@@ -369,6 +383,7 @@ impl Drop for OwnedProcess {
 }
 
 fn supervise(mut command: Command, shared: Arc<RuntimeShared>, id: String, installation: PathBuf, port: u16,
+    shared_models: Option<(PathBuf, PathBuf)>,
     ready: std::sync::mpsc::SyncSender<Result<(), String>>) {
     if shared.shutting_down.load(Ordering::Acquire) {
         shared.finish(&id, RuntimeStatus::Failed, None, "应用正在退出，未启动 ComfyUI。");
@@ -396,8 +411,8 @@ fn supervise(mut command: Command, shared: Arc<RuntimeShared>, id: String, insta
         }
     };
     let readers = process.child.stdout.take().zip(process.child.stderr.take()).and_then(|(stdout, stderr)| {
-        let stdout = start_reader(stdout, shared.clone(), id.clone(), ConsoleStream::Stdout, installation.clone()).ok()?;
-        let stderr = start_reader(stderr, shared.clone(), id.clone(), ConsoleStream::Stderr, installation).ok()?;
+        let stdout = start_reader(stdout, shared.clone(), id.clone(), ConsoleStream::Stdout, installation.clone(), shared_models.clone()).ok()?;
+        let stderr = start_reader(stderr, shared.clone(), id.clone(), ConsoleStream::Stderr, installation, shared_models).ok()?;
         Some((stdout, stderr))
     });
     let Some((stdout, stderr)) = readers else {
@@ -481,6 +496,7 @@ pub(super) fn launch_authorized(app: &tauri::AppHandle, installation_root: &Path
     let direct = working_dir.as_ref().and_then(|working_dir| super::find_python(working_dir, &installation_root));
     #[cfg(not(windows))]
     let direct = direct.or_else(|| Some("python3".to_string()));
+    let shared_models = launch_settings::shared_models_launch_config(app)?;
     if let (Some(working_dir), Some(python)) = (working_dir, direct) {
         crate::path_policy::validate_comfyui_installation_file(app, &working_dir.join("main.py"), &installation_root)?;
         crate::path_policy::validate_comfyui_installation_file(app, &working_dir.join("comfy/cli_args.py"), &installation_root)?;
@@ -498,7 +514,12 @@ pub(super) fn launch_authorized(app: &tauri::AppHandle, installation_root: &Path
                 }
             }
         }
-        let args = super::build_comfy_args(&installation_root, &working_dir, &settings)?;
+        let mut args = super::build_comfy_args(&installation_root, &working_dir, &settings)?;
+        if let Some((config, _)) = &shared_models {
+            let source = std::fs::read_to_string(working_dir.join("comfy/cli_args.py"))
+                .map_err(|_| "无法确认当前 ComfyUI 版本支持共享模型目录。")?;
+            launch_settings::append_shared_models_arg(&mut args, &source, config)?;
+        }
         let mut command = Command::new(python);
         command.args(args).current_dir(working_dir)
             .env("PYTHONUNBUFFERED", "1").env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8")
@@ -519,7 +540,7 @@ pub(super) fn launch_authorized(app: &tauri::AppHandle, installation_root: &Path
             let monitor_shared = worker_shared.clone();
             let monitor_id = worker_id.clone();
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                supervise(command, worker_shared, worker_id, installation_root, settings.port, sender);
+                supervise(command, worker_shared, worker_id, installation_root, settings.port, shared_models, sender);
             })).is_err() {
                 monitor_shared.finish(&monitor_id, RuntimeStatus::Failed, None, "ComfyUI 运行任务中断，已结束本次进程。");
             }
@@ -534,6 +555,7 @@ pub(super) fn launch_authorized(app: &tauri::AppHandle, installation_root: &Path
     }
     #[cfg(windows)]
     {
+        if shared_models.is_some() { return Err("启用共享模型目录后需要可直接启动的 ComfyUI 与 Python，或请先清除共享目录设置。".into()); }
         let message = super::launch_external_windows(app, &installation_root, &settings)?;
         let message = format!("{message}。此安装使用外部启动器，输出仍在其原窗口显示，无法在此捕获。");
         let mut run = RuntimeRun::new(&installation_root, settings.port, RuntimeStatus::External, &message);
@@ -571,7 +593,8 @@ pub fn get_comfyui_runtime_status(webview: tauri::Webview, app: tauri::AppHandle
     if let Some(run) = current.as_ref().filter(|run| Some(&run.installation) == root.as_ref()) {
         return Ok(run.start_result());
     }
-    Ok(ComfyUIRuntimeStartResult { run_id: None, status: RuntimeStatus::Idle, port: launch_settings::configured_port(&app)?,
+    Ok(ComfyUIRuntimeStartResult { run_id: None, status: RuntimeStatus::Idle, stop_requested: false,
+        port: launch_settings::configured_port(&app)?,
         message: "当前安装尚未由本应用启动。".into() })
 }
 
@@ -607,12 +630,23 @@ pub async fn start_comfyui_managed(webview: tauri::Webview, app: tauri::AppHandl
 
 #[tauri::command]
 pub async fn stop_comfyui_managed(webview: tauri::Webview, app: tauri::AppHandle, run_id: String) -> Result<String, String> {
-    let (session, root) = management_context(&webview, &app)?;
+    let management = if webview.label() == "main" {
+        crate::path_policy::ensure_trusted_caller(&webview)?;
+        None
+    } else {
+        Some(management_context(&webview, &app)?)
+    };
     if run_id.len() > 96 || run_id.is_empty() || run_id.chars().any(char::is_control) {
         return Err("ComfyUI 运行标识无效".into());
     }
     let _guard = management::lock_operations().await;
-    recheck_management(&webview, &app, &session, &root)?;
+    let root = if let Some((session, root)) = management {
+        recheck_management(&webview, &app, &session, &root)?;
+        root
+    } else {
+        crate::path_policy::ensure_trusted_caller(&webview)?;
+        installation::current_installation_root(&app)?.ok_or_else(|| "请先设置 ComfyUI 安装目录".to_string())?
+    };
     let shared = app.state::<ComfyUIRuntimeState>().shared.clone();
     let mut current = shared.run.lock().map_err(|_| "ComfyUI 运行状态不可用".to_string())?;
     let run = current.as_mut().filter(|run| run.id == run_id && run.installation == root && run.status.is_owned_active())
@@ -634,7 +668,8 @@ pub async fn get_comfyui_runtime_snapshot(webview: tauri::Webview, app: tauri::A
         let current = shared.run.lock().map_err(|_| "ComfyUI 运行状态不可用".to_string())?;
         match current.as_ref().filter(|run| run.installation == root) {
             Some(run) => run.snapshot(run_id.as_deref(), after_sequence),
-            None => ComfyUIRuntimeSnapshot { run_id: None, status: RuntimeStatus::Idle, port: launch_settings::configured_port(&app)?,
+            None => ComfyUIRuntimeSnapshot { run_id: None, status: RuntimeStatus::Idle, stop_requested: false,
+                port: launch_settings::configured_port(&app)?,
                 exit_code: None, lines: Vec::new(), next_sequence: 0, truncated: false,
                 message: "尚未由本应用启动当前安装；从这里启动后即可查看实时输出。".into() },
         }
@@ -675,6 +710,7 @@ mod tests {
             while Instant::now() < deadline {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
                         stream.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
                         let mut request = Vec::new();
                         let mut buffer = [0; 1024];

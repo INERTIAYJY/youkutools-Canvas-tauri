@@ -11,11 +11,12 @@ import { configValuesEqual } from './configPatch';
 import { listProjectCatalog } from './projectModelRouter';
 import { GENERAL_ASSISTANT_SCOPE_ID } from './chat/assistantScope';
 import { readNativeProjectCapture, listNativeRetiredCanvasIds, type NativeProjectAggregate } from './indexedDb/nativeProjectRepository';
-import { listProjectImportRecoveries } from './indexedDb/projectImportRepository';
-import { projectNativeCatalogEntry, type NativeProjectViewItem } from '../store/nativeProjectView';
+import { visitProjectImportRecoveries } from './indexedDb/projectImportRepository';
+import { indexNativeVideoEditorProjectsByCanvas } from './indexedDb/nativeVideoEditorRepository';
+import { matchesNativeProjectCatalogBinding, projectNativeCatalogEntry, type NativeProjectViewItem } from '../store/nativeProjectView';
 import {
   getProjectById, getAllGlobalCharacters, getAllGlobalDramaAssets,
-  getHistoryEntriesPage, getProjectConversations, getTrashConversations, getConversationMessages,
+  getHistoryEntriesPage, getProjectConversations, getConversationMessages,
   getProjectAgentTasks, listVideoEditorProjectsByProject, getAllWorkflows, getAllPresets,
   getAssetImageRecords,
   type HistoryPageCursor,
@@ -179,8 +180,8 @@ export async function loadAssetUsage(target: AssetUsageProbe | readonly AssetUsa
   const nativeViews = nativeCatalog.flatMap(projectNativeCatalogEntry);
   const nativeById = new Map(nativeViews.map((project) => [project.id, project]));
   for (const project of initial.projects) {
-    const binding = (project as NativeProjectViewItem).nativeView, catalogView = nativeById.get(project.id);
-    if (binding ? !catalogView || !configValuesEqual(binding, catalogView.nativeView) : !!catalogView) {
+    const binding = (project as Partial<NativeProjectViewItem>).nativeView, catalogBinding = nativeById.get(project.id)?.nativeView;
+    if (!matchesNativeProjectCatalogBinding(binding, catalogBinding)) {
       throw new Error(t('项目引用读取不完整，请重试'));
     }
   }
@@ -239,7 +240,8 @@ export async function loadAssetUsage(target: AssetUsageProbe | readonly AssetUsa
   const locations = new Map<string, AssetUsageLocation>();
   const add = (location: AssetUsageLocation) => { const previous = locations.get(location.key); locations.set(location.key, previous?.live ? previous : location); };
   const scanConversationsAndTasks = async (id: string, projectId: string, projectName: string, matches: (value: unknown) => boolean) => {
-    const conversations = [...await getProjectConversations(id), ...await getTrashConversations(id)]; check(signal);
+    const conversations = await getProjectConversations(id, { includeDeleted: true });
+    check(signal);
     for (const conversation of conversations) {
       let offset = 0;
       while (true) {
@@ -273,6 +275,8 @@ export async function loadAssetUsage(target: AssetUsageProbe | readonly AssetUsa
     nativeRoots.set(ownerId, roots);
   }
   const rootsByProject = new Map<string, string | undefined>();
+  const nativeEditors = await indexNativeVideoEditorProjectsByCanvas(new Set(nativeCaptures.keys()), { signal });
+  const recoveryChecks = new Map<string, (value: unknown) => void>();
   for (const project of projects.values()) {
     check(signal);
     const stored = storedProjects.get(project.id)!;
@@ -290,11 +294,15 @@ export async function loadAssetUsage(target: AssetUsageProbe | readonly AssetUsa
     const context = { root: root ?? undefined, roots, ownerId, projectKinds: kinds(library), globalKinds, globalAssets, projectAssets: assetMap(library),
       nodes: new Map((stored.nodes as unknown[]).map((node) => [String(record(node).id), node] as const)), nodeIds: new Set<string>() };
     if (directories.length && !binding) {
-      const recoveries = !project.parentId ? await listProjectImportRecoveries(project.id) : [];
-      check(signal);
-      if (matchesAssetUsage([storedLegacyProjects.get(project.id), recoveries], target, context)) {
-        add({ key: `legacy-content:${project.id}`, kind: 'creative', projectId: project.id, projectName: project.name, name: t('项目资料') });
-      }
+      const storedContext = { ...context };
+      const key = `legacy-content:${project.id}`;
+      const checkContent = (value: unknown) => {
+        if (!locations.has(key) && matchesAssetUsage(value, target, storedContext)) {
+          add({ key, kind: 'creative', projectId: project.id, projectName: project.name, name: t('项目资料') });
+        }
+      };
+      checkContent(storedLegacyProjects.get(project.id));
+      if (!project.parentId) recoveryChecks.set(project.id, checkContent);
     }
     const outputIds = (nodes: unknown[]) => new Set(nodes.filter((item) => {
       const node = record(item); const data = record(node.data); const type = String(node.type ?? data.type ?? '');
@@ -346,9 +354,12 @@ export async function loadAssetUsage(target: AssetUsageProbe | readonly AssetUsa
       cursor = page.nextCursor;
     } while (cursor);
     await scanConversationsAndTasks(project.id, project.id, project.name, (value) => matchesAssetUsage(value, target, context));
-    for (const editor of await listVideoEditorProjectsByProject(project.id)) if (matchesAssetUsage(editor, target, context)) add({ key: `video-editor:${editor.id}`, kind: 'video-editor',
+    for (const editor of await listVideoEditorProjectsByProject(project.id, nativeEditors)) if (matchesAssetUsage(editor, target, context)) add({ key: `video-editor:${editor.id}`, kind: 'video-editor',
       projectId: project.id, projectName: project.name, nodeId: editor.nodeId, name: t('剪辑工程') });
   }
+  if (recoveryChecks.size) await visitProjectImportRecoveries((recovery) => {
+    recoveryChecks.get(recovery.ownerId)?.(recovery);
+  }, signal);
   // 已删除画布的业务正文已移除，但历史、会话和任务仍可能引用素材。
   for (const [ownerId, capture] of nativeCaptures) {
     const view = nativeViews.find((item) => item.nativeView.projectId === ownerId)!;
@@ -383,7 +394,7 @@ export async function loadAssetUsage(target: AssetUsageProbe | readonly AssetUsa
         cursor = page.nextCursor;
       } while (cursor);
       await scanConversationsAndTasks(id, view.id, view.name, matches);
-      for (const editor of await listVideoEditorProjectsByProject(id)) if (matches(editor)) add({ key: `video-editor:${editor.id}`, kind: 'video-editor',
+      for (const editor of await listVideoEditorProjectsByProject(id, nativeEditors)) if (matches(editor)) add({ key: `video-editor:${editor.id}`, kind: 'video-editor',
         projectId: view.id, projectName: view.name, name: t('剪辑工程') });
     }
   }
@@ -428,7 +439,8 @@ export async function loadAssetUsage(target: AssetUsageProbe | readonly AssetUsa
   for (const workflow of latest.workflows) if (matchesAssetUsage(workflowReferences(workflow), target, { globalKinds })) add({ key: `workflow:${workflow.id}`, kind: 'workflow', name: workflow.name, live: true });
   for (const preset of latest.userPresets) if (matchesAssetUsage(preset, target, { globalKinds })) add({ key: `preset:${preset.id}`, kind: 'preset', name: preset.name, live: true });
   const base = await getBaseDir(); check(signal);
-  for (const details of await getAssetImageRecords(signal)) if (matchesAssetUsage(details, target, { root: base ?? undefined, globalKinds })) {
+  const usedImages = await getAssetImageRecords(signal, (record) => matchesAssetUsage(record, target, { root: base ?? undefined, globalKinds }));
+  for (const details of usedImages) {
     add({ key: `image-details:${details.id}`, kind: 'image-details', name: details.fileName });
   }
   check(signal);

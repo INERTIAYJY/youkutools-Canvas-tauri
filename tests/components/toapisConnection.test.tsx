@@ -122,8 +122,8 @@ describe('ToAPIs 国内与国际站共用凭据', () => {
     await section().onFetchModels(); render();
     finish({ source: 'remote', models: [{ id: 'stale-image', name: 'Stale', provider: 'toapis', category: 'image' }] });
     await old; render();
-    const selected = props.initialConfig!.selectedModels![0];
-    expect(section().models.map((model) => model.id).sort()).toEqual(['gpt-image-2', 'grok-4.7'].sort());
+  const selected = props.initialConfig!.selectedModels![0];
+    expect(section().models.map((model) => model.id)).toEqual(['grok-4.7', 'gpt-image-2']);
     expect(section().selectedModels).toEqual([expect.objectContaining({
       id: selected.id, executionProfile: selected.executionProfile, imageCapability: selected.imageCapability,
     })]);
@@ -163,6 +163,60 @@ describe('ToAPIs 国内与国际站共用凭据', () => {
     expect(form().catalogStatus).toBe('idle');
     expect(section().models.some((model) => model.id === 'stale-image')).toBe(false);
     expect(section().selectedModels.map((model) => model.id)).toEqual(['gpt-image-2']);
+  });
+});
+
+describe('Magpie 目录快照与手动配置', () => {
+  function setupMagpie() {
+    const model: ProviderModelSelection = { id: 'm', name: 'Model', category: 'text', provider: 'magpie-user' };
+    const config = { name: 'Magpie', catalogId: 'magpie', baseUrl: 'https://magpie.example/v1', apiKey: 'fixture',
+      selectedModels: [{ ...model, contextWindow: 64_000 }],
+      catalogModels: [{ ...model, catalogTextLimits: { source: 'magpie' as const, contextWindow: 128_000 } }],
+      catalogUpdatedAt: 1,
+    };
+    props = { ...props, connectionId: 'magpie-user', initialConfig: config, providerConfigs: { 'magpie-user': config } };
+  }
+
+  it('刷新失败保留目录，收到完整空目录后保留已选模型和手动窗口', async () => {
+    setupMagpie();
+    render();
+    driver.catalog.mockRejectedValueOnce(new Error('目录暂不可用'));
+    await section().onFetchModels();
+    render();
+    expect(section().catalogStatus).toBe('error');
+    expect(section().magpieCatalogIds?.has('m')).toBe(true);
+    expect(section().selectedModels[0]).toMatchObject({
+      contextWindow: 64_000, catalogTextLimits: { contextWindow: 128_000 },
+    });
+
+    driver.catalog.mockResolvedValueOnce({ source: 'remote', models: [] });
+    await section().onFetchModels();
+    render();
+    expect(section().magpieCatalogIds?.has('m')).toBe(false);
+    expect(section().selectedModels[0]).toMatchObject({ id: 'm', contextWindow: 64_000 });
+    expect(section().selectedModels[0].catalogTextLimits).toBeUndefined();
+    await click('保存更改');
+    expect(props.onSave).toHaveBeenCalledWith('magpie-user', expect.objectContaining({
+      catalogModels: [], selectedModels: [expect.objectContaining({ id: 'm', contextWindow: 64_000 })],
+    }), undefined);
+  });
+
+  it('编辑期间修改协议可取消查询，旧查询迟到时仍保留手动值', async () => {
+    setupMagpie();
+    let complete!: (value: unknown) => void;
+    driver.catalog.mockImplementationOnce(() => new Promise((resolve) => { complete = resolve; }));
+    render();
+    const pending = section().onFetchModels();
+    render();
+    form().setChatApiProtocol('openai-responses');
+    render();
+    expect(driver.catalog.mock.calls[0][0].signal.aborted).toBe(true);
+    complete({ source: 'remote', models: [{ id: 'stale', category: 'text', name: 'Stale' }] });
+    await pending;
+    render();
+    expect(section().magpieCatalogIds).toBeUndefined();
+    expect(section().models.map((model) => model.id)).toEqual(['m']);
+    expect(section().selectedModels[0]).toMatchObject({ contextWindow: 64_000 });
   });
 });
 
@@ -218,10 +272,10 @@ describe('厂商目录策略保持已有交互', () => {
     (choice.props.onClick as () => void)();
     render();
     expect(section().models.map((model) => model.id)).toEqual(defaults.map((model) => model.id));
-    expect(section().models.filter((model) => model.category === 'text')).toHaveLength(8);
-    expect(section().models.filter((model) => model.category === 'image')).toHaveLength(22);
-    expect(section().models.filter((model) => model.category === 'video')).toHaveLength(31);
-    expect(section().models.filter((model) => model.category === 'audio')).toHaveLength(6);
+    expect(section().models.filter((model) => model.category === 'text')).toHaveLength(71);
+    expect(section().models.filter((model) => model.category === 'image')).toHaveLength(28);
+    expect(section().models.filter((model) => model.category === 'video')).toHaveLength(33);
+    expect(section().models.filter((model) => model.category === 'audio')).toHaveLength(7);
     expect(section().selectedModels).toEqual([]);
     expect(section().missingCredentials).toBe(true);
     expect(driver.catalog).not.toHaveBeenCalled();
@@ -265,6 +319,7 @@ describe('厂商目录策略保持已有交互', () => {
   it('万象编辑模型参数沿用原连接的分组和 Key，保留目录未返回的勾选', async () => {
     const connectionId = 'my-claude-connection';
     const selected = { ...fixtureModel('claude-opus-5-5'), provider: connectionId };
+    const normalizedSelection = { ...selected, name: 'Claude Opus 5.5' };
     const config = { name: '旧 Claude 连接', catalogId: 'relayonapi', relayonGroup: 'ClaudeMax号池',
       apiKey: 'legacy-relay-fixture', baseUrl: 'https://relayonapi.com/v1', selectedModels: [selected] };
     props = { ...props, connectionId, initialConfig: config, providerConfigs: { [connectionId]: config },
@@ -281,16 +336,10 @@ describe('厂商目录策略保持已有交互', () => {
         config: { catalogId: config.catalogId, relayonGroup: config.relayonGroup, apiKey: config.apiKey, baseUrl: config.baseUrl } });
     }
     expect(form().catalogStatus).toBe('warning');
-    expect(section().selectedModels).toEqual([expect.objectContaining({
-      id: selected.id,
-      provider: connectionId,
-      executionProfile: selected.executionProfile,
-    })]);
+    expect(section().selectedModels).toEqual([expect.objectContaining(normalizedSelection)]);
     await click('保存更改');
     expect(props.onSave).toHaveBeenCalledWith(connectionId, expect.objectContaining({
-      relayonGroup: config.relayonGroup, apiKey: config.apiKey, selectedModels: [expect.objectContaining({
-        id: selected.id, provider: connectionId, executionProfile: selected.executionProfile,
-      })],
+      relayonGroup: config.relayonGroup, apiKey: config.apiKey, selectedModels: [expect.objectContaining(normalizedSelection)],
     }), undefined);
   });
 

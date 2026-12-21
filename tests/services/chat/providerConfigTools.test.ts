@@ -15,6 +15,7 @@ const readDocsMock = vi.hoisted(() => vi.fn());
 vi.mock('../../../src/services/providerDocsService', () => ({ readProviderDocsPage: readDocsMock }));
 
 import { useAppStore } from '../../../src/store/useAppStore';
+import { createH3QuickAdaptTemplate } from '../../../src/services/ai/h3ModelCapabilities';
 import { createProviderModelCatalog, clearProviderModelCatalogsForTests, clearProviderModelCatalogsForTask } from '../../../src/services/chat/providerModelCatalogService';
 import {
   clearProviderConfigDraftsForTests,
@@ -146,8 +147,11 @@ afterEach(() => {
 });
 
 describe('provider config agent tools', () => {
-  it('describes the literal loopback HTTP exception without relaxing document reading', () => {
+  it('describes reference transport and the literal loopback exception without relaxing document reading', () => {
     const description = getAgentTool('provider_config_preview')!.description;
+    expect(description).toContain('优先使用 AI Canvas 已接入的厂商专用上传');
+    expect(description).toContain('如果接口只接受公网 URL');
+    expect(description).toContain('{{inlineReferences}} 是已内联的 Data URL 数组');
     expect(description).toContain('localhost、127.0.0.1 或 [::1]');
     expect(description).toContain('不允许局域网或公网 HTTP');
     expect(getAgentTool('provider_docs_read')!.description).toContain('HTTPS');
@@ -643,19 +647,29 @@ describe('provider config agent tools', () => {
       enum: expect.arrayContaining([
         '2.0-standard:volcengine',
         '2.0-fast:apimart',
-        '2.5:lec',
+        '2.5:apimart',
       ]),
     });
+    expect(templateSchema?.enum).not.toContain('2.5:lec');
     expect(tool.description).toContain('Seedance 2.0/2.5');
     expect(prepareAgentToolCall({
       callId: 'call-seedance-template-preview',
+      toolId: 'provider_config_preview',
+      input: {
+        connectionName: 'APIMart Seedance',
+        baseUrl: 'https://api.apimart.ai/v1',
+        models: [{ modelId: 'doubao-seedance-2.5', templateId: '2.5:apimart' }],
+      },
+    }, context)).toMatchObject({ ok: true });
+    expect(prepareAgentToolCall({
+      callId: 'call-retired-lec-template-preview',
       toolId: 'provider_config_preview',
       input: {
         connectionName: 'Lec Seedance',
         baseUrl: 'https://api.paipu.net',
         models: [{ modelId: 'lec-gt-seedance-2-5-720p', templateId: '2.5:lec' }],
       },
-    }, context)).toMatchObject({ ok: true });
+    }, context)).toMatchObject({ ok: false });
   });
 
   it('exposes verified MiniMax H3 templates to assistant and MCP callers', () => {
@@ -668,6 +682,7 @@ describe('provider config agent tools', () => {
       enum: expect.arrayContaining([
         'h3-standard:minimax',
         'h3-standard:apimart',
+        'h3-standard:grsai',
         'h3-max:aiping',
       ]),
     });
@@ -681,6 +696,42 @@ describe('provider config agent tools', () => {
         models: [{ modelId: 'MiniMax-H3-Max', templateId: 'h3-max:aiping' }],
       },
     }, context)).toMatchObject({ ok: true });
+  });
+
+  it('replaces an APIMart H3 template on the same custom GRSAI connection through MCP', async () => {
+    const connectionId = 'custom-grsai';
+    const baseUrl = 'https://grsai.dakka.com.cn/v1';
+    const previous = createH3QuickAdaptTemplate('h3-standard', 'apimart');
+    const h3 = {
+      id: 'minimax-h3', name: 'MiniMax H3', category: 'video' as const, provider: connectionId,
+      executionProfile: previous.executionProfile, videoCapability: previous.capability,
+    };
+    const image = { id: 'gpt-image-2', name: 'My image', category: 'image' as const, provider: connectionId };
+    useAppStore.getState().saveProviderConfig(connectionId, {
+      name: 'My relay', apiKey: 'existing-key', baseUrl, catalogId: 'custom-openai',
+      selectedModels: [image, h3], catalogModels: [image, h3],
+    });
+    const mcp: AgentToolContext = { ...context, conversationId: `mcp-control-${context.projectId}`, mode: 'autonomous' };
+    const input = {
+      connectionId, connectionName: 'GRSAI', baseUrl,
+      models: [{ modelId: h3.id, category: 'video', templateId: 'h3-standard:grsai' }],
+    };
+    expect(prepareAgentToolCall({ callId: 'grsai-h3', toolId: 'provider_config_preview', input }, mcp).ok).toBe(true);
+    const preview = await getAgentTool('provider_config_preview')!.execute(mcp, input);
+    expect(preview.status).toBe('success');
+    const provider = () => useAppStore.getState().config.providers[connectionId];
+    expect(provider().selectedModels?.[1].executionProfile?.protocol?.submit.path).toBe('/v1/videos/generations');
+    const saved = await getAgentTool('provider_config_apply')!.execute(mcp, { draftId: readDraftId(preview.modelContent) });
+    expect(saved.status).toBe('success');
+    expect(provider()).toMatchObject({ name: 'My relay', apiKey: 'existing-key', baseUrl, catalogId: 'custom-openai' });
+    for (const models of [provider().selectedModels, provider().catalogModels]) {
+      expect(models).toMatchObject([image, {
+        id: h3.id, executionProfile: { protocol: { submit: { path: '/v1/api/generate' } } },
+        videoCapability: { ratios: ['16:9', '9:16'], maxVideoReferences: 0 },
+      }]);
+      expect(models?.[1].videoCapability?.inputModeCapabilities).toBeUndefined();
+      expect(models?.[1].videoCapability?.inputConstraints).toBeUndefined();
+    }
   });
 
   it('exposes and executes the declarative protocol input without request examples', async () => {

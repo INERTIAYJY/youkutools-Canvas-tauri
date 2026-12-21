@@ -35,6 +35,7 @@ vi.mock('../../src/services/volcengineTosConfigService', async () => ({
 import ProviderConnectionDialog from '../../src/components/settings/ProviderConnectionDialog';
 import ProviderConnectionForm from '../../src/components/settings/providerConnection/ProviderConnectionForm';
 import ProviderModelSection from '../../src/components/settings/providerConnection/ProviderModelSection';
+import { MetasoMark } from '../../src/components/shared/MetasoMark';
 import ProviderImageHostingSettings from '../../src/components/settings/providerConnection/ProviderImageHostingSettings';
 import Select from '../../src/components/shared/Select';
 import VolcengineTosSettings from '../../src/components/settings/VolcengineTosSettings';
@@ -42,6 +43,8 @@ import type { VolcengineTosConfig, VolcengineTosCredentials } from '../../src/ty
 import type { ImageHostingConfig } from '../../src/types/imageHosting';
 import { IMAGE_HOSTING_TEMPLATES } from '../../src/services/imageHostingTemplates';
 import { MUSE_MODEL_MANIFEST } from '../../src/services/ai/museModels';
+import { getProviderDefinition, KLING_BASE_URL } from '../../src/services/ai/providerCatalogService';
+import { defaultModelGroups, getConfiguredModelGroups, getMediaModelOptions } from '../../src/services/ai/modelCatalog';
 import type { ProviderModelSelection } from '../../src/types';
 
 type Element = ReactElement<Record<string, unknown> & { children?: unknown }>;
@@ -114,6 +117,206 @@ beforeEach(() => {
   render();
 });
 afterEach(() => vi.unstubAllGlobals());
+
+it('新建连接厂商列表用秘塔标识替代 MS', () => {
+  driver.scope = { values: [], index: 0 };
+  props = { ...props, connectionId: undefined, initialConfig: undefined, initialModelId: undefined, connectedProviderIds: [] };
+  render();
+  const card = elements(tree).find((element) => element.key === 'metaso');
+  expect(card).toBeDefined();
+  expect(elements(card).find((element) => element.type === MetasoMark)?.props.size).toBe('large');
+});
+
+it('已有秘塔连接可手动勾选 HappyWan，保存时通过视频协议变量校验', async () => {
+  const definition = getProviderDefinition('metaso')!;
+  const models = structuredClone([...definition.models!]);
+  const h3 = models.find((item) => item.id === 'MiniMax-H3')!;
+  const saved: ApiProviderConfig = { name: '测试秘塔', catalogId: 'metaso', apiKey: 'synthetic-key',
+    baseUrl: definition.defaultBaseUrl, selectedModels: [h3] };
+  const fetch = vi.fn();
+  vi.stubGlobal('fetch', fetch);
+  driver.scope = { values: [], index: 0 };
+  props = { ...props, connectionId: 'metaso-existing', initialConfig: saved, initialModelId: undefined,
+    providerConfigs: { 'metaso-existing': saved }, fallbackModels: { metaso: models } };
+  render();
+  expect(section().filteredModels.map(({ id }) => id)).toContain('happywan');
+  expect([...section().selectedIds]).toEqual(['MiniMax-H3']);
+  section().onToggleModel('happywan');
+  render();
+  click('保存更改');
+  await settle();
+  expect(fetch).not.toHaveBeenCalled();
+  expect(props.onSave).toHaveBeenCalledOnce();
+  const [, result] = vi.mocked(props.onSave).mock.calls[0];
+  expect(result.selectedModels?.map(({ id }) => id)).toEqual(['MiniMax-H3', 'happywan']);
+  expect(result.selectedModels?.find(({ id }) => id === 'happywan')?.executionProfile?.protocol?.submit.body)
+    .toMatchObject({ model_parameters: { generate_audio: '{{generateAudio}}' } });
+});
+
+it.each([
+  ['beatapi', 'nano-banana-3-beta'],
+  ['nereo', 'alibaba/happywan-1.0'],
+] as const)('%s 旧连接保留 MAGI-2 并保存新增模型 %s', async (catalogId, newModel) => {
+  const definition = getProviderDefinition(catalogId)!;
+  const models = structuredClone([...definition.models!]);
+  const magi = models.find(({ id }) => id === 'magi-2')!;
+  const id = catalogId + '-existing';
+  const saved: ApiProviderConfig = { name: catalogId, catalogId, apiKey: 'synthetic-key',
+    baseUrl: definition.defaultBaseUrl, selectedModels: [magi] };
+  vi.stubGlobal('fetch', vi.fn());
+  driver.scope = { values: [], index: 0 };
+  props = { ...props, connectionId: id, initialConfig: saved, initialModelId: undefined,
+    providerConfigs: { [id]: saved }, fallbackModels: { [catalogId]: models } };
+  render();
+  expect([...section().selectedIds]).toEqual(['magi-2']);
+  section().onToggleModel(newModel);
+  render();
+  click('保存更改');
+  await settle();
+  expect(fetch).not.toHaveBeenCalled();
+  expect(props.onSave).toHaveBeenCalledOnce();
+  const [, result] = vi.mocked(props.onSave).mock.calls[0];
+  expect(result.selectedModels?.map(({ id }) => id)).toEqual(['magi-2', newModel]);
+});
+
+it('APIMart 旧连接直接合并本批候选，保存前保留原勾选且不用拉取模型', async () => {
+  const existing: ProviderModelSelection = { id: 'gpt-6.1-sol', name: 'GPT-6.1 Sol', category: 'text', provider: 'apimart' };
+  const cacheId = process.env.APIMART_VERIFY_CACHE_ID ?? 'legacy-cached';
+  const cached: ProviderModelSelection = { id: cacheId, name: 'Legacy Cached', category: 'text', provider: 'apimart' };
+  const newCandidates = [
+    ['gpt-6.2-sol', 'text'],
+    ['gemini-4-neon', 'text'],
+    ['gpt-image-2.6-ext', 'image'],
+    ['gemini-nano-banana-2.1', 'image'],
+    ['gemini-nano-banana-2.1-ext', 'image'],
+    ['gemini-omni-1.2-flash', 'video'],
+    ['gemini-omni-1.2-flash-ext', 'video'],
+  ] as const;
+  const saved: ApiProviderConfig = {
+    name: 'APIMart', apiKey: 'fixture-apimart-key', baseUrl: 'https://api.apimart.ai/v1',
+    catalogModels: [cached], selectedModels: [existing],
+  };
+  const models = defaultModelGroups.find((group) => group.id === 'apimart')!.models;
+  const local: ProviderModelSelection[] = newCandidates.flatMap(([id, category]) => {
+    const model = models.find((entry) => entry.value === 'apimart/' + id && entry.nodeTypes.includes(`ai-${category}`));
+    return model ? [{ id, name: model.label, category, provider: 'apimart' }] : [];
+  });
+  const fetch = vi.fn();
+  vi.stubGlobal('fetch', fetch);
+  driver.scope = { values: [], index: 0 };
+  props = { ...props, connectionId: 'apimart', initialConfig: saved, initialModelId: undefined,
+    providerConfigs: { apimart: saved }, fallbackModels: { apimart: local } };
+  render();
+
+  expect(section().filteredModels.map((model) => model.id)).toEqual([
+    ...newCandidates.map(([id]) => id), cached.id, existing.id,
+  ]);
+  expect([...section().selectedIds]).toEqual([existing.id]);
+  for (const id of ['gpt-6.2-sol', 'gemini-nano-banana-2.1', 'gemini-omni-1.2-flash']) {
+    section().onToggleModel(id);
+    render();
+  }
+  click('保存更改');
+  await settle();
+  expect(fetch).not.toHaveBeenCalled();
+  expect(props.onSave).toHaveBeenCalledOnce();
+  const [, savedConnection] = vi.mocked(props.onSave).mock.calls[0];
+  const retained = savedConnection.catalogModels?.find((model) => model.id === cacheId);
+  expect(retained?.name).toBe(cached.name);
+  if (process.env.APIMART_VERIFY_CACHE_ID) console.info('Saved APIMart catalog model:', retained?.id);
+  const updatedConfig = { providers: { apimart: savedConnection } };
+  const text = getConfiguredModelGroups(updatedConfig, 'ai-text').flatMap((group) => group.models.map((model) => model.value));
+  expect(text).toEqual(['apimart/gpt-6.1-sol', 'apimart/gpt-6.2-sol']);
+  const media = getMediaModelOptions([], updatedConfig).map((model) => model.value);
+  expect(media).toEqual(['apimart/gemini-nano-banana-2.1', 'apimart/gemini-omni-1.2-flash']);
+});
+
+it('APIMart 刷新旧权限目录后仍可手动勾选内置 Nano Banana 3', async () => {
+  const old: ProviderModelSelection = { id: 'gemini-3.1-flash-image-preview-official',
+    name: 'Nano Banana 2 官方', category: 'image', provider: 'apimart' };
+  const stale = { ...old, id: 'other-stale-unselected' };
+  const ids = ['gemini-nano-banana-3', 'gemini-nano-banana-3-ext'];
+  const candidates = defaultModelGroups.find(({ id }) => id === 'apimart')!.models
+    .filter(({ value }) => ids.includes(value.split('/')[1]))
+    .map(({ value, label }): ProviderModelSelection => ({
+      id: value.split('/')[1], name: label, category: 'image', provider: 'apimart',
+    }));
+  const saved: ApiProviderConfig = { name: 'APIMart', apiKey: 'fixture-apimart-key',
+    baseUrl: 'https://api.apimart.ai/v1', catalogModels: [stale], selectedModels: [old] };
+  const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ data: [{ id: old.id }] })));
+  vi.stubGlobal('fetch', fetch);
+  driver.scope = { values: [], index: 0 };
+  props = { ...props, connectionId: 'apimart', initialConfig: saved, initialModelId: undefined,
+    providerConfigs: { apimart: saved }, fallbackModels: { apimart: candidates } };
+  render();
+  await section().onFetchModels();
+  render();
+  expect(fetch).toHaveBeenCalledOnce();
+  expect(section().filteredModels.filter(({ id }) => ids.includes(id)).map(({ name }) => name))
+    .toEqual(['Nano Banana 3', 'Nano Banana 3 Ext']);
+  expect(section().filteredModels.map(({ id }) => id)).toContain(stale.id);
+  expect(form().catalogMessage).toContain('尚未验证当前 Key 的权限');
+  expect([...section().selectedIds]).toEqual([old.id]);
+  section().onToggleModel(ids[0]);
+  render();
+  click('保存更改');
+  await settle();
+  expect(props.onSave).toHaveBeenCalledOnce();
+  expect(new Set(vi.mocked(props.onSave).mock.calls[0][1].selectedModels?.map(({ id }) => id))).toEqual(new Set([old.id, ids[0]]));
+});
+
+describe('已隐藏厂商的新建与已有连接边界', () => {
+  const hiddenIds = ['sand-ai', 'sand-ai-v2', 'sand-ai-cn', 'sand-ai-cn-v2', 'higgsfield', 'beatapi', 'nereo'] as const;
+
+  it('新建连接列表只隐藏指定厂商，仍显示其他连接类型', () => {
+    props = { ...props, connectionId: undefined, initialConfig: undefined, initialModelId: undefined, connectedProviderIds: [] };
+    driver.scope = { values: [], index: 0 };
+    render();
+    const cardIds = elements(tree).filter((element) => element.props.className === 'provider-picker-item').map(({ key }) => key);
+    for (const id of [...hiddenIds, 'sand-ai-group']) expect(cardIds).not.toContain(id);
+    expect(cardIds).toEqual(expect.arrayContaining(['metaso', 'apimart', 'custom-openai']));
+  });
+
+  it.each(hiddenIds)('已保存的 %s 连接仍打开原厂商的编辑表单', (catalogId) => {
+    const definition = getProviderDefinition(catalogId)!;
+    const saved: ApiProviderConfig = { name: definition.name, catalogId, apiKey: 'fixture-existing-key',
+      baseUrl: definition.defaultBaseUrl, selectedModels: definition.models?.slice(0, 1) };
+    const id = 'fixture-existing-connection';
+    props = { ...props, connectionId: id, initialConfig: saved, initialModelId: undefined, providerConfigs: { [id]: saved } };
+    driver.scope = { values: [], index: 0 };
+    render();
+    expect(form()).toMatchObject({ editing: true, definition: { id: catalogId }, apiKey: saved.apiKey, baseUrl: saved.baseUrl });
+    expect(section().selectedIds).toEqual(new Set(saved.selectedModels?.map((model) => model.id)));
+  });
+});
+
+it('restores saved Kling limits over the catalog and keeps them when refreshing the local manifest', async () => {
+  const models = [...getProviderDefinition('kling')!.models!];
+  const image = models.find((model) => model.id === 'kling-image-4.0')!;
+  const video = models.find((model) => model.id === 'kling-video-4.0-flash-first-frame')!;
+  const connectionId = 'kling-user';
+  const saved: ApiProviderConfig = {
+    name: 'Kling', catalogId: 'kling', apiKey: 'fixture-key', baseUrl: KLING_BASE_URL, catalogModels: models,
+    selectedModels: [
+      { ...image, provider: connectionId, imageCapability: { ...image.imageCapability, promptMaxCharacters: 1000, promptMaxNonAsciiCharacters: 500 } },
+      { ...video, provider: connectionId, videoCapability: { ...video.videoCapability, maxDuration: 12, durations: video.videoCapability?.durations?.filter((seconds) => seconds <= 12) } },
+    ],
+  };
+  driver.scope = { values: [], index: 0 };
+  props = { ...props, connectionId, initialConfig: saved, initialModelId: undefined,
+    providerConfigs: { [connectionId]: saved }, fallbackModels: { kling: models } };
+  render();
+  const assertSavedLimits = () => {
+    expect(section().selectedModels.find((model) => model.id === image.id)?.imageCapability).toMatchObject({
+      promptMaxCharacters: 1000, promptMaxNonAsciiCharacters: 500,
+    });
+    expect(section().selectedModels.find((model) => model.id === video.id)?.videoCapability?.maxDuration).toBe(12);
+  };
+  assertSavedLimits();
+  await section().onFetchModels();
+  render();
+  assertSavedLimits();
+});
 
 function prepareVolcengine(config?: VolcengineTosConfig) {
   driver.scope = { values: [], index: 0 };
@@ -210,7 +413,7 @@ describe('火山 TOS 配置草稿', () => {
     expect(form().catalogMessage).toContain('同时填写');
   });
 
-  it('连接保存失败后保留新引用供重试，成功后清理未被其他连接使用的旧引用', async () => {
+  it('连接保存失败后保留新引用供重试，已持久化的旧引用交由配置事务清理', async () => {
     prepareVolcengine(existing);
     vi.mocked(props.onSave).mockRejectedValueOnce(new Error('连接保存失败'));
     tos().onCredentialsChange(keys); render();
@@ -225,9 +428,20 @@ describe('火山 TOS 配置草稿', () => {
     expect(JSON.stringify(saved)).not.toContain(keys.secretAccessKey);
     click('保存更改'); await settle();
     expect(driver.persistTos).toHaveBeenLastCalledWith(expect.objectContaining({ credentialRef: nextRef }), { accessKeyId: '', secretAccessKey: '' });
-    expect(driver.removeTos).toHaveBeenCalledExactlyOnceWith(existing.credentialRef);
+    expect(driver.removeTos).not.toHaveBeenCalled();
     driver.confirm.mockClear(); click('取消'); await settle();
     expect(driver.confirm).not.toHaveBeenCalled();
+  });
+
+  it('前次保存失败后清除 TOS，只清理没有提交过的草稿凭据', async () => {
+    prepareVolcengine(existing);
+    vi.mocked(props.onSave).mockRejectedValueOnce(new Error('连接保存失败'));
+    tos().onCredentialsChange(keys); render();
+    click('保存更改'); await settle();
+    const orphan = tos().config!.credentialRef;
+    tos().onChange(undefined); render();
+    click('保存更改'); await settle();
+    expect(driver.removeTos).toHaveBeenCalledExactlyOnceWith(orphan);
   });
 
   it('旧 TOS 引用仍被其他连接使用时不清理', async () => {
@@ -374,6 +588,88 @@ describe('自定义图床复用表单', () => {
     (key.props.onChange as (event: { target: { value: string } }) => void)({ target: { value: 'unsaved-fixture-key' } });
     expect(onChange).not.toHaveBeenCalled();
     expect(onApiKeyChange).not.toHaveBeenCalled();
+  });
+});
+
+it('副本沿用源模型协议和 Key，直接添加时为所有模型换用新的连接 ID', async () => {
+  const source = props.initialConfig!;
+  const [model] = source.selectedModels!;
+  driver.scope = { values: [], index: 0 };
+  props = { ...props, connectionId: undefined, initialModelId: undefined, initialConfig: {
+    ...source, name: `${source.name} Copy`, chatApiProtocol: 'openai-responses',
+    selectedModels: [{ ...model, executionProfile: { preset: 'openai-responses' } }],
+    catalogModels: [model],
+  }, providerConfigs: { 'custom-user': { ...source, chatApiProtocol: 'openai-responses' } } };
+  render();
+  expect(form()).toMatchObject({ editing: false, apiKey: source.apiKey, baseUrl: source.baseUrl, duplicateConnectionName: '' });
+  expect(button('添加厂商').props.disabled).toBe(false);
+  click('添加厂商');
+  await settle();
+  const [id, saved] = vi.mocked(props.onSave).mock.calls[0];
+  expect(id).toMatch(/^custom-/);
+  expect(id).not.toBe('custom-user');
+  const copiedModel = { ...model, provider: id, executionProfile: { preset: 'openai-responses' } };
+  expect(saved).toMatchObject({ name: `${source.name} Copy`, apiKey: source.apiKey, baseUrl: source.baseUrl,
+    chatApiProtocol: 'openai-responses', selectedModels: [copiedModel], catalogModels: [copiedModel] });
+});
+
+describe('自定义连接参考图默认传输', () => {
+  it.each([
+    ['沿用默认方式', undefined, 'edits-multipart'],
+    ['明确选择 URL', 'generation-json-image-urls', 'generation-json-image-urls'],
+  ] as const)('新建空白连接时%s，模型协议与保存配置一致', async (_label, override, expectedMode) => {
+    props = { ...props, connectionId: undefined, initialConfig: undefined, initialModelId: undefined };
+    driver.scope = { values: [], index: 0 };
+    render();
+    const custom = elements(tree).find((element) => element.key === 'custom-openai')!;
+    (custom.props.onClick as () => void)();
+    await settle();
+    form().setApiKey('fixture-new-custom-key');
+    form().setBaseUrl('https://custom.example/v1');
+    section().setManualModelId('fixture-image');
+    section().setManualCategory('image');
+    render();
+    section().onAddManualModel();
+    await settle();
+
+    expect(await section().onOpenModelSettings('fixture-image', 'protocol')).toBe(true);
+    render();
+    expect(section().protocolModel?.imageReferenceRequestMode).toBe('edits-multipart');
+    if (override) {
+      section().onUpdateImageReferenceRequestMode('fixture-image', override);
+      render();
+    }
+    expect(section().protocolModel?.imageReferenceRequestMode).toBe(expectedMode);
+    click('添加厂商');
+    await settle();
+
+    expect(props.onSave).toHaveBeenCalledOnce();
+    const [, saved] = vi.mocked(props.onSave).mock.calls[0];
+    for (const models of [saved.selectedModels, saved.catalogModels]) {
+      expect(models?.find((model) => model.id === 'fixture-image')?.imageReferenceRequestMode).toBe(expectedMode);
+    }
+  });
+
+  it.each([
+    ['编辑已有连接', 'custom-user', '保存更改'],
+    ['复制已有连接', undefined, '添加厂商'],
+  ] as const)('%s时保留原来未明示的参考图方式', async (_label, connectionId, saveLabel) => {
+    props = { ...props, connectionId, initialModelId: 'image-c' };
+    driver.scope = { values: [], index: 0 };
+    render();
+
+    expect(await section().onOpenModelSettings('image-c', 'protocol')).toBe(true);
+    render();
+    expect(section().protocolModel?.id).toBe('image-c');
+    expect(section().protocolModel?.imageReferenceRequestMode).toBeUndefined();
+    click(saveLabel);
+    await settle();
+
+    expect(props.onSave).toHaveBeenCalledOnce();
+    const [, saved] = vi.mocked(props.onSave).mock.calls[0];
+    const image = saved.selectedModels?.find((model) => model.id === 'image-c');
+    expect(image).toBeDefined();
+    expect(image?.imageReferenceRequestMode).toBeUndefined();
   });
 });
 

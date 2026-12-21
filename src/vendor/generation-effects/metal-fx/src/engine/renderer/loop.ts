@@ -50,6 +50,7 @@ interface CreateInstanceOptions {
   opacityMul?: number;
   glowGain?: number;
   paused?: boolean;
+  motionRate?: number;
   scale?: number;
   onAfterFrame?: () => void;
   onComposite?: () => void;
@@ -74,6 +75,7 @@ export function createInstance(opts: CreateInstanceOptions): MetalFxInstance {
     glowGain: opts.glowGain ?? 1,
     visible: true,
     paused: opts.paused ?? false,
+    motionRate: opts.motionRate ?? 1,
     everCopied: false,
     frozen: null,
     dpr: typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
@@ -87,8 +89,6 @@ export function createInstance(opts: CreateInstanceOptions): MetalFxInstance {
     overscan: 0,
     cursorLight: null,
     glowFast: false,
-    rawCanvas: null,
-    wantRaw: false,
     ringCanvas: null,
     wantRing: false,
   };
@@ -202,35 +202,13 @@ function findInstance(canvas: HTMLCanvasElement): MetalFxInstance | null {
   return null;
 }
 
-/** Set by `setSharedPresetMode`. While non-null it wins over the named
- *  presets, so a live tuning surface isn't fighting every `<MetalFx preset>`
- *  effect that re-runs on a theme toggle. */
-let presetOverride: PresetMode | null = null;
-
 export function setSharedPreset(name: PresetName, theme: PresetTheme): void {
   const s = ensureSharedRenderer();
-  s.preset = presetOverride ?? PRESETS[name].modes[theme];
+  s.preset = PRESETS[name].modes[theme];
   s.presetDirty = true;
 }
 
-/**
- * Push raw Paper liquidMetal parameters into the shared renderer, bypassing
- * the named presets. Pass `null` to hand control back to `preset` / `theme`.
- *
- * This exists for the playground: every instance shares one GL program, so
- * tuning is necessarily global rather than per-instance.
- */
-export function setSharedPresetMode(mode: PresetMode | null): void {
-  const s = ensureSharedRenderer();
-  presetOverride = mode;
-  if (mode) {
-    s.preset = mode;
-    s.presetDirty = true;
-  }
-}
-
-/** The preset the shared renderer is currently drawing with, or null before
- *  any instance has mounted. Read-only snapshot — mutate via the setters. */
+/** Snapshot of the current preset, or null before the renderer mounts. */
 export function getSharedPreset(): PresetMode | null {
   return SHARED ? { ...SHARED.preset } : null;
 }
@@ -246,10 +224,6 @@ export function resumeShared(): void {
   SHARED.pausedMs += performance.now() - SHARED.pausedAtMs;
   SHARED.pausedAtMs = null;
   if (SHARED.instances.size > 0) startSharedLoop();
-}
-
-export function getSharedFrameCount(): number {
-  return SHARED?.frameCount ?? 0;
 }
 
 // ─── Glow callback ────────────────────────────────────────────────────────
@@ -375,14 +349,6 @@ function copyShaderToInstance(inst: MetalFxInstance): void {
     if (alpha < 1) ctx.globalAlpha = alpha;
     ctx.drawImage(src, sx, sy, srcW, srcH, 0, 0, dw, dh);
     if (alpha < 1) ctx.globalAlpha = 1;
-    if (inst.wantRaw) {
-      // Keep the sheet before it is cut to the glyphs, for reflections.
-      let rc = inst.rawCanvas;
-      if (!rc) { rc = document.createElement('canvas'); inst.rawCanvas = rc; }
-      if (rc.width !== dw || rc.height !== dh) { rc.width = dw; rc.height = dh; }
-      const rg = rc.getContext('2d');
-      if (rg) { rg.clearRect(0, 0, dw, dh); rg.drawImage(inst.canvas, 0, 0); }
-    }
     ctx.save();
     ctx.globalCompositeOperation = 'destination-in';
     ctx.fillStyle = '#000';
@@ -534,10 +500,10 @@ function uploadPresetUniforms(): void {
   SHARED.presetDirty = false;
 }
 
-function renderSharedFrame(now: number): void {
+function renderSharedFrame(now: number, motionRate: number): void {
   if (!SHARED) return;
   const { gl, uniforms, preset, glCanvas } = SHARED;
-  const t = ((now - SHARED.startMs - SHARED.pausedMs) / 1000) * preset.speed;
+  const t = ((now - SHARED.startMs - SHARED.pausedMs) / 1000) * preset.speed * motionRate;
 
   gl.viewport(0, 0, glCanvas.width, glCanvas.height);
   gl.clearColor(0, 0, 0, 0);
@@ -547,7 +513,6 @@ function renderSharedFrame(now: number): void {
   if (uniforms.u_time) gl.uniform1f(uniforms.u_time, t);
 
   gl.drawArrays(gl.TRIANGLES, 0, 6);
-  SHARED.frameCount++;
 }
 
 let lastFrameMs = 0;
@@ -577,20 +542,25 @@ function tick(now: number): void {
   }
   lastFrameMs = now;
 
-  renderSharedFrame(now);
-
-  // The only readback: after the draw, before the frame is transferred away.
-  ensureGlowPixels();
-  if (SHARED.useOffscreen) {
-    SHARED.frameBitmap?.close();
-    SHARED.frameBitmap = (SHARED.glCanvas as OffscreenCanvas).transferToImageBitmap();
-  }
-
+  // Share one GPU draw per active pace. Render the normal clock last so all
+  // existing glow readback and any subsequent normal redraws keep their source.
+  const activeRates = new Set<number>();
   for (const inst of SHARED.instances) {
-    if (!inst.visible) continue;
-    if (inst.paused && inst.everCopied) continue;
-    copyShaderToInstance(inst);
-    inst.everCopied = true;
+    if (inst.visible && (!inst.paused || !inst.everCopied)) activeRates.add(inst.motionRate);
+  }
+  if (activeRates.delete(1)) activeRates.add(1);
+  for (const rate of activeRates) {
+    renderSharedFrame(now, rate);
+    if (rate === 1 || !activeRates.has(1)) ensureGlowPixels();
+    if (SHARED.useOffscreen) {
+      SHARED.frameBitmap?.close();
+      SHARED.frameBitmap = (SHARED.glCanvas as OffscreenCanvas).transferToImageBitmap();
+    }
+    for (const inst of SHARED.instances) {
+      if (inst.motionRate !== rate || !inst.visible || (inst.paused && inst.everCopied)) continue;
+      copyShaderToInstance(inst);
+      inst.everCopied = true;
+    }
   }
 
   // Every visible glow instance, every Nth tick. Round-robin (one instance

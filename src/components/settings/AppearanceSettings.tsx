@@ -1,26 +1,31 @@
 /**
  * AppearanceSettings — 提供外观设置界面与交互。
  */
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { Icon } from '@iconify/react';
 import { useAppStore } from '../../store/useAppStore';
-import type { AppearanceBackgroundImage, AppearanceCanvasPanelId, AppearanceTheme } from '../../types';
+import type { AppearanceCanvasPanelId, AppearanceTheme } from '../../types';
 import { getBuiltinAppearanceTheme, normalizeAppearanceTheme } from '../../services/appearance/appearanceDefaults';
-import { contrastColor, isTransparentColor, resolveAppearanceMode, resolveAppearancePanelBackground, resolveAppearanceTheme, setAppearancePanelLinked, updateAppearancePanelBackground } from '../../services/appearance/appearanceRuntime';
+import { applyAppearanceTheme, installSystemAppearanceListener, resolveAppearanceMode, resolveAppearancePanelBackground, resolveAppearanceTheme, setAppearancePanelLinked, updateAppearancePanelBackground } from '../../services/appearance/appearanceRuntime';
+import { sweepTheme } from '../../services/appearance/themeSweep';
 import { exportAppearanceTheme, importAppearanceTheme } from '../../services/appearance/appearanceThemeService';
-import { resolveThemeImageSource, storeThemeImage } from '../../services/fs/themeAssets';
 import { saveBinaryToLocalFile } from '../../services/fileService';
 import { isTauriEnv, sanitizeFileName } from '../../services/fs/core';
 import { registerSettingsProducer } from '../../services/configPersistenceQueue';
 import AnimatedButton from '../shared/AnimatedButton';
 import ModalOverlay from '../shared/ModalOverlay';
 import Select from '../shared/Select';
+import GlassCounter from '../shared/GlassCounter';
 import NumberStepper from '../shared/NumberStepper';
 import CanvasImageBackground from '../backgrounds/CanvasImageBackground';
 import AppearanceLayoutPreview, { type AppearanceLayoutTarget } from './AppearanceLayoutPreview';
 import AppearanceComponentPreview from './AppearanceComponentPreview';
+import {
+  BackgroundImageControls, ButtonAppearanceControls, CanvasImageAdjustments, ColorCardInput, GlassMaterialControls, WindowFrameControls,
+} from './appearance/AppearanceSurfaceControls';
+import { imagePreviewStyle, uploadThemeImage } from './appearance/appearanceThemeImages';
 import PresetSingleNodePreview from './AppearancePresetNodePreview';
-import { t as translate, useT } from '../../i18n';
+import { useT } from '../../i18n';
 import mercuryImg from '../../assets/images/bg/1_mercury.png';
 import venusImg from '../../assets/images/bg/2_venus.png';
 import earthImg from '../../assets/images/bg/3_earth.png';
@@ -40,14 +45,6 @@ const SOLAR_SYSTEM_PLANETS = [
   { id: 'uranus', name: '天王星', image: uranusImg },
   { id: 'neptune', name: '海王星', image: neptuneImg },
 ];
-
-async function uploadThemeImage(file: File): Promise<string> {
-  const declaredType = file.type.split(';')[0].trim().toLowerCase();
-  const mimeType = (!declaredType || declaredType === 'application/octet-stream') && /\.svg$/i.test(file.name)
-    ? 'image/svg+xml' : declaredType;
-  if (!['image/png', 'image/jpeg', 'image/webp', 'image/svg+xml'].includes(mimeType)) throw new Error(translate('请选择 PNG、JPG、WebP 或 SVG 图片'));
-  return storeThemeImage(file.type === mimeType ? file : new Blob([file], { type: mimeType }));
-}
 
 const DARK_THEME_COLOR_SWATCHES = [
   '#6366f1', // Indigo (Brand default)
@@ -87,326 +84,6 @@ const LIGHT_CANVAS_COLOR_SWATCHES = [
   '#ECEFF5',
   '#E4E9F2',
 ] as const;
-
-function imagePreviewStyle(imageDataUrl: string | undefined, size: CSSProperties['backgroundSize'] = 'cover'): CSSProperties | undefined {
-  const source = resolveThemeImageSource(imageDataUrl);
-  return source
-    ? { backgroundImage: `url(${source})`, backgroundPosition: 'center', backgroundRepeat: 'no-repeat', backgroundSize: size === 'fill' ? '100% 100%' : size }
-    : undefined;
-}
-
-function BackgroundImageControls({ label, image, onChange, preview }: {
-  label: string;
-  image: AppearanceBackgroundImage;
-  onChange: (image: AppearanceBackgroundImage) => void;
-  preview?: ReactNode;
-}) {
-  const t = useT();
-  const showToast = useAppStore((state) => state.showToast);
-  const inputRef = useRef<HTMLInputElement>(null);
-  const requestRef = useRef(0);
-  const latestRef = useRef({ image, onChange });
-  const [loading, setLoading] = useState(false);
-  useEffect(() => { latestRef.current = { image, onChange }; }, [image, onChange]);
-  useEffect(() => () => { requestRef.current += 1; }, []);
-
-  const upload = async (file: File) => {
-    const request = ++requestRef.current;
-    setLoading(true);
-    try {
-      const imageDataUrl = await uploadThemeImage(file);
-      if (request !== requestRef.current) return;
-      const latest = latestRef.current;
-      latest.onChange({ ...latest.image, kind: 'image', imageDataUrl });
-    } catch (error) {
-      if (request === requestRef.current) showToast(error instanceof Error ? error.message : t('图片读取失败'), 'error');
-    } finally {
-      if (request === requestRef.current) setLoading(false);
-    }
-  };
-
-  return (
-    <div className="ui-stack">
-      {preview ?? <div className="ui-card h-20 bg-no-repeat" role="img" aria-label={t('{label}图片预览', { label })} style={imagePreviewStyle(image.imageDataUrl, image.imageFit)}>
-        {!image.imageDataUrl && <span className="flex h-full items-center justify-center ui-hint">{t('未选图片')}</span>}
-      </div>}
-      <div className="ui-row ui-row--tight">
-        <button type="button" className="ui-btn ui-btn--secondary ui-btn--sm" disabled={loading} onClick={() => inputRef.current?.click()}>
-          {loading ? t('读取中…') : image.imageDataUrl ? t('替换图片') : t('上传图片')}
-        </button>
-        {image.imageDataUrl && <button type="button" className="ui-btn ui-btn--ghost ui-btn--sm" disabled={loading}
-          onClick={() => onChange({ ...image, kind: 'color', imageDataUrl: undefined })}>{t('移除图片')}</button>}
-        <input ref={inputRef} type="file" accept="image/png,image/jpeg,image/webp,image/svg+xml,.svg" className="hidden" aria-label={t('{label}上传图片', { label })}
-          onChange={(event) => {
-            const file = event.target.files?.[0];
-            event.currentTarget.value = '';
-            if (file) void upload(file);
-          }} />
-      </div>
-      <Select aria-label={t('{label}图片铺放方式', { label })} value={image.imageFit}
-        onChange={(value) => onChange({ ...image, imageFit: value as AppearanceBackgroundImage['imageFit'] })}>
-        <option value="cover">{t('覆盖填满')}</option>
-        <option value="contain">{t('完整显示')}</option>
-        <option value="fill">{t('拉伸填满')}</option>
-      </Select>
-      <p className="ui-hint">{t('PNG / JPG / WebP / SVG，最大 5MB；透明或未铺满的区域沿用底色。')}</p>
-    </div>
-  );
-}
-
-function ImageAdjustmentSlider({ label, value, max = 100, unit = '%', onChange }: {
-  label: string;
-  value: number;
-  max?: number;
-  unit?: string;
-  onChange: (value: number) => void;
-}) {
-  const id = useId();
-  return (
-    <div className="ui-field">
-      <div className="ui-row ui-row--between">
-        <label className="ui-label" htmlFor={id}>{label}</label>
-        <NumberStepper value={value} min={0} max={max} step={1} unit={unit} size="sm" aria-label={label} onChange={onChange} />
-      </div>
-      <input id={id} type="range" className="ui-slider" min={0} max={max} step={1} value={value}
-        onChange={(event) => onChange(Number(event.target.value))} />
-    </div>
-  );
-}
-
-function CanvasImageAdjustments({ canvas, mode, onChange }: {
-  canvas: AppearanceTheme['canvas'];
-  mode: AppearanceTheme['mode'];
-  onChange: (patch: Partial<AppearanceTheme['canvas']>) => void;
-}) {
-  const t = useT();
-  const defaults = getBuiltinAppearanceTheme(`standard-${resolveAppearanceMode(mode)}`).canvas;
-  return (
-    <div className="ui-stack border-t border-canvas-border pt-3">
-      <div className="ui-row ui-row--between">
-        <span className="ui-label">{t('图片调整')}</span>
-        <button type="button" className="ui-btn ui-btn--ghost ui-btn--sm" onClick={() => onChange({
-          color: defaults.color, imageOpacity: defaults.imageOpacity, imagePosition: defaults.imagePosition,
-          imageBlur: defaults.imageBlur, imageBrightness: defaults.imageBrightness,
-          imageContrast: defaults.imageContrast, imageSaturation: defaults.imageSaturation,
-          imageOverlayColor: defaults.imageOverlayColor, imageOverlayOpacity: defaults.imageOverlayOpacity,
-        })}>{t('恢复图片调整')}</button>
-      </div>
-      <div className="ui-field">
-        <span className="ui-label">{t('图片位置')}</span>
-        <Select aria-label={t('图片位置')} value={canvas.imagePosition} onChange={(imagePosition) => onChange({ imagePosition })}>
-          <option value="left top">{t('左上')}</option><option value="center top">{t('顶部居中')}</option><option value="right top">{t('右上')}</option>
-          <option value="left center">{t('左侧居中')}</option><option value="center">{t('居中')}</option><option value="right center">{t('右侧居中')}</option>
-          <option value="left bottom">{t('左下')}</option><option value="center bottom">{t('底部居中')}</option><option value="right bottom">{t('右下')}</option>
-        </Select>
-      </div>
-      <ImageAdjustmentSlider label={t('图片透明度')} value={Math.round((1 - canvas.imageOpacity) * 100)} onChange={(value) => onChange({ imageOpacity: (100 - value) / 100 })} />
-      <ImageAdjustmentSlider label={t('图片模糊度')} value={canvas.imageBlur} max={40} unit="px" onChange={(imageBlur) => onChange({ imageBlur })} />
-      <ImageAdjustmentSlider label={t('亮度')} value={Math.round(canvas.imageBrightness * 100)} max={200} onChange={(value) => onChange({ imageBrightness: value / 100 })} />
-      <ImageAdjustmentSlider label={t('对比度')} value={Math.round(canvas.imageContrast * 100)} max={200} onChange={(value) => onChange({ imageContrast: value / 100 })} />
-      <ImageAdjustmentSlider label={t('饱和度')} value={Math.round(canvas.imageSaturation * 100)} max={200} onChange={(value) => onChange({ imageSaturation: value / 100 })} />
-      <ColorCardInput label={t('图片底色')} value={canvas.color} fallbackColor={defaults.color} onChange={(color) => onChange({ color })} />
-      <div className="ui-stack border-t border-canvas-border pt-3">
-        <span className="ui-label">{t('蒙版')}</span>
-        <ColorCardInput label={t('蒙版颜色')} value={canvas.imageOverlayColor} allowNone={false} fallbackColor={defaults.imageOverlayColor}
-          onChange={(imageOverlayColor) => onChange({ imageOverlayColor })} />
-        <ImageAdjustmentSlider label={t('蒙版强度')} value={Math.round(canvas.imageOverlayOpacity * 100)} onChange={(value) => onChange({ imageOverlayOpacity: value / 100 })} />
-        <p className="ui-hint">{t('图片透明度 100% 时隐藏图片；蒙版强度 0% 时关闭蒙版。')}</p>
-      </div>
-    </div>
-  );
-}
-
-function GlassMaterialControls({ opacity, blur, onOpacityChange, onBlurChange }: {
-  opacity: number;
-  blur: number;
-  onOpacityChange: (value: number) => void;
-  onBlurChange: (value: number) => void;
-}) {
-  const t = useT();
-  const id = useId();
-  const transparency = Math.round((1 - opacity) * 100);
-  return (
-    <div className="ui-card p-3 ui-stack">
-      <div className="ui-field">
-        <div className="ui-row ui-row--between">
-          <label className="ui-label" htmlFor={`${id}-opacity`}>{t('背景透明度')}</label>
-          <NumberStepper value={transparency} min={0} max={100} step={1} unit="%" size="sm"
-            aria-label={t('背景透明度')} onChange={(value) => onOpacityChange((100 - value) / 100)} />
-        </div>
-        <input id={`${id}-opacity`} type="range" className="ui-slider" min={0} max={100} step={1}
-          value={transparency} onChange={(event) => onOpacityChange((100 - Number(event.target.value)) / 100)} />
-      </div>
-      <div className="ui-field">
-        <div className="ui-row ui-row--between">
-          <label className="ui-label" htmlFor={`${id}-blur`}>{t('毛玻璃模糊')}</label>
-          <NumberStepper value={blur} min={0} max={48} step={1} unit="px" size="sm"
-            aria-label={t('毛玻璃模糊')} onChange={onBlurChange} />
-        </div>
-        <input id={`${id}-blur`} type="range" className="ui-slider" min={0} max={48} step={1}
-          value={blur} onChange={(event) => onBlurChange(Number(event.target.value))} />
-      </div>
-      <p className="ui-hint">{t('透明度只影响背景，文字和图标保持清晰；模糊设为 0 可关闭毛玻璃。')}</p>
-    </div>
-  );
-}
-
-function ColorCardInput({
-  label,
-  value,
-  onChange,
-  allowNone = true,
-  fallbackColor = '#6366f1',
-  followThemeVar,
-  image,
-  onImageChange,
-  swatches,
-}: {
-  label: string;
-  value: string;
-  onChange: (value: string) => void;
-  allowNone?: boolean;
-  fallbackColor?: string;
-  followThemeVar?: string;
-  image?: AppearanceBackgroundImage;
-  onImageChange?: (image: AppearanceBackgroundImage) => void;
-  swatches?: readonly string[];
-}) {
-  const t = useT();
-  const isAuto = Boolean(followThemeVar) && value === 'auto';
-  const isNone = isTransparentColor(value);
-  const safeHex = /^#[0-9a-f]{6}$/i.test(value) ? value : fallbackColor;
-  const imageConfig: AppearanceBackgroundImage = image ?? { kind: 'color', imageFit: 'cover' };
-  const stacked = Boolean(followThemeVar || onImageChange);
-
-  return (
-    <div className={`p-3 settings-sub-card rounded-xl transition-colors ${stacked ? 'ui-field' : 'flex flex-wrap items-center justify-between gap-2'}`}>
-      <div className={`flex items-center gap-2 ${swatches ? 'min-w-min flex-1 flex-wrap' : 'justify-between'}`}>
-        <span className={`text-xs font-semibold text-canvas-text ${stacked || swatches ? 'shrink-0 whitespace-nowrap' : ''}`}>{label}</span>
-        {swatches && <QuickSwatches colors={swatches} value={value} onChange={onChange} title={label} />}
-        {onImageChange && <Select aria-label={t('{label}背景类型', { label })} value={imageConfig.kind} className="shrink-0 w-24" size="sm"
-          onChange={(kind) => onImageChange({ ...imageConfig, kind: kind as AppearanceBackgroundImage['kind'] })}>
-          <option value="color">{t('纯色')}</option>
-          <option value="image">{t('上传图片')}</option>
-        </Select>}
-      </div>
-      {onImageChange && imageConfig.kind === 'image' ? <BackgroundImageControls label={label} image={imageConfig} onChange={onImageChange} /> : (
-      <div className={`flex items-center space-x-1.5 settings-sub-card-inner px-2 py-1.5 rounded-lg shadow-2xs ${stacked ? 'min-w-0 max-w-full' : ''}`}>
-        <label
-          className="relative w-6 h-5 rounded cursor-pointer block border border-black/10 shrink-0 overflow-hidden shadow-2xs"
-          style={
-            isAuto
-              ? { background: `var(${followThemeVar})` }
-              : isNone
-              ? {
-                  background:
-                    'linear-gradient(to top right, transparent calc(50% - 1px), #ef4444 calc(50% - 1px), #ef4444 calc(50% + 1px), transparent calc(50% + 1px)), #ffffff',
-                }
-              : { backgroundColor: safeHex }
-          }
-          title={isAuto ? t('当前跟随主题，点击选择自定义颜色') : isNone ? t('无颜色（点击选择颜色）') : t('点击选择颜色')}
-        >
-          <input
-            className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
-            type="color"
-            aria-label={t('{label}选择颜色', { label })}
-            value={safeHex}
-            onChange={(e) => onChange(e.target.value)}
-          />
-        </label>
-        <input
-          className={`w-16 text-xs font-medium bg-transparent border-none p-0 focus:ring-0 uppercase focus:outline-none ${
-            isNone || isAuto ? 'text-canvas-text-muted font-sans' : 'text-canvas-text font-mono'
-          } ${followThemeVar ? 'min-w-0 flex-1' : ''}`}
-          type="text"
-          value={isAuto || isNone ? '' : value}
-          onChange={(e) => {
-            const raw = e.target.value;
-            if (followThemeVar && (raw.trim() === '' || raw.trim().toLowerCase() === 'auto')) {
-              onChange('auto');
-            } else if (isTransparentColor(raw) || raw.trim() === '') {
-              onChange('transparent');
-            } else if (/^#?[0-9a-f]{6}$/i.test(raw.trim())) {
-              onChange(raw.trim().startsWith('#') ? raw.trim() : `#${raw.trim()}`);
-            } else {
-              onChange(raw);
-            }
-          }}
-          placeholder={isAuto ? t('跟随') : isNone ? t('无') : '#HEX'}
-          aria-label={t('{label}颜色值', { label })}
-        />
-        {followThemeVar && (
-          <button
-            type="button"
-            onClick={() => onChange('auto')}
-            className={`shrink-0 whitespace-nowrap text-[11px] px-1.5 py-0.5 rounded transition-colors ${isAuto ? 'text-brand-light bg-brand/15' : 'text-canvas-text-muted hover:text-canvas-text hover:bg-canvas-hover'}`}
-            aria-label={t('{label}恢复跟随主题', { label })}
-            aria-pressed={isAuto}
-            title={t('恢复跟随主题配色')}
-          >
-            {t('跟随')}
-          </button>
-        )}
-        {allowNone && (
-          <button
-            type="button"
-            onClick={() => onChange(isNone ? safeHex : 'transparent')}
-            className={`shrink-0 whitespace-nowrap text-[11px] px-1.5 py-0.5 rounded transition-all select-none ${
-              isNone
-                ? 'bg-brand/15 text-brand-light font-bold ring-1 ring-brand/30'
-                : 'text-canvas-text-muted hover:text-canvas-text hover:bg-canvas-hover'
-            }`}
-            title={isNone ? t('当前已为无，点击恢复颜色') : t('设为无')}
-          >
-            {t('无')}
-          </button>
-        )}
-      </div>
-      )}
-    </div>
-  );
-}
-
-function QuickSwatches({
-  colors,
-  value,
-  onChange,
-  title,
-}: {
-  colors: readonly string[];
-  value: string;
-  onChange: (val: string) => void;
-  title?: string;
-}) {
-  return (
-    <div className="flex min-w-0 flex-wrap items-center gap-2" role="group" aria-label={title}>
-      {colors.map((color) => {
-        const isSelected = value.toLowerCase() === color.toLowerCase();
-        return (
-          <button
-            key={color}
-            type="button"
-            aria-pressed={isSelected}
-            onClick={() => onChange(color)}
-            style={{ backgroundColor: color }}
-            className={`w-7 h-7 shrink-0 rounded-md transition-transform ${
-              isSelected
-                ? 'ring-2 ring-brand ring-offset-2 ring-offset-canvas-card flex items-center justify-center text-white shadow-xs'
-                : 'hover:scale-105'
-            }`}
-            title={color}
-          >
-            {isSelected && (
-              <svg className="w-3 h-3" fill="none" stroke="currentColor" strokeWidth="3" viewBox="0 0 24 24">
-                <polyline points="20 6 9 17 4 12" />
-              </svg>
-            )}
-          </button>
-        );
-      })}
-    </div>
-  );
-}
 
 function SectionCard({
   title,
@@ -453,7 +130,11 @@ function TrashIcon() {
   );
 }
 
+const getSystemMode = () => resolveAppearanceMode('system');
+const getServerMode = () => 'dark' as const;
+
 export default function AppearanceSettings() {
+  useSyncExternalStore(installSystemAppearanceListener, getSystemMode, getServerMode);
   const t = useT();
   const config = useAppStore((state) => state.config);
   const themes = useAppStore((state) => state.appearanceThemes);
@@ -580,25 +261,44 @@ export default function AppearanceSettings() {
 
   const resolved = resolveAppearanceTheme(active);
 
-  const selectPreset = async (theme: AppearanceTheme) => {
-    if (!beginPresetOperation('activate')) return;
+  const selectPreset = async (theme: AppearanceTheme): Promise<boolean> => {
+    if (!beginPresetOperation('activate')) return false;
     try {
       await flushDraft();
       await activate(theme);
       draftRef.current = null;
       setDraft(null);
       setAutoSaveStatus('saved');
+      return true;
     } catch (error) {
       showToast(error instanceof Error ? error.message : t('外观切换失败'), 'error');
+      return false;
     } finally {
       endPresetOperation();
     }
   };
 
-  const updateMode = async (mode: AppearanceTheme['mode']) => {
+  const updateMode = async (mode: AppearanceTheme['mode'], control?: Element | null) => {
     const resolvedMode = resolveAppearanceMode(mode);
     const base = getBuiltinAppearanceTheme(`standard-${resolvedMode}`);
-    await selectPreset({ ...base, mode });
+    const next = {
+      ...base,
+      mode,
+      ui: {
+        ...base.ui,
+        liquidGlassEnabled: active.ui.liquidGlassEnabled,
+        windowFrame: active.ui.windowFrame ? { ...active.ui.windowFrame } : undefined,
+      },
+    };
+    const previous = active;
+    // 扫光在视图过渡内先换本窗口外观供新画面截取，持久化随后完成；失败时退回原外观。
+    const swept = sweepTheme(control, resolvedMode, () => {
+      applyAppearanceTheme(next);
+      void selectPreset(next).then((ok) => {
+        if (!ok) applyAppearanceTheme(previous);
+      });
+    });
+    if (!swept) await selectPreset(next);
   };
 
   const importTheme = async (file: File) => {
@@ -865,6 +565,12 @@ export default function AppearanceSettings() {
         onChange={(value) => update((theme) => ({ ...theme, ui: { ...theme.ui, border: value } }))}
       />
     ),
+    windowFrame: (
+      <WindowFrameControls theme={active} onChange={(patch) => update((theme) => ({
+        ...theme,
+        ui: { ...theme.ui, windowFrame: patch ? { ...theme.ui.windowFrame, ...patch } : undefined },
+      }))} />
+    ),
     node: (
       <ColorCardInput
         key={`${active.id}:node-background`}
@@ -1101,7 +807,7 @@ export default function AppearanceSettings() {
             return (
               <div
                 key={theme.id}
-                className={`group relative rounded-2xl overflow-hidden transition-all cursor-pointer border select-none ${
+                className={`group relative rounded-2xl overflow-hidden transition-[border-color,box-shadow] duration-[var(--dur-fast)] cursor-pointer border select-none ${
                   isCurrent ? 'settings-preset-card--active ring-2 ring-brand/35 shadow-md shadow-brand/10' : 'settings-preset-card hover:shadow-sm'
                 }`}
                 style={{
@@ -1137,8 +843,9 @@ export default function AppearanceSettings() {
                   </>
                 )}
 
-                {/* Dot Grid Backdrop across full card */}
-                <div className={`absolute inset-0 ${isDark ? 'bg-dot-pattern-dark' : 'bg-dot-pattern-dense'} ${isSolarSystem ? 'opacity-20' : 'opacity-40'} pointer-events-none`} />
+                {theme.canvas.gridVisible !== false && (
+                  <div className={`absolute inset-0 ${isDark ? 'bg-dot-pattern-dark' : 'bg-dot-pattern-dense'} ${isSolarSystem ? 'opacity-20' : 'opacity-40'} pointer-events-none`} />
+                )}
 
                 {/* Node Preview Area */}
                 <div className="w-full h-full flex items-center justify-center pt-2 pb-6 relative z-10">
@@ -1191,7 +898,7 @@ export default function AppearanceSettings() {
 
                   <div className="flex items-center space-x-1.5 shrink-0">
                     {isCurrent && (
-                      <span className="text-[10px] font-medium px-2 py-0.5 rounded bg-brand text-white shadow-xs">
+                      <span className="text-[10px] font-medium px-2 py-0.5 rounded bg-[var(--ui-brand-fill)] text-[var(--brand-contrast)] shadow-xs">
                         {t('当前使用')}
                       </span>
                     )}
@@ -1226,16 +933,15 @@ export default function AppearanceSettings() {
         }
         dataPurpose="theme-mode-selection"
       >
-        <div className="grid grid-cols-3 gap-2.5">
+        <div role="group" aria-label={t('主题模式')} className="grid grid-cols-3 gap-2.5">
           {/* 1. 深色 */}
           <button
             type="button"
-            onClick={() => void updateMode('dark')}
-            className={`flex items-center justify-center space-x-2 py-2.5 px-4 rounded-xl text-xs font-semibold transition-all ${
-              active.mode === 'dark' ? 'settings-mode-btn--active' : 'settings-mode-btn'
-            }`}
+            onClick={(event) => void updateMode('dark', event.currentTarget)}
+            aria-pressed={active.mode === 'dark'}
+            className="settings-mode-btn flex items-center justify-center gap-2 rounded-xl px-2 py-2.5 text-xs font-semibold"
           >
-            <svg className="w-4 h-4 text-canvas-text-muted" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <svg className="w-4 h-4" aria-hidden="true" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z" strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" />
             </svg>
             <span>{t('深色')}</span>
@@ -1244,12 +950,11 @@ export default function AppearanceSettings() {
           {/* 2. 浅色 */}
           <button
             type="button"
-            onClick={() => void updateMode('light')}
-            className={`flex items-center justify-center space-x-2 py-2.5 px-4 rounded-xl text-xs font-semibold transition-all ${
-              active.mode === 'light' ? 'settings-mode-btn--active' : 'settings-mode-btn'
-            }`}
+            onClick={(event) => void updateMode('light', event.currentTarget)}
+            aria-pressed={active.mode === 'light'}
+            className="settings-mode-btn flex items-center justify-center gap-2 rounded-xl px-2 py-2.5 text-xs font-semibold"
           >
-            <svg className="w-4 h-4 text-brand" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <svg className="w-4 h-4" aria-hidden="true" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z" strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" />
             </svg>
             <span>{t('浅色')}</span>
@@ -1258,16 +963,32 @@ export default function AppearanceSettings() {
           {/* 3. 跟随系统 */}
           <button
             type="button"
-            onClick={() => void updateMode('system')}
-            className={`flex items-center justify-center space-x-2 py-2.5 px-4 rounded-xl text-xs font-semibold transition-all ${
-              active.mode === 'system' ? 'settings-mode-btn--active' : 'settings-mode-btn'
-            }`}
+            onClick={(event) => void updateMode('system', event.currentTarget)}
+            aria-pressed={active.mode === 'system'}
+            className="settings-mode-btn flex items-center justify-center gap-2 rounded-xl px-2 py-2.5 text-xs font-semibold"
           >
-            <svg className="w-4 h-4 text-canvas-text-muted" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <svg className="w-4 h-4" aria-hidden="true" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path d="M9.75 17L9 20l-1 1h8l-1-1-.75-3M3 13h18M5 17h14a2 2 0 002-2V5a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z" strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" />
             </svg>
             <span>{t('跟随系统')}</span>
           </button>
+        </div>
+        <div className="ui-row ui-row--between mt-3">
+          <div>
+            <div className="text-xs font-semibold text-canvas-text">{t('液体玻璃效果')}</div>
+            <p className="ui-hint">{t('为按钮、卡片和下拉菜单等控件启用 Liquid Glass 样式。')}</p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            className="ui-switch"
+            aria-label={t('液体玻璃效果')}
+            aria-checked={active.ui.liquidGlassEnabled}
+            onClick={() => update(theme => ({
+              ...theme,
+              ui: { ...theme.ui, liquidGlassEnabled: !theme.ui.liquidGlassEnabled },
+            }))}
+          />
         </div>
       </SectionCard>
       {/* END: ThemeModeSegmentedControl */}
@@ -1315,6 +1036,13 @@ export default function AppearanceSettings() {
           key={`${active.id}:${active.mode}`}
           theme={active}
           disabled={presetOperation !== null}
+          frameEnabled={config.windowGlassFrame !== false}
+          performanceMode={config.performanceMode === true}
+          onFrameChange={(windowGlassFrame) => {
+            updateConfig({ windowGlassFrame });
+            // 与其他常规配置共用保存队列，保存失败由 Store 提示。
+            void saveConfig({ silent: true }).catch(() => {});
+          }}
           renderControls={renderLayoutControls}
         />
         <details className="pt-3">
@@ -1634,7 +1362,7 @@ export default function AppearanceSettings() {
                       className="w-24 accent-brand cursor-pointer"
                     />
                     <span className="text-xs text-canvas-text font-mono w-9 text-right">
-                      {Math.round(active.handle.opacity * 100)}%
+                      <GlassCounter value={Math.round(active.handle.opacity * 100)} />%
                     </span>
                   </div>
                 </div>
@@ -1682,106 +1410,7 @@ export default function AppearanceSettings() {
         icon={<Icon icon="lucide:mouse-pointer-2" className="w-4 h-4" aria-hidden="true" />}
         dataPurpose="button-appearance-settings"
       >
-        <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,240px),1fr))] gap-3">
-          {([
-            { key: 'radius', label: '按钮圆角', max: 24, step: 1, precision: 0 },
-            { key: 'borderWidth', label: '按钮边框宽度', max: 3, step: 0.5, precision: 1 },
-          ] as const).map(({ key, label, max, step, precision }) => (
-            <div key={key} className="p-3 settings-sub-card rounded-xl space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <label htmlFor={`appearance-button-${key}`} className="text-xs font-semibold text-canvas-text">{t(label)}</label>
-                <NumberStepper
-                  aria-label={t(label)}
-                  value={active.ui.button[key]}
-                  min={0}
-                  max={max}
-                  step={step}
-                  precision={precision}
-                  unit="px"
-                  size="sm"
-                  onChange={(value) => update((theme) => ({ ...theme, ui: { ...theme.ui, button: { ...theme.ui.button, [key]: value } } }))}
-                />
-              </div>
-              <input
-                id={`appearance-button-${key}`}
-                type="range"
-                min={0}
-                max={max}
-                step={step}
-                value={active.ui.button[key]}
-                onChange={(event) => update((theme) => ({ ...theme, ui: { ...theme.ui, button: { ...theme.ui.button, [key]: Number(event.target.value) } } }))}
-                className="ui-slider w-full"
-              />
-            </div>
-          ))}
-        </div>
-        <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,240px),1fr))] gap-3 mt-3">
-          {([
-            { key: 'normal', title: '普通按钮', prefix: '--button' },
-            { key: 'primary', title: '主按钮', prefix: '--button-primary' },
-          ] as const).map((variant) => {
-            const fallback = variant.key === 'normal'
-              ? { background: resolved.ui.card, hoverBackground: resolved.ui.hover, text: resolved.ui.text, border: resolved.ui.border }
-              : {
-                background: resolved.ui.accent,
-                hoverBackground: resolved.ui.accentStrong,
-                text: contrastColor(resolved.ui.button.primary.background === 'auto' ? resolved.ui.accent : resolved.ui.button.primary.background),
-                border: resolved.ui.accent,
-              };
-            return (
-              <div key={variant.key} className="space-y-2">
-                <h4 className="text-xs font-semibold text-canvas-text-secondary">{t(variant.title)}</h4>
-                {([
-                  { key: 'background', label: '背景', token: 'bg', allowNone: true },
-                  { key: 'hoverBackground', label: '悬停背景', token: 'hover-bg', allowNone: true },
-                  { key: 'text', label: '文字', token: 'text', allowNone: false },
-                  { key: 'border', label: '边框', token: 'border', allowNone: true },
-                ] as const).map((field) => {
-                  const imageField = field.key === 'background' ? 'backgroundImage'
-                    : field.key === 'hoverBackground' ? 'hoverBackgroundImage' : undefined;
-                  const colors = active.ui.button[variant.key];
-                  return (
-                    <ColorCardInput
-                      key={`${active.id}:${field.key}`}
-                      label={t('{variant} · {field}', { variant: t(variant.title), field: t(field.label) })}
-                      value={active.ui.button[variant.key][field.key]}
-                      image={imageField === 'hoverBackgroundImage' ? colors.hoverBackgroundImage ?? colors.backgroundImage : colors.backgroundImage}
-                      onImageChange={imageField ? (image) => updateImage((theme) => ({
-                        ...theme,
-                        ui: { ...theme.ui, button: { ...theme.ui.button, [variant.key]: { ...theme.ui.button[variant.key], [imageField]: image } } },
-                      })) : undefined}
-                      fallbackColor={fallback[field.key]}
-                      followThemeVar={`${variant.prefix}-${field.token}`}
-                      allowNone={field.allowNone}
-                      onChange={(value) => update((theme) => ({
-                        ...theme,
-                        ui: { ...theme.ui, button: { ...theme.ui.button, [variant.key]: { ...theme.ui.button[variant.key], [field.key]: value } } },
-                      }))}
-                    />
-                  );
-                })}
-              </div>
-            );
-          })}
-        </div>
-        <div className="p-3 settings-sub-card rounded-xl mt-3 space-y-2">
-          <p className="text-xs text-canvas-text-secondary">{t('预览，悬停查看效果；小号和大号按钮圆角按比例调整')}</p>
-          <div className="ui-row ui-row--loose">
-            <button type="button" className="ui-btn">{t('普通按钮')}</button>
-            <button type="button" className="ui-btn ui-btn--secondary">{t('次级按钮')}</button>
-            <button type="button" className="ui-btn ui-btn--primary">{t('主按钮')}</button>
-            <button type="button" className="ui-btn" disabled>{t('禁用')}</button>
-          </div>
-        </div>
-        <div className="flex justify-end mt-3">
-          <button
-            type="button"
-            className="ui-btn ui-btn--ghost ui-btn--sm"
-            onClick={() => update((theme) => ({ ...theme, ui: { ...theme.ui, button: getBuiltinAppearanceTheme('standard-dark').ui.button } }))}
-          >
-            {t('恢复按钮默认')}
-          </button>
-        </div>
+        <ButtonAppearanceControls active={active} resolved={resolved} update={update} updateImage={updateImage} />
       </SectionCard>
 
       {/* BEGIN: CursorSection */}

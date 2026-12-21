@@ -29,7 +29,7 @@ import ResizeHandle from './shared/ResizeHandle';
 import { useNodeRename } from './shared/useNodeRename';
 import { useAppStore } from '../../store/useAppStore';
 import { saveDataUrlToProjectData, buildNodeFileName, isTauriEnv } from '../../services/fileService';
-import { collectDirectorImageUrls } from '../../services/directorDeskService';
+import { collectDirectorImageUrls } from '../../services/director/directorDeskService';
 import {
   DIRECTOR_RUNTIME_OPTIONS,
   exportDirectorRuntimeFrame,
@@ -39,20 +39,21 @@ import {
   resolveDirectorRuntime,
   subscribeDirectorRuntime,
   type DirectorRuntimeCapture,
-} from '../../services/directorRuntimeRegistry';
-import { normalizeDirectorResultManifestReference } from '../../services/directorSceneSchema';
+} from '../../services/director/directorRuntimeRegistry';
+import { normalizeDirectorResultManifestReference } from '../../services/director/directorSceneSchema';
 import {
   cancelDirectorOperation,
   getActiveDirectorNodeOperation,
   setDirectorNodeRuntime,
   startDirectorNodeOperation,
   subscribeDirectorNodeOperations,
-} from '../../services/directorNodeOperationService';
+} from '../../services/director/directorNodeOperationService';
 import type { DirectorNodeOperationRequest, DirectorOperationSnapshot } from '../../types/directorOperation';
-import { loadDirectorPrevisScene, saveDirectorPrevisOutput, subscribeDirectorPrevisOpen } from '../../services/directorPrevisService';
+import { loadDirectorPrevisScene, saveDirectorPrevisOutput, subscribeDirectorPrevisOpen } from '../../services/director/directorPrevisService';
 import LazyLoadBoundary, { LazyLoadFallback } from '../shared/LazyLoadBoundary';
 import { completeCanvasDerivation, isCanvasDerivationFresh, registerCanvasDerivation, type CanvasDerivationGuard } from '../../services/canvasDerivationGuard';
 
+const DirectorScultaDialog = lazy(() => import('../director/DirectorScultaDialog'));
 const DirectorPrevisDialog = lazy(() => import('../director/DirectorPrevisDialog'));
 
 const DEFAULT_W = 320;
@@ -106,6 +107,7 @@ function DirectorDeskNode({
 
   const [ready, setReady] = useState(false);
   const [localBusy, setBusy] = useState<string | null>(null);
+  const [scultaOpen, setScultaOpen] = useState(false);
   const [previsOpen, setPrevisOpen] = useState(false);
   const [previsAction, setPrevisAction] = useState<'editor' | 'frame' | 'video'>('editor');
   const activeBlenderOperation = useSyncExternalStore(
@@ -180,7 +182,7 @@ function DirectorDeskNode({
         await saveDirectorPrevisOutput(id, 'image', async (signal) => {
           const scene = await loadDirectorPrevisScene(projectId, previsReference);
           signal.throwIfAborted();
-          const { createDirectorPrevisRenderer } = await import('../../services/directorPrevisRenderer');
+          const { createDirectorPrevisRenderer } = await import('../../services/director/directorPrevisRenderer');
           signal.throwIfAborted();
           const mount = document.createElement('div');
           mount.className = 'fixed invisible pointer-events-none h-48 w-80';
@@ -508,6 +510,7 @@ function DirectorDeskNode({
     if (!projectId || nextKind === runtimeKind) return;
     try {
       setDirectorNodeRuntime(id, nextKind, { source: 'ui', projectId });
+      setScultaOpen(false);
       setPrevisOpen(false);
       setReady(false);
     } catch (error) {
@@ -564,6 +567,17 @@ function DirectorDeskNode({
                 ))}
               </Select>
             </div>
+            {runtimeKind === 'blender' && (
+              <button
+                type="button"
+                className="ui-btn ui-btn--secondary ui-btn--sm nodrag nopan absolute right-2 top-2 z-10"
+                disabled={!!busy || !projectId}
+                onDoubleClick={(event) => event.stopPropagation()}
+                onClick={() => setScultaOpen(true)}
+              >
+                <Icon icon="lucide:shapes" width={14} />{t('AI 搭景')}
+              </button>
+            )}
             {captureUrls.length > 0 ? (
               <div
                 className="director-capture-grid"
@@ -662,6 +676,13 @@ function DirectorDeskNode({
         />
       </div>
 
+      {scultaOpen && runtimeKind === 'blender' && (
+        <LazyLoadBoundary label={t('AI 搭景')} resetKey={instanceId}>
+          <Suspense fallback={<LazyLoadFallback label={t('AI 搭景')} />}>
+            <DirectorScultaDialog nodeId={id} onClose={() => setScultaOpen(false)} />
+          </Suspense>
+        </LazyLoadBoundary>
+      )}
       {previsOpen && runtimeKind === 'ai-threejs' && (
         <LazyLoadBoundary label={t('AI 镜头预演')} resetKey={instanceId}>
           <Suspense fallback={<LazyLoadFallback label={t('AI 镜头预演')} />}>

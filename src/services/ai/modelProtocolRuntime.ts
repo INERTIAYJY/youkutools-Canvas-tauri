@@ -2,10 +2,11 @@
 import { useAppStore } from '../../store/useAppStore';
 import { isCharacterImageTaskContext } from '../characterImageTaskContext';
 import type { GeneralModelCategory, GeneralModelConfig, NodeType } from '../../types';
-import type { MediaDownloadAccess, MediaProtocolUrls, MediaTaskReceipt, ProtocolJsonValue, VideoModelCapability } from '../../types/aiTypes';
+import type { ImageOutputCountRange, MediaDownloadAccess, MediaProtocolUrls, MediaTaskReceipt, ProtocolJsonValue, VideoModelCapability } from '../../types/aiTypes';
 import {
   cleanupNodePolling,
   captureVideoTaskGeneration,
+  getPendingTasksForProject,
   pauseMediaTask,
   MEDIA_POLL_MAX_DURATION_MS,
   registerMediaNodeOperation,
@@ -16,53 +17,76 @@ import {
 } from '../pollManager';
 import {
   collectModelProtocolForEachVariables,
-  buildModelProtocolRequest,
   collectModelProtocolTemplatePaths,
   MODEL_PROTOCOL_MAX_FOR_EACH_ITEMS,
   pollResolvedModelProtocol,
+  prepareRelayonVideoSubmission,
   resolveModelExecutionProfile,
   submitModelProtocol,
   type ModelProtocolVariables,
 } from './modelProtocol';
-import { isRecord } from './modelProtocolShared';
+import { isRecord, visitTemplateStrings } from './modelProtocolShared';
+import { renderTemplate } from './modelProtocolTemplate';
+import { getMediaGenerationCategory } from '../../utils/nodeGeneration';
 import { getHttpResponseError, type HttpResponseError } from './httpUtils';
 import { PollTaskFailedError, isPollTimeoutError } from '../pollTask';
 import { REFERENCE_PROTOCOL_VARIABLES } from './modelProtocolVariables';
 import { readModelProtocolPathValues } from './modelProtocolResponse';
 import { readGoogleImagePartsReferenceUrls } from './imageModelTemplates';
-import { assertModelProtocolResult } from './modelCapabilityValidation';
+import { assertImageOutputCount, assertModelProtocolResult, isImageOutputCountRange } from './modelCapabilityValidation';
 import { getProviderPolicy, resolveProviderCatalogId } from './providerPolicies';
 import { getProviderDefinition } from './providerCatalogService';
 import { RELAYON_VIDEO_RESULT_URL_PATHS, usesRelayonModelProtocol, resolveRelayonVideoExecutionProfile } from './providers/relayonModelManifest';
 import { normalizeRelayonVideoSubmitResponse } from './providers/relayonTaskIdentity';
-import { resolveRelayonImageBaseUrl } from './relayonProviderGroups';
+import { withVideoDownloadAlternates } from './modelProtocolPoll';
+import { CCC_VIDEO_REFERENCE_ORIGIN, type PreparedRelayonVideoUpload } from './providers/relayonVideoUpload';
+import { assertCccMetasoV2Receipt, cccMetasoV2Protocol, usesCccMetasoV2Model, CCC_METASO_V2_SERVER,
+  CCC_VIDEO_H3_MODEL_ID, CCC_VIDEO_MODEL_MANIFEST, CCC_METASO_REFERENCES_SERVER, cccReferenceContent, prepareCccMetasoV2Request,
+  readCccMetasoV2Capability, readCccMetasoV2OriginalOperation, usesCccVideoProtocol } from './providers/cccVideoModelManifest';
+import { isRelayonOfficialBaseUrl, resolveRelayonImageBaseUrl } from './relayonProviderGroups';
 import { createMediaDownloadAccess, sanitizeMediaResultUrls } from './mediaDownloadAccess';
 import { assertMinimaxQueryResponse, assertMinimaxResponse, getMinimaxErrorCodeMessage, getMinimaxMediaAccessHint,
   resolveMinimaxBaseUrl, usesMinimaxImageModelProtocol, usesMinimaxModelProtocol } from './providers/minimaxModelManifest';
 import { ModelProtocolHttpError } from './modelProtocolHttp';
+import { relayLayerMode } from './imageLayerModels';
+import { validateBuiltInImageResponse } from './imageRequestContracts';
+import { resolveKlingModelContract } from './providerCatalogService';
+import { assertKlingImageResponse } from './providers/klingImageResponse';
 import { captureLegacyCanvasContext, isProjectExpectedContextCurrent } from '../projectExecutionContext';
-import { assertNativeVideoSubmissionInput, captureNativeVideoSubmissionBaseline, isNativeVideoSubmissionGuard, type NativeMediaSubmissionPreparation } from '../nativeVideoSubmission';
+import { assertNativeVideoSubmissionInput, captureNativeVideoSubmissionBaseline, isNativeVideoSubmissionGuard, type NativeMediaSubmissionPreparation } from './nativeMedia/nativeVideoSubmission';
 import { assertNativeMediaPrepared, assertNativeMediaResultRetention, prepareNativeMediaTask, recordNativeMediaSubmission, type NativeMediaTaskRecord } from '../indexedDb/nativeMediaTaskRepository';
-import { nativeProtocolTaskDigest, nativeProtocolQueryDigest, nativeProtocolQueryPaths, captureNativeProtocolContext, isSafeNativeProtocolTaskId } from '../nativeModelProtocolTask';
+import { captureNativeQueryContractId, nativeQueryCredentialProof } from './nativeMedia/nativeProtocolRecovery';
+import {
+  nativeProtocolTaskDigest, nativeProtocolQueryDigest, nativeProtocolQueryPaths, captureNativeProtocolContext,
+  isSafeNativeProtocolTaskId, nativeMediaProtocolRequestDigest,
+} from './nativeMedia/nativeModelProtocolTask';
 import { retainNativeMediaOutputs } from '../indexedDb/nativeMediaCollectionRepository';
 import { projectModelSourceToken } from '../projectModelComparisonMaterial';
 import { sha256BytesHex } from '../mediaDataUrl';
-import { persistMediaUrlToProjectData } from '../fileService';
-import { captureNativeMediaLocalResult } from '../nativeMediaLocalResult';
-import { continueNativeMediaTask, createNativeMediaPendingError } from '../nativeMediaTaskContinuation';
+import { persistNativeMediaResult } from './nativeMedia/nativeMediaResultPersistence';
+import { prepareNativeSyncDownload, saveNativeSyncDownload } from './nativeMedia/nativeSyncMediaDownload';
+import { continueNativeMediaTask, createNativeMediaPendingError } from './nativeMedia/nativeMediaTaskContinuation';
 import { redactVolcengineError, redactVolcengineErrorText } from './providers/volcengineError';
+import { assertSandOrigin, sandSite } from './providers/sandVideoContract';
+import { assertMagiGatewayOrigin, magiVideoGateway } from './providers/magiVideoGateways';
+
+import type { CanonicalVideoRequest } from './videoRequestResolver';
 
 interface RunConfiguredModelProtocolOptions {
+  cccMetasoV2?: CanonicalVideoRequest;
   model: GeneralModelConfig;
   variables: ModelProtocolVariables;
   /** 仅由图片入口完整匹配内置万象协议后启用，新提交不沿旧网页代理。 */
   useRelayonImageApi?: boolean;
+  relayonUpload?: PreparedRelayonVideoUpload;
   nodeId?: string;
   category: Exclude<GeneralModelCategory, 'text'>;
   signal?: AbortSignal;
   /** 图片单作业固定候选数量；只影响交付恢复，不写进请求变量 n。 */
   expectedImageOutputs?: number;
+  imageOutputCountRange?: ImageOutputCountRange;
   beforeSubmit?: () => void | Promise<void>;
+  assertConnectionCurrent?: () => void;
 }
 
 const NODE_TYPE_BY_CATEGORY: Record<Exclude<GeneralModelCategory, 'text'>, NodeType> = {
@@ -97,7 +121,6 @@ const REFERENCE_DELIVERY_HINTS: Record<string, { kind: string; example: string }
   referenceAudioUrls: { kind: '参考音频', example: '"audio_urls": "{{referenceAudioUrls}}"' },
 };
 
-const CONTROL_TEMPLATE_KEYS = new Set(['$whenPresent', '$forEach']);
 const GENERIC_REFERENCE_ALIAS_ROOTS = new Set([
   'seedanceContent', 'imageWithRoles', 'referenceUrls', 'inlineReferences', 'googleImageParts',
 ]);
@@ -105,40 +128,33 @@ const GENERIC_REFERENCE_ALIAS_ROOTS = new Set([
 interface ReferenceDeliveryRule {
   name: string;
   roots: readonly string[];
-  collectionRoots: readonly string[];
 }
 
 const CANONICAL_REFERENCE_DELIVERY_RULES: readonly ReferenceDeliveryRule[] = [
   {
     name: 'firstImage',
     roots: ['firstImage', 'seedanceContent', 'imageWithRoles', 'imageUrls', 'referenceUrls', 'inlineReferences'],
-    collectionRoots: ['seedanceContent', 'imageWithRoles', 'imageUrls', 'referenceUrls', 'inlineReferences'],
   },
   {
     name: 'lastImage',
     roots: ['lastImage', 'seedanceContent', 'imageWithRoles', 'imageUrls', 'referenceUrls', 'inlineReferences'],
-    collectionRoots: ['seedanceContent', 'imageWithRoles', 'imageUrls', 'referenceUrls', 'inlineReferences'],
   },
   {
     name: 'referenceImageUrls',
     roots: ['referenceImageUrls', 'seedanceContent', 'imageWithRoles', 'imageUrls', 'referenceUrls', 'inlineReferences'],
-    collectionRoots: ['referenceImageUrls', 'seedanceContent', 'imageWithRoles', 'imageUrls', 'referenceUrls', 'inlineReferences'],
   },
   {
     name: 'referenceVideoUrls',
     roots: ['referenceVideoUrls', 'referenceVideoUrl', 'seedanceContent', 'videoUrls', 'referenceUrls', 'inlineReferences'],
-    collectionRoots: ['referenceVideoUrls', 'seedanceContent', 'videoUrls', 'referenceUrls', 'inlineReferences'],
   },
   {
     name: 'referenceAudioUrls',
     roots: ['referenceAudioUrls', 'audioUrl', 'seedanceContent', 'audioUrls', 'referenceUrls', 'inlineReferences'],
-    collectionRoots: ['referenceAudioUrls', 'seedanceContent', 'audioUrls', 'referenceUrls', 'inlineReferences'],
   },
 ];
 
 interface TemplateTransportUsage {
   root: string;
-  full: boolean;
   values: string[];
 }
 
@@ -194,29 +210,32 @@ function extractSubmitValue(protocolSource: string): unknown {
   }
 }
 
-function collectTransportTemplatePaths(value: unknown): string[] {
-  if (typeof value === 'string') return collectModelProtocolTemplatePaths(value);
-  if (Array.isArray(value)) return value.flatMap(collectTransportTemplatePaths);
-  if (!isRecord(value)) return [];
-  return Object.entries(value).flatMap(([key, item]) => (
-    CONTROL_TEMPLATE_KEYS.has(key) ? [] : collectTransportTemplatePaths(item)
-  ));
-}
-
 function collectTemplateTransportUsages(
   protocolSource: string,
   variables: ModelProtocolVariables,
 ): TemplateTransportUsage[] {
-  return collectTransportTemplatePaths(extractSubmitValue(protocolSource)).flatMap((path) => {
-    const root = path.split('.')[0];
-    const sourceValue = referenceTransportValue(root, variables[root]);
-    if (sourceValue === undefined) return [];
-    const resolved = path === root
-      ? [sourceValue]
-      : readModelProtocolPathValues({ [root]: sourceValue }, path);
-    const values = resolved.flatMap(readReferenceStrings);
-    return values.length > 0 ? [{ root, full: path === root, values }] : [];
-  });
+  const usages: TemplateTransportUsage[] = [];
+  const onTransport = (template: string, context: Record<string, unknown>) => {
+    for (const path of collectModelProtocolTemplatePaths(template)) {
+      const root = path.split('.')[0];
+      if (!REFERENCE_PROTOCOL_VARIABLES.includes(root)) continue;
+      const source = referenceTransportValue(root, context[root]);
+      const resolved = path === root ? [source] : readModelProtocolPathValues({ [root]: source }, path);
+      const values = resolved.flatMap(readReferenceStrings);
+      if (values.length) usages.push({ root, values });
+    }
+  };
+  const submit = extractSubmitValue(protocolSource);
+  const request = isRecord(submit) && ('method' in submit || 'body' in submit) ? submit : undefined;
+  if (request) visitTemplateStrings([request.path, request.query, request.headers], (value) => onTransport(value, variables));
+  const body = request ? request.body : submit;
+  if (body !== undefined && request?.method !== 'GET') {
+    // 让渲染器决定哪些分支和文件真正进入请求，条件本身不算发送了素材。
+    renderTemplate(body as ProtocolJsonValue, variables, {
+      conditionalDirectives: true, multipart: request?.bodyEncoding === 'multipart' ? 'body' : undefined, onTransport,
+    });
+  }
+  return usages;
 }
 
 function isRuleDelivered(
@@ -224,10 +243,7 @@ function isRuleDelivered(
   expected: readonly string[],
   usages: readonly TemplateTransportUsage[],
 ): boolean {
-  const eligible = usages.filter((usage) => (
-    rule.roots.includes(usage.root)
-  ));
-  return containsAllValues(eligible.flatMap((usage) => usage.values), expected);
+  return containsAllValues(usages.flatMap((usage) => rule.roots.includes(usage.root) ? usage.values : []), expected);
 }
 
 function fallbackDeliveryRule(name: string): ReferenceDeliveryRule {
@@ -235,24 +251,21 @@ function fallbackDeliveryRule(name: string): ReferenceDeliveryRule {
     return {
       name,
       roots: ['imageUrls', 'imageWithRoles', 'referenceUrls', 'inlineReferences', 'googleImageParts'],
-      collectionRoots: ['imageUrls', 'imageWithRoles', 'referenceUrls', 'inlineReferences', 'googleImageParts'],
     };
   }
   if (name === 'videoUrls' || name === 'referenceVideoUrl') {
     return {
       name,
       roots: ['videoUrls', 'referenceVideoUrl', 'referenceVideoUrls', 'referenceUrls', 'inlineReferences'],
-      collectionRoots: ['videoUrls', 'referenceVideoUrls', 'referenceUrls', 'inlineReferences'],
     };
   }
   if (name === 'audioUrls' || name === 'audioUrl') {
     return {
       name,
       roots: ['audioUrls', 'audioUrl', 'referenceAudioUrls', 'referenceUrls', 'inlineReferences'],
-      collectionRoots: ['audioUrls', 'referenceAudioUrls', 'referenceUrls', 'inlineReferences'],
     };
   }
-  return { name, roots: [name], collectionRoots: [name] };
+  return { name, roots: [name] };
 }
 
 /**
@@ -399,33 +412,80 @@ function nativeMinimaxRejection(error: HttpResponseError): ModelProtocolHttpErro
     error instanceof ModelProtocolHttpError ? error.retryAfterMs : undefined, true);
 }
 
+// 通用 URL 解析会跳过空值。拆层要求每一项都可用，否则后续图层的序号会错位。
+function assertLayerEntries(payload: unknown, path: string) {
+  const entries = readModelProtocolPathValues(payload, path);
+  const urls = new Set<string>();
+  for (const entry of entries) {
+    const [raw] = readModelProtocolPathValues(entry, 'url');
+    const values = Array.isArray(raw) ? raw : [raw];
+    if (!values.length) throw new Error('分层结果不完整，请在画布中查看原任务');
+    for (const value of values) {
+      if (typeof value !== 'string' || !value.trim() || urls.has(value.trim())) {
+        throw new Error('分层结果不完整，请在画布中查看原任务');
+      }
+      urls.add(value.trim());
+    }
+  }
+}
+
 export async function runConfiguredModelProtocol(
   options: RunConfiguredModelProtocolOptions,
 ): Promise<MediaProtocolUrls> {
   const provider = useAppStore.getState().config.providers[options.model.providerConfigId];
   if (!provider) throw new Error(`模型“${options.model.name}”的连接配置不存在`);
   const catalogId = resolveProviderCatalogId(options.model.providerConfigId, provider);
+  const sand = sandSite(catalogId, options.model.modelId);
+  const gateway = magiVideoGateway(catalogId, options.model.modelId);
+  const fixedMagi = sand || gateway;
+  if (fixedMagi && (!options.assertConnectionCurrent || options.category !== 'video')) throw new Error('请通过 MAGI-2 视频入口调用当前连接');
   const usesVolcengineTos = getProviderPolicy(catalogId).upload === 'volcengine-tos';
   const usesRelayonProtocol = catalogId === 'relayonapi' && options.category === 'video'
     && usesRelayonModelProtocol(options.model.modelId, options.model.executionProfile);
-  const profile = usesRelayonProtocol
-    ? resolveRelayonVideoExecutionProfile(options.model.modelId, options.model.executionProfile, options.variables) : options.model.executionProfile;
+  const cccMetasoV2 = catalogId === 'cccapi' && options.category === 'video'
+    && usesCccMetasoV2Model(options.model.modelId) && usesCccVideoProtocol(options.model.modelId, options.model.executionProfile);
+  if (cccMetasoV2 && (!options.cccMetasoV2 || options.cccMetasoV2.modelId !== options.model.modelId
+    || options.relayonUpload || !options.assertConnectionCurrent || provider.cccGroup?.trim() !== '视频'
+    || !provider.apiKey?.trim() || !isNativeVideoSubmissionGuard(options.beforeSubmit))) {
+    throw new Error('CCC 秘塔原生视频需要官方视频分组和可恢复的原生项目节点；本次未提交');
+  }
+  const cccReferenceUpload = options.relayonUpload?.transport === 'ccc-h3';
+  if (cccReferenceUpload && (catalogId !== 'cccapi' || options.category !== 'video'
+    || options.model.modelId !== CCC_VIDEO_H3_MODEL_ID || provider.cccGroup?.trim() !== '视频'
+    || !options.assertConnectionCurrent)) throw new Error('CCC H3 本地参考只支持当前官方视频分组连接');
+  if (options.relayonUpload && !cccReferenceUpload && !usesRelayonProtocol) throw new Error('万象视频参考文件与当前模型协议不匹配');
+  // 4k and reference requests use the negotiated contract. Older text-only tasks keep their original digest.
+  const cccExtended = cccMetasoV2 && (!!options.cccMetasoV2?.references.all.length
+    || options.cccMetasoV2?.output.resolutionPreset === '4k');
+  const profile = cccMetasoV2 ? { preset: 'custom' as const, protocol: cccMetasoV2Protocol(options.model.modelId, cccExtended) } : usesRelayonProtocol
+    ? resolveRelayonVideoExecutionProfile(options.model.modelId, options.model.executionProfile, options.variables, !!options.relayonUpload) : options.model.executionProfile;
   const protocol = resolveModelExecutionProfile(profile);
   if (!protocol) throw new Error(`模型“${options.model.name}”未配置调用协议`);
+  if (cccReferenceUpload && projectModelSourceToken(protocol) !== projectModelSourceToken(resolveModelExecutionProfile(
+    CCC_VIDEO_MODEL_MANIFEST.find((model) => model.id === CCC_VIDEO_H3_MODEL_ID)?.executionProfile))) {
+    throw new Error('CCC H3 本地参考只支持当前内置调用协议');
+  }
   const expansionConflicts = findModelProtocolForEachCapabilityConflicts(
     protocol,
     options.model.videoCapability,
   );
   if (expansionConflicts.length > 0) throw new Error(expansionConflicts[0]);
   const configuredBaseUrl = provider.baseUrl?.trim()
-    || (options.category === 'image' ? getProviderDefinition(options.model.providerConfigId, provider)?.defaultBaseUrl : undefined)
+    || getProviderDefinition(options.model.providerConfigId, provider)?.defaultBaseUrl
     || '';
   const usesMinimaxImageProtocol = catalogId === 'minimax' && options.category === 'image'
     && usesMinimaxImageModelProtocol(options.model.modelId, profile);
-  const baseUrl = usesMinimaxImageProtocol ? resolveMinimaxBaseUrl(configuredBaseUrl)
+  const baseUrl = sand ? assertSandOrigin(sand.id, configuredBaseUrl)
+    : gateway ? assertMagiGatewayOrigin(gateway, configuredBaseUrl)
+    : usesMinimaxImageProtocol ? resolveMinimaxBaseUrl(configuredBaseUrl)
     : catalogId === 'relayonapi' && options.category === 'image' && options.useRelayonImageApi
       ? resolveRelayonImageBaseUrl(configuredBaseUrl) : configuredBaseUrl;
+  if (cccMetasoV2 && baseUrl !== CCC_VIDEO_REFERENCE_ORIGIN + '/v1') throw new Error('CCC 秘塔原生视频 仅支持官方视频分组地址；本次未提交');
   if (!baseUrl) throw new Error(`模型“${options.model.name}”未配置接口地址`);
+  if (cccReferenceUpload && baseUrl.replace(/\/+$/, '') !== CCC_VIDEO_REFERENCE_ORIGIN + '/v1') {
+    throw new Error('CCC H3 本地参考只支持官方接口地址');
+  }
+  if (options.relayonUpload && !cccReferenceUpload && !isRelayonOfficialBaseUrl(baseUrl)) throw new Error('万象文件上传地址与内置视频接口不匹配');
   const assertPrivatePoll = (value: unknown) => {
     const serialized = JSON.stringify(value);
     if (serialized && redactVolcengineErrorText(serialized) !== serialized) {
@@ -439,13 +499,18 @@ export async function runConfiguredModelProtocol(
       if (!path.startsWith('submit.')) assertPrivatePoll(readModelProtocolPathValues(options.variables, path));
     }
   }
+  const range = options.imageOutputCountRange;
+  if (range && (options.category !== 'image' || !isImageOutputCountRange(range) || readBatchCount(options.variables.n) !== 1)) {
+    throw new Error('自动候选范围仅适用于单次生图作业');
+  }
   if (isCharacterImageTaskContext(options.beforeSubmit)) {
     if (options.category !== 'image') throw new Error('角色目的地只接受图片结果');
     assertReferenceMediaDeliverable(options.model.name, JSON.stringify(protocol), options.variables);
     const { executeCharacterProtocol } = await import('../characterImageTaskRecovery');
     try {
       return await executeCharacterProtocol(options.beforeSubmit, { apiKey: provider.apiKey, baseUrl, protocol,
-        variables: options.variables, expectedCount: options.expectedImageOutputs ?? 1, signal: options.signal,
+        variables: options.variables, expectedCount: options.expectedImageOutputs ?? readBatchCount(options.variables.n),
+        imageOutputCountRange: range, signal: options.signal,
         mediaDownloadAccess: createMediaDownloadAccess(options.model.providerConfigId, baseUrl, protocol.auth) });
     } catch (error) {
       throw usesVolcengineTos ? redactVolcengineError(error, provider.apiKey) : error;
@@ -453,24 +518,51 @@ export async function runConfiguredModelProtocol(
   }
   const usesMinimaxProtocol = catalogId === 'minimax'
     && usesMinimaxModelProtocol(options.model.modelId, options.model.executionProfile);
+  const usesKlingProtocol = catalogId === 'kling'
+    && resolveKlingModelContract(options.model.modelId, options.model.executionProfile)?.category === options.category;
   // 新项目的同步与异步合同都必须携带原生提交守卫，避免付费后落入旧队列。
   const projectContext = useAppStore.getState().projectExecutionContext;
   const nativeContext = captureLegacyCanvasContext(useAppStore.getState());
   const nativeOperation = isNativeVideoSubmissionGuard(options.beforeSubmit) || !!projectContext && projectContext.modelGeneration > 0;
+  if (cccReferenceUpload && (!nativeOperation || !isNativeVideoSubmissionGuard(options.beforeSubmit))) {
+    throw new Error('CCC H3 本地参考需要原生任务回执，未提交请求');
+  }
   if (nativeOperation && (!nativeContext || nativeContext.modelGeneration !== 1
     || !options.nodeId || !isNativeVideoSubmissionGuard(options.beforeSubmit))) throw new Error('此原生媒体目的地尚不能安全恢复，未提交请求');
-  const validateResponse = usesMinimaxProtocol
-    ? (payload: unknown) => assertMinimaxResponse(payload, options.category === 'audio') : undefined;
-  const mediaDownloadAccess = createMediaDownloadAccess(options.model.providerConfigId, baseUrl, protocol.auth);
-  assertReferenceMediaDeliverable(options.model.name, JSON.stringify(protocol), options.variables);
+  const layer = options.category === 'image' && range ? relayLayerMode(options.model.modelId) : undefined;
+  const validateResponse = layer?.channel === 'grsai' && catalogId === 'grsai'
+    ? (payload: unknown) => {
+      validateBuiltInImageResponse(payload);
+      assertLayerEntries(payload, 'results.*');
+    } : usesMinimaxProtocol
+    ? (payload: unknown) => assertMinimaxResponse(payload, options.category === 'audio')
+    : usesKlingProtocol ? assertKlingImageResponse : cccMetasoV2 ? assertCccMetasoV2Receipt : undefined;
+  const mediaDownloadAccess = createMediaDownloadAccess(options.model.providerConfigId, baseUrl, fixedMagi ? { type: 'none' } : protocol.auth);
+  const cccOperationId = cccMetasoV2 ? crypto.randomUUID() : undefined;
+  const variables = cccMetasoV2 ? await (async (): Promise<ModelProtocolVariables> => {
+    const request = options.cccMetasoV2!;
+    await options.beforeSubmit?.();
+    options.assertConnectionCurrent?.();
+    const capability = await readCccMetasoV2Capability(request.modelId, provider.apiKey || '', options.signal);
+    options.assertConnectionCurrent?.();
+    const { body } = prepareCccMetasoV2Request(request, capability);
+    const seedanceContent = request.references.all.length ? await cccReferenceContent(request, options.signal) : body.content;
+    options.assertConnectionCurrent?.();
+    return { prompt: body.content[0].text, duration: body.duration,
+      ...(cccExtended ? { seedanceContent } : {}),
+      aspectRatio: body.ratio, seedanceResolution: body.resolution };
+  })() : options.variables;
+  assertReferenceMediaDeliverable(options.model.name, JSON.stringify(protocol), variables);
 
   const projectId = useAppStore.getState().currentProjectId;
+  if (fixedMagi && (!options.nodeId || !projectId)) throw new Error('MAGI-2 需要可以保留原任务的项目，请从项目内生成');
   const sourceModel = useAppStore.getState().config.generalModels?.find((model) => model.id === options.model.id
     && model.providerConfigId === options.model.providerConfigId);
   const expectedOutputCount = options.category === 'image' && options.expectedImageOutputs !== undefined
     ? readBatchCount(options.expectedImageOutputs) : readBatchCount(options.variables.n);
-  const fixedImageOutputs = options.category === 'image' && options.expectedImageOutputs !== undefined && expectedOutputCount > 1
+  const fixedImageOutputs = !range && options.category === 'image' && options.expectedImageOutputs !== undefined && expectedOutputCount > 1
     ? { expectedImageOutputs: expectedOutputCount } : {};
+  const imageOutputBounds = range ? { imageOutputCountRange: range } : {};
   const videoGeneration = options.category === 'video' ? captureVideoTaskGeneration(options.nodeId) : undefined;
   let receipt: MediaTaskReceipt | undefined;
   let nativeTask: NativeMediaTaskRecord | undefined, nativeRemoteId: string | undefined, nativeSent = false;
@@ -481,64 +573,99 @@ export async function runConfiguredModelProtocol(
   try {
     signal?.throwIfAborted();
     if (options.nodeId) releaseOperation = registerMediaNodeOperation(options.nodeId);
-    const submitOptions = { apiKey: provider.apiKey || '', baseUrl, protocol, variables: options.variables, signal, validateResponse,
-      ...(usesVolcengineTos ? { sensitive: true } : {}),
+    const submitOptions = { apiKey: provider.apiKey || '', baseUrl, protocol, variables, signal, validateResponse,
+      ...(cccOperationId ? { cccOperationId } : {}),
+      ...(options.relayonUpload ? { relayonUpload: options.relayonUpload } : {}),
+      ...(usesVolcengineTos || cccReferenceUpload || cccMetasoV2 ? { sensitive: true } : {}),
       ...(usesRelayonProtocol ? { normalizeSubmitResponse: normalizeRelayonVideoSubmitResponse } : {}),
-      ...(nativeOperation && protocol.mode === 'async' ? { captureRecoveryContext: (payload: unknown) => captureNativeProtocolContext(protocol, payload, options.variables, [provider.apiKey || '']) } : {}),
-      ...(getProviderPolicy(catalogId).submitIdempotency ? { idempotencyKey: crypto.randomUUID() } : {}),
+      ...(nativeOperation && protocol.mode === 'async' ? { captureRecoveryContext: (payload: unknown) => captureNativeProtocolContext(protocol, payload, variables, [provider.apiKey || '']) } : {}),
+      ...(gateway?.id === 'beatapi' || getProviderPolicy(catalogId).submitIdempotency ? { idempotencyKey: crypto.randomUUID() } : {}),
     };
-    // 在记录“提交中”之前完成本地构建校验，避免将输入错误误称为提交状态未知。
-    buildModelProtocolRequest(submitOptions);
-    if (nativeOperation) {
-      if (protocol.mode === 'async') nativeProtocolQueryPaths(protocol);
-      const scheme = 'media-input-v3' as const;
-      const originNode = useAppStore.getState().nodes.find((node) => node.id === options.nodeId);
-      if (originNode && originNode.data.type !== `ai-${options.category}` && !(options.category === 'image' && ['ai-animation', 'ai-panorama'].includes(originNode.data.type))) throw new Error('原节点与媒体类型不一致');
-      nativePreparation = await useAppStore.getState().beginNativeMediaSubmissionPreparation(nativeContext!);
-      signal?.throwIfAborted();
-      const baseline = await captureNativeVideoSubmissionBaseline(nativeContext!, options.nodeId!, undefined, scheme, { preparedReferences: true, preparation: nativePreparation });
-      nativeTask = await prepareNativeMediaTask({ context: nativeContext!, operationId: crypto.randomUUID(), nodeId: options.nodeId!,
-        providerConfigId: options.model.providerConfigId, providerBase: baseUrl,
-        modelRef: sourceModel ? `general/${options.model.id}` : `${options.model.providerConfigId}/${options.model.modelId}`,
-        recovery: { kind: 'general-protocol', modelId: options.model.modelId, digest: await nativeProtocolQueryDigest(options.model.modelId, protocol), expectedCount: expectedOutputCount },
-        protocolDigest: await nativeProtocolTaskDigest(options.model.modelId, protocol), category: options.category,
-        fingerprintScheme: scheme,
-        submissionKind: protocol.mode === 'sync' ? 'sync' : 'async',
-        requestFingerprint: await sha256BytesHex(new TextEncoder().encode(projectModelSourceToken(options.variables))),
-        inputFingerprint: baseline.inputFingerprint, sourceCanvasRevision: baseline.canvasRevision });
-      await assertNativeMediaPrepared(nativeTask, { preparation: nativePreparation });
-      await options.beforeSubmit?.();
-      await assertNativeVideoSubmissionInput(nativeTask, nativeContext!);
-      const latest = useAppStore.getState().config;
-      const currentModel = latest.generalModels?.find((model) => model.id === options.model.id);
-      if (latest.providers[options.model.providerConfigId] !== provider || sourceModel && currentModel !== sourceModel) throw new Error('原模型连接在提交前已变化');
-      await options.beforeSubmit?.();
-      await assertNativeVideoSubmissionInput(nativeTask, nativeContext!);
-      const finalConfig = useAppStore.getState().config;
-      if (finalConfig.providers[options.model.providerConfigId] !== provider || sourceModel && finalConfig.generalModels?.find((model) => model.id === options.model.id) !== sourceModel) throw new Error('原模型配置已变化');
-      signal?.throwIfAborted(); nativePreparation.assertCurrent(); nativeSent = true; nativePreparation.release();
-    } else if ((protocol.mode === 'async' || usesMinimaxProtocol && options.category === 'audio') && options.nodeId && projectId) {
-      receipt = savePendingTask({ nodeId: options.nodeId, projectId,
-        nodeType: NODE_TYPE_BY_CATEGORY[options.category], provider: 'general', providerConfigId: options.model.providerConfigId,
-        taskId: '', taskType: 'custom-protocol', submitted: false, videoGeneration,
-        mediaDownloadAccess,
-        batchCount: expectedOutputCount, ...fixedImageOutputs });
-    }
-    const submitted = await submitModelProtocol(submitOptions);
+    // 在请求完成构建后保存回执，同一请求体只构建一次。
+    const beforeSend = async (): Promise<void> => {
+      options.assertConnectionCurrent?.();
+      if (nativeOperation) {
+        if (protocol.mode === 'async') nativeProtocolQueryPaths(protocol);
+        const scheme = 'media-input-v3' as const;
+        const originNode = useAppStore.getState().nodes.find((node) => node.id === options.nodeId);
+        if (originNode && getMediaGenerationCategory(originNode.data.type) !== options.category) throw new Error('原节点与媒体类型不一致');
+        nativePreparation = await useAppStore.getState().beginNativeMediaSubmissionPreparation(nativeContext!);
+        signal?.throwIfAborted();
+        const baseline = await captureNativeVideoSubmissionBaseline(nativeContext!, options.nodeId!, undefined, scheme, { preparedReferences: true, preparation: nativePreparation });
+        const queryDigest = await nativeProtocolQueryDigest(options.model.modelId, protocol);
+        const serverId = cccExtended ? CCC_METASO_REFERENCES_SERVER : cccMetasoV2 ? CCC_METASO_V2_SERVER
+          : protocol.mode === 'async' ? await captureNativeQueryContractId(catalogId, options.category, options.model.modelId, queryDigest) : undefined;
+        if (fixedMagi && !serverId) throw new Error('MAGI-2 原生查询合同未登记，未提交请求');
+        const operationId = cccOperationId ?? crypto.randomUUID();
+        const credentialProof = serverId ? await nativeQueryCredentialProof(operationId, options.model.providerConfigId, provider.apiKey) : undefined;
+        const requestFingerprint = options.relayonUpload && uploadRequest
+          ? await options.relayonUpload.fingerprint(uploadRequest.renderedBody)
+          : options.category === 'image' || (options.category === 'video' && profile?.preset === 'custom')
+            ? await nativeMediaProtocolRequestDigest(variables, signal)
+            : await sha256BytesHex(new TextEncoder().encode(projectModelSourceToken(options.variables)));
+        nativeTask = await prepareNativeMediaTask({ context: nativeContext!, operationId, nodeId: options.nodeId!,
+          providerConfigId: options.model.providerConfigId, providerBase: baseUrl,
+          modelRef: sourceModel ? `general/${options.model.id}` : `${options.model.providerConfigId}/${options.model.modelId}`,
+          recovery: { kind: 'general-protocol', modelId: options.model.modelId, digest: queryDigest, ...(serverId ? { serverId, credentialProof } : {}), expectedCount: expectedOutputCount, ...imageOutputBounds },
+          protocolDigest: await nativeProtocolTaskDigest(options.model.modelId, protocol), category: options.category,
+          fingerprintScheme: scheme,
+          submissionKind: protocol.mode === 'sync' ? 'sync' : 'async',
+          requestFingerprint,
+          inputFingerprint: baseline.inputFingerprint, sourceCanvasRevision: baseline.canvasRevision });
+        await assertNativeMediaPrepared(nativeTask, { preparation: nativePreparation });
+        await options.beforeSubmit?.();
+        await assertNativeVideoSubmissionInput(nativeTask, nativeContext!);
+        const latest = useAppStore.getState().config;
+        const currentModel = latest.generalModels?.find((model) => model.id === options.model.id);
+        if (latest.providers[options.model.providerConfigId] !== provider || sourceModel && currentModel !== sourceModel) throw new Error('原模型连接在提交前已变化');
+        await options.beforeSubmit?.();
+        await assertNativeVideoSubmissionInput(nativeTask, nativeContext!);
+        // 进程在收到远端 ID 前退出时，已有耐久记录会阻止将原请求当作未发送。
+        nativeTask = await recordNativeMediaSubmission(nativeTask.operationId, nativeTask.lease, { unknown: true });
+        const finalConfig = useAppStore.getState().config;
+        if (finalConfig.providers[options.model.providerConfigId] !== provider || sourceModel && finalConfig.generalModels?.find((model) => model.id === options.model.id) !== sourceModel) throw new Error('原模型配置已变化');
+        options.assertConnectionCurrent?.();
+        signal?.throwIfAborted(); nativePreparation.assertCurrent(); nativeSent = true; nativePreparation.release();
+      } else if ((protocol.mode === 'async' || usesMinimaxProtocol && options.category === 'audio') && options.nodeId && projectId) {
+        const attemptId = fixedMagi ? crypto.randomUUID() : undefined;
+        const credentialProof = attemptId
+          ? await nativeQueryCredentialProof(attemptId, options.model.providerConfigId, provider.apiKey) : undefined;
+        if (fixedMagi) await options.beforeSubmit?.();
+        signal?.throwIfAborted();
+        options.assertConnectionCurrent?.();
+        receipt = savePendingTask({ nodeId: options.nodeId, projectId,
+          nodeType: NODE_TYPE_BY_CATEGORY[options.category], provider: 'general', providerConfigId: options.model.providerConfigId,
+          taskId: '', taskType: 'custom-protocol', submitted: false, videoGeneration,
+          ...(attemptId ? { attemptId, credentialProof } : {}),
+          mediaDownloadAccess,
+          batchCount: expectedOutputCount, ...fixedImageOutputs, ...imageOutputBounds });
+      }
+    };
+    const guardedOptions = { ...submitOptions, beforeSubmit: beforeSend };
+    const uploadRequest = options.relayonUpload ? prepareRelayonVideoSubmission(guardedOptions) : undefined;
+    const submitted = await (uploadRequest ? uploadRequest.submit() : submitModelProtocol(guardedOptions));
     if (nativeTask) {
       if (nativeTask.submissionKind === 'sync') {
         assertModelProtocolResult(options.category, submitted);
         if (!submitted.urls?.length || submitted.urls.length > 128) throw new Error('同步协议产物集合为空或超过安全上限，原操作保留供核对');
+        assertImageOutputCount(range, submitted.urls.length);
         // 已付费返回的产物先保存到原持久根；当前窗口切集或取消不能把它丢弃。
         await assertNativeMediaResultRetention(nativeTask);
-        const localResults = [];
-        for (const url of submitted.urls) {
-          const saved = await persistMediaUrlToProjectData(url, nativeContext!.canvasId, `ai-${options.category}`, '原同步媒体', { mediaDownloadAccess });
-          if (!saved.filePath) throw new Error('同步媒体尚未保存到原项目目录');
-          localResults.push({ ...await captureNativeMediaLocalResult(nativeContext!.canvasId, saved.filePath), category: options.category });
+        nativeTask = await prepareNativeSyncDownload(nativeTask, submitted.urls, mediaDownloadAccess, provider.apiKey);
+        if (nativeTask.syncDownload) {
+          try { nativeTask = await saveNativeSyncDownload(nativeTask); }
+          catch { throw createNativeMediaPendingError(nativeTask); }
+        } else {
+          const localResults = [];
+          for (const url of submitted.urls) {
+            localResults.push(await persistNativeMediaResult(url, nativeContext!.canvasId, { category: options.category,
+              namedRootVideo: nativeTask.namedRootVideo, namedRootImage: Boolean(nativeTask.namedRootImageLabel),
+              mediaDownloadAccess, label: nativeTask.namedRootImageLabel || nativeTask.namedRootVideoLabel || '原同步媒体',
+              missingFileMessage: '同步媒体尚未保存到原项目目录' }));
+          }
+          await assertNativeMediaResultRetention(nativeTask);
+          nativeTask = await retainNativeMediaOutputs(nativeTask, localResults);
         }
-        await assertNativeMediaResultRetention(nativeTask);
-        nativeTask = await retainNativeMediaOutputs(nativeTask, localResults);
         if (signal?.aborted || !isProjectExpectedContextCurrent(nativeContext!, useAppStore.getState(), { checkCanvasRevision: false })) {
           throw createNativeMediaPendingError(nativeTask);
         }
@@ -546,21 +673,23 @@ export async function runConfiguredModelProtocol(
       }
       nativeRemoteId = submitted.taskId;
       if (!nativeRemoteId || !submitted.poll) throw new Error('原调用没有返回可确认的远端任务 ID，请到平台核对');
-      await recordNativeMediaSubmission(nativeTask.operationId, nativeTask.lease, { taskId: nativeRemoteId, pollContext: submitted.recoveryContext });
+      nativeTask = await recordNativeMediaSubmission(nativeTask.operationId, nativeTask.lease, { taskId: nativeRemoteId, pollContext: submitted.recoveryContext });
       return await continueNativeMediaTask(nativeTask, signal);
     }
     if (submitted.urls) {
       assertModelProtocolResult(options.category, submitted);
+      assertImageOutputCount(range, submitted.urls.length);
+      const outputIdentity = range ? { expectedImageOutputs: submitted.urls.length, ...imageOutputBounds } : fixedImageOutputs;
       const resultUrls = sanitizeMediaResultUrls(submitted.urls, provider.apiKey);
       // 同步接口已交付结果，不需要也不能重新提交生成来重试本地保存。
       if (resultUrls && options.nodeId && projectId) {
         const taskId = receipt?.taskId || `result-${crypto.randomUUID()}`;
         receipt = receipt ? updatePendingTask(receipt.nodeId, { taskId, submitted: true, resultUrls,
-          mediaDownloadAccess, mediaRecoveryState: 'delivery_pending', ...fixedImageOutputs }, receipt.taskId, receipt.attemptId)
+          mediaDownloadAccess, mediaRecoveryState: 'delivery_pending', ...outputIdentity }, receipt.taskId, receipt.attemptId)
           : savePendingTask({ nodeId: options.nodeId, projectId, nodeType: NODE_TYPE_BY_CATEGORY[options.category],
             provider: 'general', providerConfigId: options.model.providerConfigId, taskType: 'custom-protocol',
             taskId, submitted: true, resultUrls, mediaDownloadAccess, videoGeneration,
-            mediaRecoveryState: 'delivery_pending', batchCount: expectedOutputCount, ...fixedImageOutputs });
+            mediaRecoveryState: 'delivery_pending', batchCount: expectedOutputCount, ...outputIdentity });
       }
       return Object.assign(submitted.urls, { mediaDownloadAccess, ...(receipt ? { taskReceipt: receipt } : {}) });
     }
@@ -579,19 +708,41 @@ export async function runConfiguredModelProtocol(
     }
     if (receipt) receipt = updatePendingTask(receipt.nodeId, { taskId: submitted.taskId, protocolPoll: poll, submitted: true }, receipt.taskId, receipt.attemptId);
 
-    const result = await pollResolvedModelProtocol(
-      poll,
-      provider.apiKey || '',
-      signal,
-      baseUrl,
-      validateResponse ? assertMinimaxQueryResponse : undefined,
-      usesVolcengineTos,
-    );
+    // Old chat/transition adapters can serialize an unsaved result URL. Opt in only for an ordinary canvas receipt.
+    const ordinaryVideoReceipt = receipt && projectId && options.category === 'video'
+      && useAppStore.getState().nodes.some((node) => node.id === options.nodeId && node.type === 'ai-video')
+      && getPendingTasksForProject(projectId).some((task) => task.nodeId === options.nodeId
+        && task.taskId === submitted.taskId && task.attemptId === receipt?.attemptId && !task.mediaContext);
+    const queryController = fixedMagi ? new AbortController() : undefined;
+    const unsubscribe = queryController && useAppStore.subscribe(() => {
+      try { options.assertConnectionCurrent?.(); }
+      catch (error) { queryController.abort(error); }
+    });
+    const validatePoll = layer && layer.channel === catalogId ? (payload: unknown) => {
+      const [status] = readModelProtocolPathValues(payload, poll.statusPath);
+      if (poll.successValues.includes(String(status).trim().toLowerCase()) && poll.resultUrlPath?.endsWith('.url')) {
+        assertLayerEntries(payload, poll.resultUrlPath.slice(0, -4));
+      }
+    } : usesMinimaxProtocol ? assertMinimaxQueryResponse : undefined;
+    const result = await (async () => {
+      try {
+        options.assertConnectionCurrent?.();
+        return await pollResolvedModelProtocol(poll, provider.apiKey || '',
+          queryController && signal ? AbortSignal.any([signal, queryController.signal]) : queryController?.signal ?? signal,
+          baseUrl, validatePoll, usesVolcengineTos, submitted.taskId,
+          ordinaryVideoReceipt ? catalogId : undefined);
+      } finally { unsubscribe?.(); }
+    })();
     assertModelProtocolResult(options.category, result);
     if (!result.urls) throw new Error('媒体模型任务完成但未返回结果 URL');
-    if (receipt) updatePendingTask(receipt.nodeId, { mediaRecoveryState: 'delivery_pending' }, receipt.taskId, receipt.attemptId);
+    assertImageOutputCount(range, result.urls.length);
+    if (receipt) updatePendingTask(receipt.nodeId, { mediaRecoveryState: 'delivery_pending',
+      ...(range ? { expectedImageOutputs: result.urls.length } : {}) }, receipt.taskId, receipt.attemptId);
     // 每类媒体都在本地保存和目标回填后确认，数组携带当次身份而非读取最新节点任务。
-    return Object.assign(result.urls, { mediaDownloadAccess, ...(receipt ? { taskReceipt: receipt } : {}) });
+    return Object.assign(result.urls, {
+      mediaDownloadAccess: ordinaryVideoReceipt ? withVideoDownloadAlternates(mediaDownloadAccess, result.videoDownloadAlternates) : mediaDownloadAccess,
+      ...(receipt ? { taskReceipt: receipt } : {}),
+    });
   } catch (rawError) {
     const receivedId = rawError instanceof Error ? (rawError as Error & { nativeTaskId?: unknown }).nativeTaskId : undefined;
     const error = usesVolcengineTos ? redactVolcengineError(rawError, provider.apiKey) : rawError;
@@ -600,10 +751,34 @@ export async function runConfiguredModelProtocol(
     if (nativeTask) {
       const prepared = nativeTask;
       if (!nativeRemoteId && isSafeNativeProtocolTaskId(receivedId, [provider.apiKey || ''])) nativeRemoteId = receivedId;
+      let recovered = false;
+      if (cccMetasoV2 && nativeSent && !nativeRemoteId && !httpError?.definitiveFailure && !signal?.aborted
+        && prepared.status === 'outcome-unknown' && prepared.operationId === cccOperationId) {
+        try {
+          const current = () => {
+            options.assertConnectionCurrent?.();
+            signal?.throwIfAborted();
+            if (useAppStore.getState().config.providers[options.model.providerConfigId] !== provider
+              || !isProjectExpectedContextCurrent(nativeContext!, useAppStore.getState(), { checkCanvasRevision: false })) {
+              throw new Error('原连接或画布已变化');
+            }
+          };
+          current();
+          const existing = await readCccMetasoV2OriginalOperation(prepared.operationId, provider.apiKey || '', signal);
+          current();
+          if (isSafeNativeProtocolTaskId(existing, [provider.apiKey || ''])) {
+            nativeRemoteId = existing;
+            recovered = true;
+          }
+        } catch { /* The durable unknown receipt stays intact. No re-POST. */ }
+      }
       const retained = await recordNativeMediaSubmission(prepared.operationId, prepared.lease, nativeRemoteId ? { taskId: nativeRemoteId }
         : !nativeSent || httpError?.definitiveFailure ? { notStarted: true } : { unknown: true }).catch(() => prepared);
-      if (usesMinimaxProtocol && options.category !== 'audio' && retained.status === 'failed' && httpError?.definitiveFailure) {
-        throw nativeMinimaxRejection(httpError);
+      if (recovered && retained.status === 'submitted' && retained.remoteTaskId === nativeRemoteId) {
+        return await continueNativeMediaTask(retained, signal);
+      }
+      if (retained.status === 'failed' && (!nativeSent || httpError?.definitiveFailure)) {
+        throw usesMinimaxProtocol && httpError?.definitiveFailure ? nativeMinimaxRejection(httpError) : error;
       }
       throw createNativeMediaPendingError(retained, error);
     }

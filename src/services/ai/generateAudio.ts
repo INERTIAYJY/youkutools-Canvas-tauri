@@ -10,7 +10,7 @@ import { parseWorkflowApiFields } from '../workflowApi/workflowApiConfig';
 import { isRunningHubWorkflow, getCloudWorkflowPersistedOutput } from '../workflowExecutionService';
 import { executeRunningHubWorkflow } from './providers/runninghubWorkflow';
 import { splitRunningHubPrompt } from './providers/runninghubWorkflowInputs';
-import { executeComfyUIAudioGenerate } from '../comfyWorkflowService';
+import { executeComfyUIAudioGenerate } from '../comfyWorkflow/comfyWorkflowService';
 import {
   createMediaDataUrlBudget,
   isTauriEnv,
@@ -21,8 +21,9 @@ import { resolveMediaReferenceUrl } from '../uploadService';
 import type { AIAudioGenParams, AudioGenerationResult, MediaReference } from '../../types/aiTypes';
 import type { MediaPersistenceStatus } from '../../types/media';
 import { resolveGeneralModel, resolveGeneralModelConnection } from './helpers';
-import { isNativeVideoSubmissionGuard } from '../nativeVideoSubmission';
+import { isNativeVideoSubmissionGuard } from './nativeMedia/nativeVideoSubmission';
 import { resolveProviderCatalogId } from './providerPolicies';
+import { isVolcengineSeedAudioModel } from './providers/volcengineAudio';
 import {
   collectConnectedReferenceMedia,
   getMediaReferenceUrl,
@@ -161,6 +162,11 @@ export async function generateAudio(
   const state = useAppStore.getState();
   if (state.projectExecutionContext?.modelGeneration === 1) {
     if (!isNativeVideoSubmissionGuard(beforeSubmit)) throw new Error('此原生音频调用缺少原画布提交守卫，未提交请求');
+  }
+  if (!params.workflowId && isVolcengineSeedAudioModel(model, provider)) {
+    const adapter = mediaProviderRegistry.getAudioAdapter('volcengine');
+    if (!adapter) throw new Error('火山方舟音频适配器不可用');
+    return adapter.generateAudio({ params, prompt: rawPrompt, referenceAudioUrls: [], signal, beforeSubmit });
   }
   const globalAssets = await loadGlobalDramaAssetsForPrompt(`${rawPrompt}\n${JSON.stringify(params.workflowInputs ?? {})}`, state);
   if (signal?.aborted) throw new DOMException('请求已取消', 'AbortError');

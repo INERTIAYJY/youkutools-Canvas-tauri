@@ -5,21 +5,21 @@ import { describe, expect, it } from 'vitest';
 
 import {
   clampZoom,
-  clipEdges,
   collectFrameSourceClips,
   dropIndexAt,
   duplicateClip,
   fitZoom,
+  getClipDeletion,
   isClipLocked,
   isTrackLocked,
   MAX_PIXELS_PER_SECOND,
   MIN_PIXELS_PER_SECOND,
   moveClipTo,
   duplicateClipInTracks,
-  removeClips,
   removeClipsFromTracks,
   rectsIntersect,
   snapTime,
+  timelineSnapPoints,
   updateClipInTracks,
 } from '../../src/components/videoEditor/timelineOps';
 import {
@@ -114,16 +114,34 @@ describe('track-aware clip operations', () => {
     expect(updated[1].clips[0].timelineStart).toBe(7);
   });
 
-  it('removes selected clips across tracks while preserving overlay positions', () => {
-    const updated = removeClipsFromTracks(multitrack(), ['b', 'overlay-a']);
+  it('removes selected clips across tracks and closes the gap on the main track', () => {
+    const tracks = multitrack();
+    tracks[0].clips = threeClips();
+    const updated = removeClipsFromTracks(tracks, ['b', 'overlay-a']);
 
-    expect(updated[0].clips.map((entry) => entry.id)).toEqual(['a']);
+    expect(updated[0].clips.map((entry) => [entry.id, entry.timelineStart])).toEqual([['a', 0], ['c', 4]]);
     expect(updated[1].clips).toEqual([]);
   });
 
   it('refuses to remove the last clip in the whole project', () => {
     const tracks = multitrack();
     expect(removeClipsFromTracks(tracks, ['a', 'b', 'overlay-a'])).toBe(tracks);
+  });
+
+  it('requires a remaining image or video on a video track, even if text and audio remain', () => {
+    const tracks = multitrack();
+    tracks[1].clips[0].kind = 'text';
+    tracks.push({ id: 'audio', kind: 'audio', name: '配音', clips: [clip('voice', 3)] });
+    expect(getClipDeletion(tracks, ['a', 'b'])).toBe('lastMedia');
+    expect(removeClipsFromTracks(tracks, ['a', 'b'])).toBe(tracks);
+
+    tracks[1].clips[0].kind = 'image';
+    tracks[1].locked = true;
+    expect(getClipDeletion(tracks, ['overlay-a'])).toBe('locked');
+    const updated = removeClipsFromTracks(tracks, ['a', 'b', 'voice', 'overlay-a']);
+    expect(updated[0].clips).toEqual([]);
+    expect(updated[2].clips).toEqual([]);
+    expect(updated[1]).toBe(tracks[1]);
   });
 
   it('duplicates only the owning overlay clip after its source time range', () => {
@@ -173,34 +191,20 @@ describe('duplicateClip', () => {
   });
 });
 
-describe('removeClips', () => {
-  it('drops the given clips and closes the gap', () => {
-    const kept = removeClips(threeClips(), ['b']);
-    expect(kept.map((entry) => entry.id)).toEqual(['a', 'c']);
-    expect(kept.map((entry) => entry.timelineStart)).toEqual([0, 4]);
-  });
-
-  it('removes several at once', () => {
-    expect(removeClips(threeClips(), ['a', 'c']).map((entry) => entry.id)).toEqual(['b']);
-  });
-
-  it('refuses to empty the timeline', () => {
-    const clips = threeClips();
-    expect(removeClips(clips, ['a', 'b', 'c'])).toBe(clips);
-  });
-});
-
-describe('clipEdges', () => {
-  it('collects every boundary plus the origin, deduped and sorted', () => {
-    expect(clipEdges(threeClips())).toEqual([0, 4, 10, 12]);
-  });
-
-  it('returns just the origin for an empty timeline', () => {
-    expect(clipEdges([])).toEqual([0]);
-  });
-});
-
 describe('snapTime', () => {
+  it('includes the origin, playhead and other video clips, ignoring the dragged clip and audio', () => {
+    const tracks = multitrack();
+    tracks[1].clips[0].timelineStart = 8;
+    tracks.push({ id: 'audio', kind: 'audio', name: '配音', clips: [clip('voice', 3)] });
+    expect(new Set(timelineSnapPoints(tracks, 2, 'b'))).toEqual(new Set([0, 2, 4, 8, 11]));
+    expect(new Set(timelineSnapPoints([], 0))).toEqual(new Set([0]));
+  });
+
+  it('chooses the later equally distant edge in any traversal order, including the tolerance boundary', () => {
+    expect(snapTime(4, [5, 3, 5, 3], 6, 6)).toBe(5);
+    expect(snapTime(4, [3], 6, 6)).toBe(3);
+  });
+
   it('snaps to the nearest candidate inside the pixel tolerance', () => {
     // 100px/s 下 6px 容差 = 0.06s
     expect(snapTime(4.03, [0, 4, 10], 100)).toBe(4);

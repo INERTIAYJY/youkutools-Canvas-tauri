@@ -2,15 +2,19 @@
  * 内置图片接口合同。按已确认的厂商身份选择协议，不按域名或模型名称猜兼容性。
  * 标准 Images 复用 standardImage；厂商 JSON 映射复用 modelProtocol。
  */
-import type { NormalizedModelExecutionProtocol } from '../../types/aiTypes';
+import type { ImageReferenceRequestMode } from '../../types';
+import type { ImageOutputFormat, ModelExecutionProfile, NormalizedModelExecutionProtocol } from '../../types/aiTypes';
 import type { ProviderDefinition } from './providerCatalogService';
 import { mapImageDimensions } from '../aiDimensions';
 import { getGrsaiImageCapability } from './grsaiModels';
+import { resolveConfiguredImageOutput } from './imageOutputParameters';
 import { resolveConfiguredImageBackground, resolveConfiguredImageQuality } from './modelCapabilityValidation';
 
 export type BuiltInImageRequestContract = {
   kind: 'standard';
   imageReferenceRequestMode: 'edits-multipart';
+  useConfiguredCapabilities?: true;
+  maxImageReferences?: number;
 } | {
   kind: 'protocol';
   referenceInput: 'data-url';
@@ -20,13 +24,14 @@ export type BuiltInImageRequestContract = {
 
 // https://qmy27nhsd9.apifox.cn/452392911e0
 const GRSAI_NANO_MODELS = new Set([
+  'nano-banana-3',
   'nano-banana', 'nano-banana-fast', 'nano-banana-2', 'nano-banana-2.1', 'nano-banana-2-lite', 'nano-banana-2-cl',
   'nano-banana-2-2k-cl', 'nano-banana-2-4k-cl', 'nano-banana-pro',
   'nano-banana-pro-vt', 'nano-banana-pro-cl', 'nano-banana-pro-vip', 'nano-banana-pro-4k-vip',
 ]);
 const GRSAI_GPT_MODELS = new Set([
   'gpt-image-2', 'gpt-image-2-vip', 'gpt-image-2.5', 'gpt-image-2.6',
-  'gpt-image-2.5-flare', 'gpt-image-2.5-sunburst',
+  'gpt-image-2.5-flare', 'gpt-image-2.5-sunburst', 'gpt-image-2.6-flare', 'gpt-image-2.6-sunburst',
 ]);
 
 const GRSAI_NANO_RATIOS = new Set(['auto', '1:1', '16:9', '9:16', '4:3', '3:4', '3:2', '2:3', '5:4', '4:5', '21:9']);
@@ -44,8 +49,22 @@ export function resolveBuiltInImageRequestContract(
   aspectRatio: string,
   imageQuality?: string,
   imageBackground?: string,
+  configured?: { profile?: ModelExecutionProfile; referenceMode?: ImageReferenceRequestMode; imageOutputFormat?: ImageOutputFormat },
 ): BuiltInImageRequestContract | undefined {
   if (definition?.id === 'cccapi') {
+    if (modelId === 'gpt-image-2.6-flare' || modelId === 'gpt-image-2.6-sunburst') {
+      const profile = configured?.profile;
+      const usesDefaultProfile = !profile || (profile.protocol === undefined && profile.plugin === undefined
+        && (profile.preset === 'openai-image' || profile.preset === 'openai-gpt-image'));
+      return usesDefaultProfile && configured?.referenceMode === undefined
+        ? {
+            kind: 'standard',
+            imageReferenceRequestMode: 'edits-multipart',
+            useConfiguredCapabilities: true,
+            maxImageReferences: 16,
+          }
+        : undefined;
+    }
     const model = definition.models?.find((item) => item.id === modelId);
     return model?.category === 'image' && model.imageReferenceRequestMode === 'edits-multipart'
       ? { kind: 'standard', imageReferenceRequestMode: 'edits-multipart' }
@@ -62,6 +81,7 @@ export function resolveBuiltInImageRequestContract(
     throw new Error(`GRSAI ${modelId} 当前仅确认 1:1 比例，请在参数中选择 1:1`);
   }
   const background = resolveConfiguredImageBackground(capability, imageBackground);
+  const { imageOutputFormat } = resolveConfiguredImageOutput(capability, { imageOutputFormat: configured?.imageOutputFormat });
   const normalizedSize = capability && !capability.resolutions?.includes(requestedSize)
     ? capability.defaultResolution! : requestedSize;
   let dimensions = mapImageDimensions(normalizedSize, aspectRatio);
@@ -77,7 +97,7 @@ export function resolveBuiltInImageRequestContract(
     const size = pixels ? `${pixels[0]}x${pixels[1]}` : undefined;
     if (aspectRatio !== 'auto' && !size) throw new Error(`GRSAI ${modelId} 不支持比例 ${aspectRatio}`);
     if (size) dimensions = dimensionsFromSize(size);
-    // 基础款只支持 1K，直接提交比例；VIP/2.5 增强款要求精确像素。
+    // VIP 和 Flare/Sunburst 增强款使用精确像素。
     sizeFields = { aspectRatio: isBase || aspectRatio === 'auto' ? aspectRatio : size!,
       quality: resolveConfiguredImageQuality(capability, imageQuality) ?? (isBase ? 'auto' : 'medium') };
   }
@@ -92,7 +112,8 @@ export function resolveBuiltInImageRequestContract(
       submit: {
         method: 'POST', path: '/api/generate', bodyEncoding: 'json',
         body: { model: '{{model}}', prompt: '{{prompt}}', images: '{{imageUrls}}',
-          ...sizeFields, ...(background ? { background } : {}), replyType: 'json' },
+          ...sizeFields, ...(background ? { background } : {}),
+          ...(imageOutputFormat ? { outputFormat: imageOutputFormat } : {}), replyType: 'json' },
       },
       response: { type: 'json', result: { urlPath: 'results.*.url' }, errorPath: 'error' },
     },

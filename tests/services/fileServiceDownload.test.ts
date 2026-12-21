@@ -2,10 +2,12 @@
  * fileServiceDownload — 回归测试：fetchImageForCrop。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { APIMART_BASE_URL, CCCAPI_BASE_URL } from '../../src/constants/api';
 
 const mocks = vi.hoisted(() => ({
   appDataDir: vi.fn(async () => '/project/app'),
   ensureProjectDataDir: vi.fn(),
+  readNativeProject: vi.fn(),
   exists: vi.fn(async (_path: string) => false),
   invoke: vi.fn(),
   isTauriEnv: vi.fn(() => true),
@@ -42,8 +44,12 @@ vi.mock('@tauri-apps/api/core', () => ({
   invoke: mocks.invoke,
 }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }));
+vi.mock('../../src/services/indexedDb/nativeProjectRepository', async (original) => ({
+  ...await original<typeof import('../../src/services/indexedDb/nativeProjectRepository')>(),
+  readNativeProject: mocks.readNativeProject,
+}));
 vi.mock('@tauri-apps/api/path', () => ({ appDataDir: mocks.appDataDir, localDataDir: vi.fn() }));
-vi.mock('../../src/services/comfyImageSource', () => ({ shouldLoadNativeComfyImage: mocks.shouldLoadNativeComfyImage }));
+vi.mock('../../src/services/comfyWorkflow/comfyImageSource', () => ({ shouldLoadNativeComfyImage: mocks.shouldLoadNativeComfyImage }));
 vi.mock('../../src/services/ai/mediaDownloadAccess', () => ({ resolveMediaDownloadRequest: mocks.resolveMediaDownloadRequest,
   requiresImageContainerValidation: mocks.requiresImageContainerValidation }));
 vi.mock('../../src/services/indexedDb/mediaRelocations', async (importOriginal) => ({
@@ -55,11 +61,12 @@ vi.mock('../../src/services/fs/core', () => ({
   arrayBufferToBase64: vi.fn(),
   buildNodeFileName: (label: string, ext: string) => `${label}${ext}`,
   ensureProjectDataDir: mocks.ensureProjectDataDir,
+  getNativeProjectOwner: (id: string) => id === 'native-test' ? 'native-owner' : undefined,
   getAssetUrlFromPath: async (path: string) => `asset://${path}`,
   getConvertFileSrc: () => (path: string) => `asset://${path}`,
   getFileCategory: vi.fn(),
   getMimeType: vi.fn(),
-  getProjectDataDir: vi.fn(),
+  getProjectDataDir: async () => '/project/data',
   isTauriEnv: () => mocks.isTauriEnv(),
   joinPath: (...parts: string[]) => parts.join('/'),
   notifyProjectDiskChanged: mocks.notifyProjectDiskChanged,
@@ -256,6 +263,73 @@ describe('downloadUrlAndSave', () => {
     },
   );
 
+  it('does not create a Library copy for an original already in a native project group', async () => {
+    const path = '/project/data/第一集/场景.png';
+    mocks.invoke.mockResolvedValue({ path, totalBytes: 3 });
+    const saved = await copyFileToProjectData(path, 'native-test', {
+      reuseExistingProjectFile: true, deduplicateByContent: true, projectSubdirectory: 'Library',
+    });
+    expect(saved?.filePath).toBe(path);
+    expect(saved?.reused).toBe(true);
+    expect(mocks.resolveUniqueDestPath).not.toHaveBeenCalled();
+    expect(mocks.invoke).toHaveBeenCalledWith('copy_file_streamed',
+      expect.objectContaining({ sourcePath: path, destinationPath: path, reuseRoot: '/project/data' }));
+  });
+
+  it('reuses an explicitly bound imported subroot and rejects an unbound one', async () => {
+    const rootRef = 'r2-11111111-1111-4111-8111-111111111111';
+    const root = '/project/data/roots/' + rootRef;
+    const source = root + '/imports/episode/clip.mp4';
+    const project = { id: 'native-owner', storageRootRef: 'primary', storageBindings: [{ rootRef }] };
+    mocks.readNativeProject.mockResolvedValue({ project });
+    mocks.invoke.mockImplementation(async (cmd) => cmd === 'resolve_native_project_media_subroot' ? root : { path: source });
+    const copy = () => copyFileToProjectData(source, 'native-test', { reuseExistingProjectFile: true });
+    await expect(copy()).resolves.toMatchObject({ filePath: source, reused: true });
+    expect(mocks.invoke).toHaveBeenCalledWith('copy_file_streamed', expect.objectContaining({ reuseRoot: root }));
+    mocks.readNativeProject.mockResolvedValue({ project: { ...project, storageBindings: [] } });
+    await expect(copy()).rejects.toThrow();
+    expect(mocks.resolveUniqueDestPath).not.toHaveBeenCalled();
+  });
+
+  it('serializes same-byte imports under different names with one verified publication', async () => {
+    const nonce = process.env.ORIGINAL_PROBE || crypto.randomUUID();
+    const first = nonce + '.mp4';
+    const digest = 'd'.repeat(64);
+    let file: string | null = null;
+    const published: string[] = [];
+    mocks.invoke.mockImplementation(async (_cmd, args) => {
+      if (typeof args.sourcePath === 'object') return { relative: file, bytes: 9, sha256: digest };
+      published.push(args.destinationPath);
+      file = args.destinationPath.split('/').pop();
+      return { path: args.destinationPath, totalBytes: 9 };
+    });
+    const results = await Promise.all([first, '另一个名字.mp4'].map(name => copyFileToProjectData('/external/' + name,
+      'native-test', { reuseExistingProjectFile: true, deduplicateByContent: true })));
+    expect(published).toEqual(['/project/data/' + first]);
+    expect(mocks.invoke).toHaveBeenCalledWith('copy_file_streamed',
+      expect.objectContaining({ expectedContent: { bytes: 9, sha256: digest } }));
+    expect(results[1]?.filePath).toBe(results[0]?.filePath);
+    expect(results[1]?.reused).toBe(true);
+    if (process.env.ORIGINAL_PROBE) console.log('imported once', results[1]?.fileName);
+  });
+
+  it('rejects an unsafe lookup result instead of adopting it or silently writing a second file', async () => {
+    mocks.invoke.mockResolvedValue({ relative: '../escape.png', bytes: 3, sha256: 'a'.repeat(64) });
+    await expect(copyFileToProjectData('/external/a.png', 'native-test', { deduplicateByContent: true }))
+      .rejects.toThrow('无法核验');
+    expect(mocks.resolveUniqueDestPath).not.toHaveBeenCalled();
+  });
+
+  it('reuses renamed originals for inline and binary imports without writing them twice', async () => {
+    mocks.invoke.mockImplementation(async (_cmd, args) => ({ ...args.sourcePath.lookup, relative: 'Library/原始.png' }));
+    const saved = await Promise.all([
+      saveDataUrlToProjectData('data:image/png;base64,AQID', 'native-test', 'copy.png', { deduplicateByContent: true }),
+      saveBinaryToProjectData(Uint8Array.of(1, 2, 3), 'native-test', 'paste.png', { deduplicateByContent: true }),
+    ]);
+    expect(saved.map(row => row?.filePath)).toEqual(['/project/data/Library/原始.png', '/project/data/Library/原始.png']);
+    expect(mocks.writeFile).not.toHaveBeenCalled();
+  });
+
   it('keeps ordinary node copies independent even when their source is in the project', async () => {
     mocks.resolveUniqueDestPath.mockResolvedValueOnce('/project/data/图片_1.png');
     mocks.invoke.mockResolvedValue({ path: '/project/data/图片_1.png', totalBytes: 3 });
@@ -399,13 +473,121 @@ describe('downloadUrlAndSave', () => {
     expect(mocks.remove).not.toHaveBeenCalled();
   });
 
-  it('keeps other providers AVIF downloads on the existing path without new image validation', async () => {
+  it.each([
+    ['apimart', new URL(APIMART_BASE_URL).origin],
+    ['ccc-photo-fixture', new URL(CCCAPI_BASE_URL).origin],
+  ])('rejects a non-image response for a named generated image on %s', async (providerConfigId, origin) => {
+    const existingPath = '/project/data/原件.png';
+    const files = mockMediaDisk({ [existingPath]: new Uint8Array([7]) });
+    const access = { providerConfigId, origin, auth: { type: 'bearer' as const } };
+    const url = 'https://synthetic-cdn.example/result';
+    mocks.invoke.mockImplementation(async (command: string, args: Record<string, string>) => {
+      expect(command).toBe('download_file_streamed');
+      expect(args).toMatchObject({ url, expectedMediaKind: 'image' });
+      // Native verifier rejects the HTTP 200 error page before publishing.
+      throw new Error('下载结果不是受支持的图片或超出尺寸限制');
+    });
+    await expect(downloadUrlAndSave(url, 'project', 'ai-image', '原件', {
+      mediaDownloadAccess: access, namedRootImage: true, throwOnError: true,
+    })).rejects.toThrow('下载结果不是受支持的图片');
+    expect([...files]).toEqual([[existingPath, new Uint8Array([7])]]);
+    expect(mocks.remove).not.toHaveBeenCalled();
+    expect(mocks.notifyProjectDiskChanged).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('keeps AVIF downloads on the existing path without new image validation (named root: %s)', async (namedRootImage) => {
     const url = 'https://provider.example/result.avif', access = { providerConfigId: 'other-image', origin: 'https://provider.example' };
     mocks.invoke.mockResolvedValue({ path: '/project/data/原件.avif', totalBytes: 20, contentType: 'image/avif' });
-    await expect(downloadUrlAndSave(url, 'project', 'ai-image', '原件', { mediaDownloadAccess: access }))
+    await expect(downloadUrlAndSave(url, 'project', 'ai-image', '原件', { mediaDownloadAccess: access, namedRootImage }))
       .resolves.toEqual({ filePath: '/project/data/原件.avif', assetUrl: 'asset:///project/data/原件.avif' });
     expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith('download_file_streamed', expect.not.objectContaining({ expectedMediaKind: expect.anything() }));
     expect(mocks.remove).not.toHaveBeenCalled();
+  });
+
+  it.each(['webp', 'avif'])('keeps only a named root image with the MIME extension (%s)', async (extension) => {
+    const bytes = new Uint8Array([1, 2, 3]);
+    const files = mockMediaDisk();
+    const url = 'https://provider.example/result';
+    mocks.invoke.mockImplementation(async (command: string, args: Record<string, string>) => {
+      if (command === 'download_file_streamed') {
+        expect(args.expectedMediaKind).toBeUndefined();
+        files.set(args.destinationPath, bytes);
+        return { path: args.destinationPath, totalBytes: bytes.length, contentType: `image/${extension}` };
+      }
+      if (command === 'copy_file_streamed') {
+        expect(args.sourcePath).toBe('/project/data/傻狍子.png');
+        files.set(args.destinationPath, files.get(args.sourcePath)!);
+        return { path: args.destinationPath, totalBytes: bytes.length, contentType: null };
+      }
+      throw new Error(`unexpected command ${command}`);
+    });
+    const media = await downloadUrlAndSave(url, 'project', 'ai-image', '傻狍子', { namedRootImage: true, throwOnError: true });
+    expect(media?.filePath).toBe(`/project/data/傻狍子.${extension}`);
+    expect([...files]).toEqual([[`/project/data/傻狍子.${extension}`, bytes]]);
+  });
+
+  it('resumes a named candidate after publication but before receipt, without adopting a replacement', async () => {
+    const files = mockMediaDisk();
+    const nonce = process.env.ORIGINAL_PROBE || crypto.randomUUID();
+    const label = '中断-' + nonce;
+    const dest = '/project/data/' + label + '.webp';
+    const bytes = new TextEncoder().encode(nonce);
+    const digest = 'd'.repeat(64);
+    let downloads = 0;
+    let interrupt = true;
+    let replaceOnPublish = false;
+    mocks.lstat.mockImplementation(async (path: string) => {
+      if (/\/native-generation-[^/]+$/.test(path)) return { isDirectory: true };
+      if (!files.has(path)) throw new Error('missing');
+      return { isFile: true, size: files.get(path)!.length };
+    });
+    mocks.invoke.mockImplementation(async (command, args) => {
+      if (command === 'inspect_project_archive_assets') {
+        const path = args.selectedPaths[0];
+        const data = files.get(args.assetsDir + '/' + path);
+        return data ? [{ path, bytes: data.length, sha256: data === bytes ? digest : 'f'.repeat(64) }] : [];
+      }
+      if (command === 'download_file_streamed') downloads++;
+      else if (command !== 'copy_file_streamed') throw new Error('unexpected command ' + command);
+      if (files.has(args.destinationPath)) throw new Error('exclusive');
+      files.set(args.destinationPath, command === 'download_file_streamed' ? bytes : files.get(args.sourcePath)!);
+      if (replaceOnPublish && args.destinationPath.startsWith('/project/data/')) {
+        files.set(args.destinationPath, new Uint8Array(bytes.length));
+      }
+      return { path: args.destinationPath, totalBytes: bytes.length, contentType: 'image/webp' };
+    });
+    const { persistNativeMediaResult } = await import('../../src/services/ai/nativeMedia/nativeMediaResultPersistence');
+    const record = { ownerProjectId: 'owner', operationId: crypto.randomUUID(), resultRootRef: 'fixture-root' };
+    const save = (taskId = 'first') => persistNativeMediaResult('https://fixture.example/original.png', 'native-test', {
+      category: 'image', label, missingFileMessage: 'missing', namedRootImage: true, candidate: { record, taskId, ordinal: 0 },
+      assertCurrent: () => { if (interrupt && files.has(dest)) throw new Error('lease lost'); },
+    });
+    await expect(save()).rejects.toThrow();
+    interrupt = false;
+    expect([...files.keys()]).toEqual([dest]);
+    await expect(save()).resolves.toMatchObject({ relativePath: label + '.webp', sha256: digest });
+    expect(downloads).toBe(1);
+    expect([...files.keys()]).toEqual([dest]);
+    if (process.env.ORIGINAL_PROBE) console.log('named recovery', new TextDecoder().decode(files.get(dest)));
+    files.set(dest, new Uint8Array(bytes.length));
+    await expect(save()).rejects.toThrow();
+    expect(downloads).toBe(1);
+    expect([...files.keys()]).toEqual([dest]);
+    await expect(save('second')).resolves.toMatchObject({ relativePath: label + '_1.webp' });
+    expect(downloads).toBe(2);
+    replaceOnPublish = true;
+    await expect(save('third')).rejects.toThrow('未绑定到原任务');
+    expect(downloads).toBe(3);
+  });
+
+  it('preserves the local source image extension when saving under the node name', async () => {
+    const path = '/project/data/傻狍子.webp';
+    mocks.invoke.mockResolvedValue({ path, totalBytes: 24, contentType: null });
+    await expect(downloadUrlAndSave('file:///source/result.webp', 'project', 'ai-image', '傻狍子', { namedRootImage: true }))
+      .resolves.toMatchObject({ filePath: path });
+    expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith('copy_file_streamed', expect.objectContaining({
+      sourcePath: '/source/result.webp', destinationPath: path,
+    }));
   });
 
   it('requires native video validation when downloading a Windows ComfyUI result to a Mac project', async () => {
@@ -431,6 +613,24 @@ describe('downloadUrlAndSave', () => {
       url, downloadAccess, expectedMediaKind: 'video',
     }));
     expect(JSON.stringify(access)).not.toContain('current-fixture');
+  });
+
+  it.each([
+    ['relayon-fixture', 'https://api.relayonapi.com'],
+    ['ccc-video-fixture', 'https://cccapi.cn'],
+  ])('streams protected video over 64 MiB and keeps a local source for %s', async (providerConfigId, origin) => {
+    const access = { providerConfigId, origin, auth: { type: 'bearer' as const } };
+    const url = `${access.origin}/v1/videos/original-task/content`;
+    const downloadAccess = { origin: access.origin, headers: { Authorization: 'Bearer native-fixture-only' } };
+    const filePath = '/project/data/成片.mp4';
+    mocks.resolveMediaDownloadRequest.mockResolvedValue({ url, downloadAccess });
+    mocks.invoke.mockResolvedValue({ path: filePath, totalBytes: 64 * 1024 * 1024 + 1, contentType: 'video/mp4' });
+    await expect(persistMediaUrlToProjectData(url, 'project-1', 'ai-video', '成片', {
+      mediaDownloadAccess: access, namedRootVideo: true,
+    })).resolves.toMatchObject({ filePath, mediaUrl: `asset://${filePath}`, sourceUrl: `asset://${filePath}` });
+    expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith('download_file_streamed', expect.objectContaining({
+      url, downloadAccess, destinationPath: filePath, expectedMediaKind: 'video',
+    }));
   });
 
   it('retains public CDN downloads without adding access headers and never resolves access for local copies', async () => {
@@ -705,6 +905,50 @@ describe('persistMediaUrlToProjectData', () => {
     ));
   });
 
+  it.each(['ok', 'HTTP 404', '磁盘空间不足', 'cancel', 'stale'] as const)(
+    'uses ToAPIs same-item alternate only after a real remote failure (%s)', async (outcome) => {
+      const { withVideoDownloadAlternates } = await import('../../src/services/ai/modelProtocolPoll');
+      const url = 'https://toapis.com/generated/primary.mp4';
+      const alternate = 'https://files.toapis.com/alternate.mp4?signature=fixture';
+      const access = { providerConfigId: 'toapis-fixture', origin: 'https://toapis.com', auth: { type: 'bearer' as const } };
+      const authorized = withVideoDownloadAlternates(access, [{ primary: url, alternate }]);
+      const downloadAccess = { origin: access.origin, headers: { Authorization: 'Bearer fixture' } };
+      const filePath = '/project/data/成片.mp4';
+      const result = { path: filePath, totalBytes: 1024, contentType: 'video/mp4' };
+      const controller = new AbortController();
+      let stale = false;
+      mocks.resolveMediaDownloadRequest.mockResolvedValue({ url, downloadAccess });
+      mocks.invoke.mockResolvedValue(undefined);
+      if (outcome === 'ok') mocks.invoke.mockResolvedValueOnce(result);
+      else if (outcome === 'cancel') mocks.invoke.mockImplementationOnce(async () => {
+        controller.abort();
+        throw new Error('HTTP 404');
+      });
+      else if (outcome === 'stale') mocks.invoke.mockImplementationOnce(async () => {
+        stale = true;
+        throw new Error('HTTP 404');
+      });
+      else mocks.invoke.mockRejectedValueOnce(new Error(outcome)).mockResolvedValueOnce(result);
+
+      const persisted = persistMediaUrlToProjectData(url, 'project-1', 'ai-video', '成片',
+        { mediaDownloadAccess: authorized, signal: controller.signal, namedRootVideo: true, assertCurrent: () => {
+          if (stale) throw new Error('stale canvas');
+        } });
+      if (outcome === 'ok') await expect(persisted).resolves.toMatchObject({ sourceUrl: url });
+      else if (outcome === 'HTTP 404') await expect(persisted).resolves.toMatchObject({ sourceUrl: `asset://${filePath}` });
+      else await expect(persisted).rejects.toBeDefined();
+
+      expect(JSON.stringify(authorized)).toBe(JSON.stringify(access));
+      const downloads = mocks.invoke.mock.calls.filter(([command]) => command === 'download_file_streamed');
+      expect(downloads[0]?.[1]).toMatchObject({ url, downloadAccess, expectedMediaKind: 'video' });
+      expect(downloads).toHaveLength(outcome === 'HTTP 404' ? 2 : 1);
+      if (outcome === 'HTTP 404') {
+        expect(downloads[1][1]).toMatchObject({ url: alternate, expectedMediaKind: 'video' });
+        expect(downloads[1][1]).not.toHaveProperty('downloadAccess');
+      }
+    },
+  );
+
   it('keeps the source url when there is no project directory to write into', async () => {
     mocks.isTauriEnv.mockReturnValue(false);
 
@@ -743,6 +987,7 @@ describe('persistMediaUrlToProjectData', () => {
   });
 
   it.each([
+    ['directory', '自定义存储目录响应超时，请检查连接', '保存目录响应超时，请检查硬盘连接后重试'],
     ['directory', 'forbidden path: C:/private/user/project', '应用拒绝访问项目文件，请在设置中重新选择文件保存目录'],
     ['write', new Error('Access is denied. (os error 5): C:/private/user/image.png'), '系统拒绝写入项目目录，请检查目录的写入权限'],
     ['scan', 'forbidden path: C:/private/user/image.png', '应用拒绝访问项目文件，请在设置中重新选择文件保存目录'],
@@ -777,6 +1022,19 @@ describe('persistMediaUrlToProjectData', () => {
 
   it.each([
     { failure: '下载请求失败: HTTP 401 Unauthorized https://private.example/media?key=private-token', kind: 'http', status: 401 },
+    { failure: '自定义存储目录响应超时，请检查连接', kind: 'storage_timeout' },
+    { failure: new Error('存储目录响应超时，请检查连接或挂载状态'), kind: 'storage_timeout' },
+    { failure: '自定义存储目录不可用，请检查挂载状态或访问权限', kind: 'storage_unavailable' },
+    { failure: '目录连续无响应，已暂停探测，请在 30 秒后重试', kind: 'storage_paused' },
+    { failure: '存储探测繁忙，请稍后重试', kind: 'storage_busy' },
+    { failure: '原项目媒体目录不可用', kind: 'storage_unavailable' },
+    { failure: '创建临时文件失败（禁止覆盖）: No such file or directory', kind: 'missing_file' },
+    { failure: '读取传输数据失败: 媒体下载等待超时，请继续取回原结果', kind: 'timeout' },
+    { failure: '写入目标文件失败: operation timed out', kind: 'storage_timeout' },
+    { failure: '写入目标文件失败: C:/private/image.png', kind: 'storage_write' },
+    { failure: '同步目标文件失败: private-token', kind: 'storage_write' },
+    { failure: '写入目标文件失败: Access is denied (os error 5)', kind: 'permission' },
+    { failure: '写入目标文件失败: no space left on device', kind: 'disk_space' },
     { failure: '媒体下载响应超时，请继续取回原结果', kind: 'timeout' },
     { failure: new Error('connection timed out https://private.example/private-token'), kind: 'timeout' },
     { failure: '媒体下载连接失败，请检查网络后继续取回原结果', kind: 'network' },

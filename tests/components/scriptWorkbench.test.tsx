@@ -1,7 +1,8 @@
 import type { ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
-import { ScriptWorkbenchView } from '../../src/components/ScriptWorkbench';
+import ScriptWorkbenchView from '../../src/components/workbench/ScriptWorkbenchView';
+import { emptyDramaAssetLibrary } from '../../src/types/dramaAssets';
 import type { ScriptWorkbenchSnapshot } from '../../src/types/scriptWorkbench';
 import { analyzeEpisodeScript } from '../../src/services/seriesCreativeService';
 import { createDefaultTeamProfile } from '../../src/services/chat/teams/teamProfileService';
@@ -61,6 +62,20 @@ function shotlistButton(html: string): string | undefined {
 }
 
 describe('剧本工作台共享视图', () => {
+  it.each([
+    ['linked', '已关联 NovelWriter'],
+    ['syncing', '正在与 NovelWriter 同步'],
+  ] as const)('从主窗口快照显示 NovelWriter 状态 %s', (novelWriterLinkState, label) => {
+    const html = renderToStaticMarkup(<ScriptWorkbenchView snapshot={{ ...snapshot(), novelWriterLinkState }}
+      dispatch={vi.fn(async () => undefined)} />);
+    expect(html).toMatch(new RegExp(`role="status"[^>]*>${label}`));
+  });
+
+  it('未关联作品的工作台不显示 NovelWriter 标记', () => {
+    const html = renderToStaticMarkup(<ScriptWorkbenchView snapshot={snapshot()} dispatch={vi.fn(async () => undefined)} />);
+    expect(html).not.toContain('NovelWriter');
+  });
+
   it('整页用返回和画布导航替代关闭入口，不直接关闭或丢弃未保存正文', () => {
     const state = { ...snapshot(), isDirty: true,
       draft: { ...snapshot().draft, outline: '尚未保存的大纲草稿' } };
@@ -91,6 +106,29 @@ describe('剧本工作台共享视图', () => {
       expect(onSwitchToCanvas).toHaveBeenCalledOnce();
       expect(dispatch).not.toHaveBeenCalled();
       expect(state.draft.outline).toBe('尚未保存的大纲草稿');
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('画布入口的左上角只切回画布，右侧切换入口仍可用', () => {
+    const state = { ...snapshot(), isDirty: true };
+    const dispatch = vi.fn(async () => undefined);
+    const onSwitchToCanvas = vi.fn();
+    vi.stubGlobal('document', { getElementById: () => ({}) });
+    try {
+      renderToStaticMarkup(<ScriptWorkbenchView presentation="page" snapshot={state}
+        dispatch={dispatch} onSwitchToCanvas={onSwitchToCanvas} />);
+      const buttons = pageElements(pageDriver.tree).filter((element) => element.type === 'button');
+      const back = buttons.find((element) => element.props['aria-label'] === '返回画布');
+      expect(back).toBeDefined();
+      expect(back!.props.title).toBe('返回画布');
+      expect(elementText(back!.props.children)).toBe('返回画布');
+      expect(buttons.some((button) => button.props['aria-label'] === '返回启动页')).toBe(false);
+      (back!.props.onClick as () => void)();
+      expect(onSwitchToCanvas).toHaveBeenCalledOnce();
+      const toggle = buttons.find((button) => elementText(button.props.children) === '切换到画布');
+      (toggle!.props.onClick as () => void)();
+      expect(onSwitchToCanvas).toHaveBeenCalledTimes(2);
+      expect(dispatch).not.toHaveBeenCalled();
     } finally { vi.unstubAllGlobals(); }
   });
 
@@ -203,6 +241,22 @@ describe('剧本工作台共享视图', () => {
     expect(state.currentEpisode?.id).toBe('episode-b');
     expect(dispatch).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ['characters', '本集还没有角色清单'],
+    ['scenes', '本集还没有场景清单'],
+    ['props', '本集还没有道具清单'],
+  ] as const)('%s 页签按快照显示对应的本集清单', (activeTab, emptyLabel) => {
+    const state = snapshot();
+    const dispatch = vi.fn(async () => undefined);
+    const assetPanel = { episode: state.currentEpisode, ready: true, nodes: [],
+      library: emptyDramaAssetLibrary(), globalCharacters: [], globalProps: [] };
+    const html = renderToStaticMarkup(<ScriptWorkbenchView standalone
+      snapshot={{ ...state, activeTab, assetPanel }} dispatch={dispatch} />);
+    expect(html).toContain(emptyLabel);
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
   it('协作配置统一由顶部弹窗入口打开，初始渲染不展开组合包或改变执行方式', () => {
     const state = { ...snapshot(), creationProfiles: [{ id: 'writing', version: '1.0.0', name: '创作组合包示例' }] };
     const dispatch = vi.fn(async () => undefined);

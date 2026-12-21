@@ -21,7 +21,7 @@ import {
   getGeneralModelGroups,
   getMediaModelOptions,
   type MediaModelOption,
-} from '../../components/nodes/shared/defaultModels';
+} from '../ai/modelCatalog';
 import {
   cancelScheduledAgentExecution,
 } from './agentScheduler';
@@ -115,6 +115,7 @@ interface DetachedSnapshotSource {
   conversations: ChatConversation[];
   activeConversationId: string | null;
   messages: ChatMessage[];
+  chatHistoryPage: AppState['chatHistoryPage'];
   agentTasks: AgentTask[];
   currentProjectId: string | null;
   projectLoadStatus: AppState['projectLoadStatus'];
@@ -129,6 +130,7 @@ interface DetachedSnapshotSource {
   dramaAssets: AppState['dramaAssets'];
   userSkills: AppState['userSkills'];
   agentPackageSkills: AppState['agentPackageSkills'];
+  agentPackages: AppState['agentPackages'];
   chatComposerLiveDraft: string;
   chatComposerDrafts: AppState['chatComposerDrafts'];
   chatImageDrafts: AppState['chatImageDrafts'];
@@ -299,17 +301,58 @@ export function buildChatModelCatalog(state: Pick<AppState, 'config' | 'workflow
 }
 
 const messageImageFileNames = new WeakMap<ChatMessage, string[]>();
-let cachedImageMessages: ChatMessage[] | undefined;
-let cachedImageConversation: string | null | undefined;
-let cachedConversationImages: string[] = [];
+const imageLists = new WeakMap<ChatMessage[], { conversationId: string | null; names: string[] }>();
 let cachedImageDraft = '';
 let cachedDraftImages: string[] = [];
 let cachedConversations: ChatConversation[] | undefined;
 let cachedConversationScopeKey: string | undefined;
 let cachedScopedConversations: ChatConversation[] = [];
+let cachedSkillPicker: (Pick<AppState, 'userSkills' | 'agentPackageSkills' | 'agentPackages'> & {
+  options: ChatStateSnapshot['skillOptions'];
+}) | undefined;
+
+function detachedSkillOptions({ userSkills, agentPackageSkills }: AppState) {
+  // 包的安装状态可能先于技能目录刷新，停用后就要从选项里移除。
+  const { agentPackages } = useAppStore.getState();
+  if (cachedSkillPicker
+    && cachedSkillPicker.userSkills === userSkills
+    && cachedSkillPicker.agentPackageSkills === agentPackageSkills
+    && cachedSkillPicker.agentPackages === agentPackages) {
+    return cachedSkillPicker.options;
+  }
+  const options = projectSkillPickerOptions(userSkills, agentPackageSkills);
+  cachedSkillPicker = { userSkills, agentPackageSkills, agentPackages, options };
+  return options;
+}
+
+type TeamDisplayInputs = Pick<AppState['config'], 'agentTeamProfile' | 'creationProfiles'>
+  & Pick<ChatConversation, 'creationProfile' | 'teamProfileOverride'>;
+let cachedTeamDisplay: (TeamDisplayInputs & { value: ChatStateSnapshot['agentTeamProfile'] }) | undefined;
+
+function detachedTeamProfile(config: AppState['config'], conversation?: ChatConversation) {
+  const { agentTeamProfile, creationProfiles } = config;
+  const creationProfile = conversation?.creationProfile;
+  const teamProfileOverride = conversation?.teamProfileOverride;
+  if (cachedTeamDisplay
+    && cachedTeamDisplay.agentTeamProfile === agentTeamProfile
+    && cachedTeamDisplay.creationProfiles === creationProfiles
+    && cachedTeamDisplay.creationProfile === creationProfile
+    && cachedTeamDisplay.teamProfileOverride === teamProfileOverride) {
+    return cachedTeamDisplay.value;
+  }
+
+  let value = agentTeamProfile ? normalizeTeamProfile(agentTeamProfile) : undefined;
+  if (creationProfile || teamProfileOverride) {
+    try { value = resolveCreationTeamProfile(creationProfile, teamProfileOverride, config); }
+    catch { /* 失效组合包由任务启动预检拒绝；展示仍保留可用配置。 */ }
+  }
+  cachedTeamDisplay = { agentTeamProfile, creationProfiles, creationProfile, teamProfileOverride, value };
+  return value;
+}
 
 function conversationImageFileNames(messages: ChatMessage[], conversationId: string | null): string[] {
-  if (messages === cachedImageMessages && conversationId === cachedImageConversation) return cachedConversationImages;
+  const cached = imageLists.get(messages);
+  if (cached?.conversationId === conversationId) return cached.names;
   const names: string[] = [];
   for (const message of messages) {
     if (message.conversationId !== conversationId) continue;
@@ -320,9 +363,7 @@ function conversationImageFileNames(messages: ChatMessage[], conversationId: str
     }
     names.push(...files);
   }
-  cachedImageMessages = messages;
-  cachedImageConversation = conversationId;
-  cachedConversationImages = names;
+  imageLists.set(messages, { conversationId, names });
   return names;
 }
 
@@ -340,11 +381,7 @@ export function buildDetachedChatSnapshot(state: AppState): ChatStateSnapshot {
   const activeConversationId = conversations.some((conversation) => conversation.id === state.activeConversationId)
     ? state.activeConversationId : null;
   const selectedConversation = conversations.find((conversation) => conversation.id === activeConversationId);
-  let effectiveTeamProfile = state.config.agentTeamProfile ? normalizeTeamProfile(state.config.agentTeamProfile) : undefined;
-  if (selectedConversation?.creationProfile || selectedConversation?.teamProfileOverride) {
-    try { effectiveTeamProfile = resolveCreationTeamProfile(selectedConversation.creationProfile, selectedConversation.teamProfileOverride); }
-    catch { /* 失效组合包由任务启动预检拒绝；展示仍保留可用配置。 */ }
-  }
+  const history = state.chatHistoryPage?.conversationId === activeConversationId ? state.chatHistoryPage : null;
   const composerDraft = activeConversationId ? state.chatComposerDrafts[activeConversationId] ?? ''
     : state.activeConversationId ? '' : state.chatComposerLiveDraft;
   const imageDrafts = activeConversationId ? state.chatImageDrafts[activeConversationId] ?? [] : [];
@@ -355,6 +392,7 @@ export function buildDetachedChatSnapshot(state: AppState): ChatStateSnapshot {
   const imageFileNames = [...new Set([
     ...imageDrafts.map((image) => image.fileName),
     ...conversationImageFileNames(state.messages, activeConversationId),
+    ...(history ? conversationImageFileNames(history.messages, activeConversationId) : []),
     ...cachedDraftImages,
   ])];
   void prepareChatImagePreviews(chatScopeId, imageFileNames);
@@ -365,6 +403,7 @@ export function buildDetachedChatSnapshot(state: AppState): ChatStateSnapshot {
     conversations,
     activeConversationId,
     messages: state.messages,
+    ...(history ? { olderMessages: history.messages, historyRemaining: history.remaining, historyLoading: history.loading } : {}),
     agentTasks: projectChatAgentTasks(state.agentTasks),
     agentTaskFocus: state.agentTaskFocus,
     projectId: state.currentProjectId,
@@ -376,8 +415,8 @@ export function buildDetachedChatSnapshot(state: AppState): ChatStateSnapshot {
       modelProject?.settings,
       state.config.assistantModelId,
     )[0],
-    agentTeamProfile: effectiveTeamProfile,
-    creationProfiles: creationProfileOptions(),
+    agentTeamProfile: detachedTeamProfile(state.config, selectedConversation),
+    creationProfiles: creationProfileOptions(state.config),
     externalAgents: readExternalAgentCatalog(),
     assistantImageModelId: state.config.assistantImageModelId,
     assistantVideoModelId: state.config.assistantVideoModelId,
@@ -388,7 +427,7 @@ export function buildDetachedChatSnapshot(state: AppState): ChatStateSnapshot {
     imagePreviewUrls: getChatImagePreviews(chatScopeId, imageFileNames),
     nodes: projectChatNodes(state.nodes),
     dramaAssets: state.dramaAssets,
-    skillOptions: projectSkillPickerOptions(state.userSkills, state.agentPackageSkills),
+    skillOptions: detachedSkillOptions(state),
     mcpClientOptions: getMcpClientOptions(state.config.mcpClientConnections ?? []),
     composerDraft,
     composerDrafts: state.chatComposerDrafts,
@@ -405,6 +444,7 @@ function detachedSnapshotSourceChanged(
     || current.agentTaskFocus !== previous.agentTaskFocus
     || current.conversations !== previous.conversations
     || current.activeConversationId !== previous.activeConversationId
+    || current.chatHistoryPage !== previous.chatHistoryPage
     || current.messages !== previous.messages
     || current.agentTasks !== previous.agentTasks
     || current.currentProjectId !== previous.currentProjectId
@@ -419,6 +459,7 @@ function detachedSnapshotSourceChanged(
     || current.dramaAssets !== previous.dramaAssets
     || current.userSkills !== previous.userSkills
     || current.agentPackageSkills !== previous.agentPackageSkills
+    || current.agentPackages !== previous.agentPackages
     || current.chatComposerLiveDraft !== previous.chatComposerLiveDraft
     || current.chatComposerDrafts !== previous.chatComposerDrafts
     || current.chatImageDrafts !== previous.chatImageDrafts
@@ -669,6 +710,10 @@ export function handleDetachedChatAction(
       void emitChatSendResponse(action.requestId, submitted?.status !== 'ignored', action.windowFrame?.sessionId).catch(() => {});
       break;
     }
+
+    case 'load_older_messages':
+      void store.loadOlderConversationMessages(action.conversationId);
+      break;
 
     case 'switch_conversation':
       store.setActiveConversation(action.conversationId);
@@ -959,7 +1004,7 @@ export function createDetachedChatSyncController(
       let conversation = current;
       if (!conversation) {
         const { getProjectConversations } = await import('../indexedDbService');
-        const groups = await Promise.all([...scope.projectIds].map((projectId) => getProjectConversations(projectId)));
+        const groups = await Promise.all([...scope.projectIds].map((id) => getProjectConversations(id)));
         conversation = groups.flat().find((item) => item.id === draft.conversationId);
       }
       if (!conversation || conversation.deletedAt || !scope.projectIds.has(conversation.projectId)) return false;

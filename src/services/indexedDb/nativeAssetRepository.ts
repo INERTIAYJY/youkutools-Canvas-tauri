@@ -3,10 +3,10 @@ import type { AssetIndexRecord, AssetMetaRecord } from '../indexedDbService';
 import type { AssetImageRecord } from '../../types/assetImage';
 import type { ProjectModelTransferAggregate } from '../../types/projectModelTransfer';
 import { invoke } from '@tauri-apps/api/core';
-import { safeExchangePath } from '../projectExchangeDomain';
+import { safeExchangePath } from '../projectTransfer/projectExchangeDomain';
 import { configValuesEqual } from '../configPatch';
 import { stripVerbatimPrefix } from '../fs/core';
-import { EXCHANGE, ROOTS, REVISIONS, openNativeProjectDatabase, transact, assertNoPendingNativeSharedSync, type NativeProjectOptions } from './nativeProjectRepository';
+import { EXCHANGE, ROOTS, REVISIONS, NATIVE_ASSET_BY_PROJECT, isNativeProjectId, openNativeProjectDatabase, transact, assertNoPendingNativeSharedSync, type NativeProjectOptions } from './nativeProjectRepository';
 
 export interface NativeAssetRecord {
   assetId: string; projectId: string; ownerId: string; rootRef: string; primary: boolean; relativePath: string;
@@ -96,15 +96,49 @@ export async function addNativeAssetsInTransaction(tx: IDBTransaction, records: 
   }
 }
 
-export async function readNativeAssets(options: NativeProjectOptions = {}): Promise<NativeAssetRecord[]> {
+export async function readNativeAssets(options: NativeProjectOptions = {}, ids?: readonly string[]): Promise<NativeAssetRecord[]> {
+  options.signal?.throwIfAborted();
+  if (ids && (!ids.every(isNativeAssetId) || ids.length > 100_000)) throw new Error('新项目素材查询范围无效');
+  if (ids?.length === 0) return [];
   const db = await openNativeProjectDatabase(false, options); if (!db) return [];
   try { return await transact(db, 'readonly', options, async (tx) => {
-    const rows = await get(tx.objectStore(EXCHANGE).getAll(IDBKeyRange.bound('asset:', 'asset:\uffff'))) as unknown[];
-    if (rows.length > 100_000) throw new Error('新项目素材索引过多');
-    const records = rows.map((row) => unwrap(row)!);
+    const store = tx.objectStore(EXCHANGE);
+    const records: NativeAssetRecord[] = [];
+    if (ids) {
+      for (let offset = 0; offset < ids.length; offset += 128) {
+        const batch = ids.slice(offset, offset + 128);
+        const rows = await Promise.all(batch.map((id) => get(store.get(key(id)))));
+        rows.forEach((row, index) => {
+          const record = unwrap(row, batch[index]);
+          if (record) records.push(record);
+        });
+      }
+    } else {
+      const rows = await get(store.getAll(IDBKeyRange.bound('asset:', 'asset:\uffff'), 100_001));
+      if (rows.length > 100_000) throw new Error('新项目素材索引过多');
+      for (const row of rows) records.push(unwrap(row)!);
+    }
     const roots = new Map<string, boolean>();
-    for (const record of records) if (!roots.has(record.projectId)) roots.set(record.projectId, !!await get(tx.objectStore(ROOTS).get(record.projectId)));
+    for (const record of records) if (!roots.has(record.projectId)) roots.set(record.projectId, await get(tx.objectStore(ROOTS).getKey(record.projectId)) !== undefined);
     return records.filter((record) => roots.get(record.projectId));
+  }, [EXCHANGE, ROOTS]); } finally { db.close(); }
+}
+
+export async function readNativeAssetsForProject(projectId: string, options: NativeProjectOptions = {}): Promise<NativeAssetRecord[]> {
+  if (!isNativeProjectId(projectId)) throw new Error('恢复素材作品身份无效');
+  const db = await openNativeProjectDatabase(false, options); if (!db) return [];
+  try { return await transact(db, 'readonly', options, async (tx) => {
+    const [projectKey, rows] = await Promise.all([
+      get(tx.objectStore(ROOTS).getKey(projectId)),
+      get(tx.objectStore(EXCHANGE).index(NATIVE_ASSET_BY_PROJECT).getAll(['native-asset-v1', projectId], 100_001)),
+    ]);
+    if (projectKey !== projectId) return [];
+    if (rows.length > 100_000) throw new Error('新项目素材索引过多');
+    return rows.map((row) => {
+      const record = unwrap(row);
+      if (record?.projectId !== projectId) throw new Error('恢复素材索引作品归属不一致');
+      return record;
+    });
   }, [EXCHANGE, ROOTS]); } finally { db.close(); }
 }
 

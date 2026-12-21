@@ -20,8 +20,7 @@ import CanvasZoomRangeSettings from './settings/CanvasZoomRangeSettings';
 import ComfyUISettings from './settings/ComfyUISettings';
 import SeedlingSettings from './settings/SeedlingSettings';
 import FileAppSettings from './settings/FileAppSettings';
-import PluginSettings from './settings/PluginSettings';
-import AppearanceSettings from './settings/AppearanceSettings';
+import LazyLoadBoundary from './shared/LazyLoadBoundary';
 import type {
   InteractionMode,
   NodeToolbarMode,
@@ -36,6 +35,8 @@ import { applyMainWindowWorkArea } from '../services/mainWindowBoundsService';
 
 const SharedAssetStorageSettings = lazy(() => import('./settings/SharedAssetStorageSettings'));
 const ExternalAgentSettings = lazy(() => import('./settings/ExternalAgentSettings'));
+const PluginSettings = lazy(() => import('./settings/PluginSettings'));
+const AppearanceSettings = lazy(() => import('./settings/AppearanceSettings'));
 
 /** 窗口尺寸预设：每种比例给紧凑 / 标准 / 大屏三档主流尺寸 */
 const WINDOW_ASPECT_OPTIONS: {
@@ -177,7 +178,6 @@ export default function SettingsPanel() {
     await useAppStore.getState().loadConfig().catch(() => {});
   };
   const sidebarFloating = config.sidebarFloating === true; // 默认关闭
-  const configuredWindowGlassFrame = config.windowGlassFrame !== false; // 默认开启
   const performanceMode = config.performanceMode === true;
   const [performanceApplying, setPerformanceApplying] = useState(false);
   const applyPerformanceMode = async (enabled: boolean) => {
@@ -213,7 +213,6 @@ export default function SettingsPanel() {
     })();
     return () => { disposed = true; unlisten?.(); };
   }, [settingsOpen]);
-  const windowGlassFrame = configuredWindowGlassFrame && !performanceMode;
   const interactionMode = config.interactionMode ?? 'default';
   const nodeToolbarMode = config.nodeToolbarMode ?? 'icons';
   const nodeLabelVisible = config.nodeLabelVisible !== false; // 默认开启
@@ -275,7 +274,13 @@ export default function SettingsPanel() {
             {activeTab === 'comfyui' && <ComfyUISettings />}
 
             {activeTab === 'seedling' && <SeedlingSettings />}
-            {activeTab === 'appearance' && <AppearanceSettings />}
+            {(activeTab === 'appearance' || activeTab === 'plugins') && (
+              <LazyLoadBoundary key={activeTab} label={t('设置')}>
+                <Suspense fallback={<p role="status" className="ui-hint">{t('加载中…')}</p>}>
+                  {activeTab === 'appearance' ? <AppearanceSettings /> : <PluginSettings />}
+                </Suspense>
+              </LazyLoadBoundary>
+            )}
 
 
             {activeTab === 'general' && (
@@ -735,50 +740,6 @@ export default function SettingsPanel() {
                   </button>
                 </div>
 
-                {/* 主窗口玻璃外框 */}
-                <div>
-                  <h3 className="text-sm font-medium text-canvas-text mb-2">{t('窗口外观')}</h3>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      updateConfig({ windowGlassFrame: !configuredWindowGlassFrame });
-                      void persist();
-                    }}
-                    disabled={performanceMode}
-                    aria-pressed={windowGlassFrame}
-                    className={`sidebar-pref-card${windowGlassFrame ? ' is-floating' : ''}`}
-                  >
-                    <div
-                      className={`sidebar-pref-window overflow-hidden${windowGlassFrame ? ' glass-bevel' : ''}`}
-                      aria-hidden="true"
-                    >
-                      <div
-                        className={`absolute flex items-center gap-2 overflow-hidden border border-canvas-border bg-canvas-bg px-2 transition-[inset,border-radius] duration-200 ${
-                          windowGlassFrame ? 'inset-[5px] rounded-[5px]' : 'inset-0 rounded-[8px]'
-                        }`}
-                      >
-                        <span className="h-6 w-1.5 shrink-0 rounded-sm bg-brand/35" />
-                        <span className="h-1 flex-1 rounded-full bg-canvas-border" />
-                      </div>
-                    </div>
-
-                    <div className="sidebar-pref-text">
-                      <div className="sidebar-pref-title">{t('玻璃外框')}</div>
-                      <div className="sidebar-pref-desc">
-                        {performanceMode
-                          ? t('性能模式下已关闭玻璃外框')
-                          : windowGlassFrame
-                            ? t('显示 5px 玻璃带与双层边缘高光')
-                            : t('内容贴合窗口边缘，不显示外框')}
-                      </div>
-                    </div>
-
-                    <div className="sidebar-pref-switch" aria-hidden="true">
-                      <span />
-                    </div>
-                  </button>
-                </div>
-
                 {/* 性能模式 */}
                 <div>
                   <h3 className="text-sm font-medium text-canvas-text mb-2">{t('图形与性能')}</h3>
@@ -886,7 +847,6 @@ export default function SettingsPanel() {
 
             {activeTab === 'mcp' && <McpSettings />}
 
-            {activeTab === 'plugins' && <PluginSettings />}
             {activeTab === 'external-agents' && <Suspense fallback={<p role="status" className="ui-hint">{t('正在加载外部 Agent 设置…')}</p>}><ExternalAgentSettings /></Suspense>}
           </div>
         </div>

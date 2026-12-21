@@ -1,9 +1,28 @@
 /**
  * appearanceRuntime — 解析外观配置并将主题变量应用到窗口。
  */
-import type { AppearanceBackgroundImage, AppearanceCanvasPanelId, AppearanceMode, AppearancePanelBackground, AppearanceTheme } from '../../types';
-import { APPEARANCE_CANVAS_PANEL_IDS, getBuiltinAppearanceTheme, normalizeAppearanceBackgroundImage, normalizeAppearanceTheme } from './appearanceDefaults';
+import type { AppearanceBackgroundImage, AppearanceCanvasPanelId, AppearanceMode, AppearancePanelBackground, AppearanceTheme, AppearanceWindowFrame } from '../../types';
+import { APPEARANCE_CANVAS_PANEL_IDS, DEFAULT_FRAME_REFRACTION, getBuiltinAppearanceTheme, normalizeAppearanceBackgroundImage, normalizeAppearanceTheme, normalizeWindowFrame } from './appearanceDefaults';
+import { applyLiquidGlassMode } from './liquidGlassMode';
 import { resolveThemeImageSource } from '../fs/themeAssets';
+
+// 每次启动默认开启，手动关闭在本次会话内有效。只有主窗满足折射条件时才启动采样。
+type FrameSamplingStatus = 'off' | 'on' | 'unavailable';
+let samplingStatus: FrameSamplingStatus = 'on';
+const samplingListeners = new Set<() => void>();
+
+export const windowFrameSampling = {
+  getSnapshot: (): FrameSamplingStatus => samplingStatus,
+  subscribe(listener: () => void) {
+    samplingListeners.add(listener);
+    return () => { samplingListeners.delete(listener); };
+  },
+  set(status: FrameSamplingStatus) {
+    if (samplingStatus === status) return;
+    samplingStatus = status;
+    samplingListeners.forEach(listener => listener());
+  },
+};
 
 export function resolveAppearanceMode(mode: AppearanceMode | undefined): 'dark' | 'light' {
   if (mode === 'dark' || mode === 'light') return mode;
@@ -15,21 +34,46 @@ export function resolveAppearanceTheme(theme: AppearanceTheme): AppearanceTheme 
   const normalized = normalizeAppearanceTheme(theme);
   if (normalized.mode === 'system' && (normalized.id === 'standard-dark' || normalized.id === 'standard-light')) {
     const systemTheme = getBuiltinAppearanceTheme(`standard-${resolveAppearanceMode('system')}`);
-    const originalUi = getBuiltinAppearanceTheme(normalized.id).ui;
+    const { ui: originalUi, edge: originalEdge } = getBuiltinAppearanceTheme(normalized.id);
+    const edge = { ...systemTheme.edge, animationEnabled: normalized.edge.animationEnabled };
+    for (const key of ['selectedColor', 'flowColor'] as const) {
+      if (normalized.edge[key] !== originalEdge[key]) edge[key] = normalized.edge[key];
+    }
     const customUi: Partial<Pick<AppearanceTheme['ui'], 'card' | 'hover' | 'border'>> = {};
     for (const key of ['card', 'hover', 'border'] as const) {
       if (normalized.ui[key] !== originalUi[key]) customUi[key] = normalized.ui[key];
     }
     return {
       ...systemTheme,
+      edge,
       ui: { ...systemTheme.ui, ...customUi, button: normalized.ui.button, surfaceImage: normalized.ui.surfaceImage, canvasPanels: normalized.ui.canvasPanels,
         inputBackground: normalized.ui.inputBackground,
+        windowFrame: normalized.ui.windowFrame,
+        liquidGlassEnabled: normalized.ui.liquidGlassEnabled,
         glassOpacity: normalized.ui.glassOpacity, glassBlur: normalized.ui.glassBlur },
       node: { ...systemTheme.node, backgroundImage: normalized.node.backgroundImage },
       canvas: normalized.canvas.kind === 'image' ? normalized.canvas : systemTheme.canvas,
     };
   }
   return normalized;
+}
+
+/** 跟随界面时只在显示时解析材质，避免将当前界面开关固化到外框预设。 */
+export function resolveWindowFrameMaterial(theme: AppearanceTheme): NonNullable<AppearanceWindowFrame['material']> {
+  const material = theme.ui.windowFrame?.material;
+  if (material === 'frosted' || material === 'liquid') return material;
+  return theme.ui.liquidGlassEnabled ? 'liquid' : 'frosted';
+}
+
+export function resolveWindowFrame(theme: AppearanceTheme): AppearanceWindowFrame {
+  return {
+    color: '#FFFFFF',
+    opacity: resolveAppearanceMode(theme.mode) === 'light' ? 0.26 : 0.2,
+    blur: 12,
+    width: 5,
+    radius: 16,
+    ...normalizeWindowFrame(theme.ui.windowFrame),
+  };
 }
 
 export function resolveAppearancePanelBackground(theme: AppearanceTheme, id: AppearanceCanvasPanelId): AppearancePanelBackground & { opacity: number; blur: number } {
@@ -71,7 +115,43 @@ export function isTransparentColor(val: string | undefined | null): boolean {
 }
 
 function setVar(root: HTMLElement, name: string, value: string | number): void {
-  root.style.setProperty(name, String(value));
+  // 只比较当前窗口的内联令牌，避免强制计算样式，也能恢复外部清除的自定义值。
+  const next = String(value);
+  if (root.style.getPropertyValue?.(name) !== next) root.style.setProperty(name, next);
+}
+
+const pendingThemeFrames = new WeakMap<HTMLElement, ResizeObserver>();
+const THEME_COLORS = /^(?:color|.+-color|fill|stroke|box-shadow|text-shadow)$/;
+
+function settleThemeColors(root: HTMLElement, changed: boolean, enabled: boolean): void {
+  const pending = pendingThemeFrames.get(root);
+  if (!enabled) {
+    pending?.disconnect();
+    pendingThemeFrames.delete(root);
+    return;
+  }
+  if (!changed || pending || typeof ResizeObserver !== 'function'
+    || typeof CSSTransition !== 'function' || typeof document.getAnimations !== 'function') return;
+
+  // 沿用 Liquid Glass 文档页的首帧处理：布局后、绘制前再取动画，避免同步布局和第二次全页样式重算。
+  const startedAt = document.timeline?.currentTime;
+  const observer = new ResizeObserver(() => {
+    if (pendingThemeFrames.get(root) !== observer) return;
+    observer.disconnect();
+    pendingThemeFrames.delete(root);
+    // 读写分开。finish() 之后再读取下一条过渡的时间会逐项触发样式重算。
+    const transitions: CSSTransition[] = [];
+    for (const animation of document.getAnimations()) {
+      if (!(animation instanceof CSSTransition) || !THEME_COLORS.test(animation.transitionProperty)) continue;
+      // 切换前已在播放的过渡、暂停的动画和位移动画保持原状。
+      if (typeof startedAt === 'number' && typeof animation.startTime === 'number' && animation.startTime < startedAt) continue;
+      if (animation.playState === 'paused' || animation.playbackRate === 0) continue;
+      transitions.push(animation);
+    }
+    for (const transition of transitions) transition.finish();
+  });
+  pendingThemeFrames.set(root, observer);
+  observer.observe(root);
 }
 
 function resolveButtonColor(color: string, fallback: string): string {
@@ -179,17 +259,32 @@ function hexToRgb(value: string): [number, number, number] | null {
   ];
 }
 
-export function contrastColor(value: string): string {
+function relativeLuminance(value: string): number | null {
   const rgb = hexToRgb(value);
-  if (!rgb) return '#ffffff';
+  if (!rgb) return null;
   const channels = rgb.map((channel) => {
     const normalized = channel / 255;
-    return normalized <= 0.03928
+    return normalized <= 0.04045
       ? normalized / 12.92
       : ((normalized + 0.055) / 1.055) ** 2.4;
   });
-  const luminance = channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
-  return luminance > 0.58 ? '#111827' : '#ffffff';
+  return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
+}
+
+export function contrastColor(value: string): string {
+  return (relativeLuminance(value) ?? 0) > 0.58 ? '#111827' : '#ffffff';
+}
+
+function contrastRatio(a: number, b: number): number {
+  return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+}
+
+/** 自定义纯色保持原样。两种背景允许时沿用同一个自动前景。 */
+function readableButtonText(fill: string, preferred: string): string {
+  const bg = relativeLuminance(fill);
+  if (bg === null || contrastRatio(bg, relativeLuminance(preferred) ?? 1) >= 4.5) return preferred;
+  if (contrastRatio(bg, 1) >= 4.5) return '#ffffff';
+  return contrastRatio(bg, relativeLuminance('#111827')!) >= 4.5 ? '#111827' : '#000000';
 }
 
 function mixHex(value: string, target: string, targetWeight: number): string {
@@ -198,6 +293,44 @@ function mixHex(value: string, target: string, targetWeight: number): string {
   if (!sourceRgb || !targetRgb) return value;
   const weight = Math.max(0, Math.min(1, targetWeight));
   return `#${sourceRgb.map((channel, index) => Math.round(channel + (targetRgb[index] - channel) * weight).toString(16).padStart(2, '0')).join('')}`;
+}
+
+/** 只调整自动颜色，不改主题存储值、用户指定的颜色或图片。 */
+function readableColor(color: string, against: string, minimum: number): string {
+  const ink = relativeLuminance(against);
+  const base = relativeLuminance(color);
+  if (ink === null || base === null || contrastRatio(ink, base) >= minimum) return color;
+  const target = ink > 0.18 ? '#000000' : '#ffffff';
+  let low = 0;
+  let high = 1;
+  // 在 sRGB 中混入尽量少的黑或白，8 次二分足以分辨 8 位通道。
+  for (let step = 0; step < 8; step++) {
+    const weight = (low + high) / 2;
+    if (contrastRatio(ink, relativeLuminance(mixHex(color, target, weight))!) >= minimum) high = weight;
+    else low = weight;
+  }
+  return mixHex(color, target, high);
+}
+
+function primaryButtonVars(ui: AppearanceTheme['ui']): Record<string, string> {
+  const { primary } = ui.button;
+  const normal = resolveButtonColor(primary.background, ui.accent);
+  const hover = resolveButtonColor(primary.hoverBackground, ui.accentStrong);
+  const autoText = primary.text === 'auto';
+  const image = primary.backgroundImage?.kind === 'image';
+  const hoverImage = (primary.hoverBackgroundImage ?? primary.backgroundImage)?.kind === 'image';
+  const autoNormal = primary.background === 'auto' && !image;
+  const autoHover = primary.hoverBackground === 'auto' && !hoverImage;
+  const preferred = contrastColor(normal);
+  const text = resolveButtonColor(primary.text, autoNormal ? preferred : readableButtonText(normal, preferred));
+  return {
+    '--button-primary-text': text,
+    '--button-primary-hover-text': autoText && !autoHover ? readableButtonText(hover, text) : text,
+    '--ui-primary-bg': image ? 'var(--button-primary-bg)'
+      : autoText && autoNormal ? readableColor(normal, text, 4.55) : normal,
+    '--ui-primary-hover-bg': hoverImage ? 'var(--button-primary-hover-bg)'
+      : autoText && autoHover ? readableColor(hover, text, 5.25) : hover,
+  };
 }
 
 function applyAccentScale(root: HTMLElement, accent: string, mode: 'dark' | 'light'): void {
@@ -230,10 +363,13 @@ export function applyAppearanceTheme(theme: AppearanceTheme | null | undefined):
   if (typeof document === 'undefined' || !theme) return;
   theme = normalizeAppearanceTheme(theme);
   const root = document.documentElement;
+  if (!root) return;
+  const previousMode = root.dataset.theme;
   const mode = resolveAppearanceMode(theme.mode);
   const resolvedTheme = resolveAppearanceTheme(theme);
   const { ui, node, edge, handle } = resolvedTheme;
   const { button } = ui;
+  const frame = resolveWindowFrame(resolvedTheme);
   // URL 仅属于当前窗口的显示运行时；原始数据仍随主题持久化及跨窗口同步。
   const imageUrls = createRuntimeImageResolver(root);
   const background = (color: string, image?: AppearanceBackgroundImage) => resolveAppearanceBackground(color, image, imageUrls.resolve);
@@ -255,11 +391,23 @@ export function applyAppearanceTheme(theme: AppearanceTheme | null | undefined):
   // 悬浮工具栏沿用 base.css 的玻璃厚度，自定义颜色只替换色调。
   const floatingOpacity = mode === 'light' ? 70 : 60;
 
-  root.setAttribute('data-theme', mode);
-  root.setAttribute('data-appearance-id', theme.id);
-  root.dataset.appearanceCanvas = resolvedTheme.canvas.kind;
-  root.dataset.appearanceMotion = resolvedTheme.motion.enabled ? 'enabled' : 'reduced';
+  if (previousMode !== mode) root.setAttribute('data-theme', mode);
+  if (root.dataset.appearanceId !== theme.id) root.setAttribute('data-appearance-id', theme.id);
+  if (root.dataset.appearanceCanvas !== resolvedTheme.canvas.kind) root.dataset.appearanceCanvas = resolvedTheme.canvas.kind;
+  const frameMaterial = resolveWindowFrameMaterial(resolvedTheme);
+  if (root.dataset.windowFrameMaterial !== frameMaterial) root.dataset.windowFrameMaterial = frameMaterial;
+  applyLiquidGlassMode(root, ui.liquidGlassEnabled);
+  const motion = resolvedTheme.motion.enabled ? 'enabled' : 'reduced';
+  if (root.dataset.appearanceMotion !== motion) root.dataset.appearanceMotion = motion;
+  // 系统模式可能替换整套配色，仍遵从当前预设的减少动效偏好。
+  const edgeAnimation = theme.motion.enabled && edge.animationEnabled !== false && !isTransparentColor(edge.flowColor)
+    ? 'on' : 'off';
+  if (root.dataset.edgeAnimation !== edgeAnimation) root.dataset.edgeAnimation = edgeAnimation;
 
+  // 内置悬停底色是常用表面中与辅助文字对比度最低的一档。
+  const stock = getBuiltinAppearanceTheme(`standard-${mode}`).ui;
+  const stockSurfaces = ui.background === stock.background && ui.surface === stock.surface
+    && ui.card === stock.card && ui.hover === stock.hover;
   const vars: Record<string, string | number> = {
     '--theme-bg': themeBackground,
     '--theme-surface': themeSurface,
@@ -267,20 +415,23 @@ export function applyAppearanceTheme(theme: AppearanceTheme | null | undefined):
     '--theme-hover': themeHover,
     '--theme-border': themeBorder,
     '--theme-text': ui.text,
-    '--theme-text-secondary': ui.textSecondary,
-    '--theme-text-muted': ui.textMuted,
+    '--theme-text-secondary': stockSurfaces && ui.textSecondary === stock.textSecondary
+      ? readableColor(ui.textSecondary, ui.hover, 5.25) : ui.textSecondary,
+    '--theme-text-muted': stockSurfaces && ui.textMuted === stock.textMuted
+      ? readableColor(ui.textMuted, ui.hover, 4.55) : ui.textMuted,
     '--theme-input-bg': ui.inputBackground === 'auto'
       ? mode === 'light' ? '#FFFFFF' : 'rgba(0, 0, 0, 0.25)'
       : isTransparentColor(ui.inputBackground) ? 'transparent' : ui.inputBackground,
     '--theme-border-subtle': themeBorder === 'transparent' ? 'transparent' : `color-mix(in srgb, ${themeBorder} 58%, transparent)`,
     '--separator-color': themeBorder === 'transparent' ? 'transparent' : `color-mix(in srgb, ${themeBorder} 72%, transparent)`,
     '--border-subtle': themeBorder === 'transparent' ? 'transparent' : `color-mix(in srgb, ${themeBorder} 58%, transparent)`,
-    '--border-secondary': themeBorder,
+    '--border-secondary': themeBorder === 'transparent' ? 'transparent' : mixHex(themeBorder, ui.text, mode === 'light' ? 0.2 : 0.14),
     '--brand': ui.accent,
     '--brand-light': ui.accentStrong,
     '--brand-hover': ui.accentStrong,
     '--brand-pale': ui.accentSoft,
     '--brand-contrast': contrastColor(ui.accent),
+    '--ui-brand-fill': readableColor(ui.accent, contrastColor(ui.accent), 4.55),
     '--button-radius': `${button.radius}px`,
     '--button-radius-sm': `${Math.round(button.radius * 6 / 7)}px`,
     '--button-radius-lg': `${Math.round(button.radius * 12 / 7)}px`,
@@ -296,12 +447,18 @@ export function applyAppearanceTheme(theme: AppearanceTheme | null | undefined):
     '--button-secondary-hover-border': resolveButtonColor(button.normal.border, 'var(--border-secondary)'),
     '--button-primary-bg': background(resolveButtonColor(button.primary.background, 'var(--brand)'), button.primary.backgroundImage),
     '--button-primary-hover-bg': background(resolveButtonColor(button.primary.hoverBackground, 'var(--brand-hover)'), button.primary.hoverBackgroundImage ?? button.primary.backgroundImage),
-    '--button-primary-text': resolveButtonColor(button.primary.text, contrastColor(button.primary.background === 'auto' ? ui.accent : button.primary.background)),
+    ...primaryButtonVars(ui),
     '--button-primary-border': resolveButtonColor(button.primary.border, 'color-mix(in srgb, var(--brand) 80%, var(--theme-text))'),
     '--button-primary-hover-border': resolveButtonColor(button.primary.border, 'var(--brand-hover)'),
     ...brandAlphaVars(ui.accent),
     ...themeAlphaVars(ui.text, mode),
     '--border-focus': `color-mix(in srgb, ${ui.focus} 55%, transparent)`,
+    // 细字优先跟随当前明暗底色。保留原语义色给图标、描边及半透明底色。
+    '--ui-selected-foreground': ui.text,
+    '--ui-success-foreground': mixHex(ui.success, ui.text, 0.6),
+    '--ui-info-foreground': mixHex(ui.info, ui.text, 0.6),
+    '--ui-warning-foreground': mixHex(ui.warning, ui.text, 0.6),
+    '--ui-danger-foreground': mixHex(ui.danger, ui.text, 0.6),
     '--success': ui.success,
     '--success-light': ui.success,
     '--success-text': ui.success,
@@ -341,6 +498,13 @@ export function applyAppearanceTheme(theme: AppearanceTheme | null | undefined):
     '--appearance-radius': `${ui.radius}px`,
     '--appearance-glass-opacity': ui.glassOpacity,
     '--appearance-glass-blur': `${ui.glassBlur}px`,
+    '--window-glass-rgb': hexToRgb(frame.color)?.join(' ') ?? '255 255 255',
+    '--window-glass-opacity': frame.opacity,
+    '--window-glass-blur': `${frame.blur}px`,
+    '--window-glass-width': `${frame.width}px`,
+    '--window-glass-radius': `${frame.radius}px`,
+    '--window-glass-reflection': frame.refractionMode === 'direct'
+      ? 0 : (frame.refractionStrength ?? DEFAULT_FRAME_REFRACTION) / DEFAULT_FRAME_REFRACTION,
     '--glass-bg': glassSurface,
     '--glass-panel-bg': glassSurface,
     '--appearance-surface-image': appearanceImageLayer(ui.surfaceImage, imageUrls.resolve),
@@ -389,6 +553,8 @@ export function applyAppearanceTheme(theme: AppearanceTheme | null | undefined):
   }
   // 所有变量更新后再撤销旧 URL，切换纯色或预设时释放不再使用的图片。
   imageUrls.releaseUnused();
+  const modeChanged = (previousMode === 'dark' || previousMode === 'light') && previousMode !== mode;
+  settleThemeColors(root, modeChanged, ui.liquidGlassEnabled);
 }
 
 export function installSystemAppearanceListener(onChange: () => void): () => void {

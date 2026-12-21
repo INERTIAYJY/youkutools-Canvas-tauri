@@ -18,6 +18,9 @@ mod gpu;
 pub mod worker;
 #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
 mod asr;
+mod video_depth;
+#[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+mod video_depth_temporal;
 
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 pub mod worker {
@@ -127,7 +130,7 @@ const MANAGED_MODEL_FILES: [&str; 4] = [
 ];
 
 #[derive(Deserialize)]
-struct SpeechModelAsset {
+struct PinnedModelAsset {
     name: String,
     url: String,
     bytes: u64,
@@ -135,16 +138,30 @@ struct SpeechModelAsset {
 }
 
 #[derive(Deserialize)]
-struct SpeechModelManifest {
-    assets: Vec<SpeechModelAsset>,
+struct PinnedModelManifest {
+    assets: Vec<PinnedModelAsset>,
 }
 
-fn speech_model_asset(model_name: &str) -> Option<&'static SpeechModelAsset> {
-    static MANIFEST: OnceLock<SpeechModelManifest> = OnceLock::new();
+#[cfg(test)]
+type SpeechModelAsset = PinnedModelAsset;
+
+fn speech_model_asset(model_name: &str) -> Option<&'static PinnedModelAsset> {
+    static MANIFEST: OnceLock<PinnedModelManifest> = OnceLock::new();
     MANIFEST.get_or_init(|| {
         serde_json::from_str(include_str!("../../../../src/constants/localSpeechModels.json"))
             .expect("invalid embedded speech model manifest")
     }).assets.iter().find(|asset| asset.name == model_name)
+}
+
+fn video_depth_model_asset(model_name: &str) -> Option<&'static PinnedModelAsset> {
+    static MANIFEST: OnceLock<PinnedModelManifest> = OnceLock::new();
+    MANIFEST.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../../src/constants/localVideoDepthModels.json"))
+            .expect("invalid embedded video depth model manifest")
+    }).assets.iter().find(|asset| {
+        asset.name.eq_ignore_ascii_case(model_name)
+            || !model_name.is_ascii() && asset.name.to_ascii_uppercase() == model_name.to_uppercase()
+    })
 }
 
 fn model_storage_error(error: &std::io::Error, action: &str) -> String {
@@ -157,20 +174,33 @@ fn model_storage_error(error: &std::io::Error, action: &str) -> String {
     }
 }
 
-fn validate_speech_model_url(asset: &SpeechModelAsset, url: &str) -> Result<(), String> {
+fn validate_speech_model_url(asset: &PinnedModelAsset, url: &str) -> Result<(), String> {
     if url != asset.url {
         return Err("语音模型下载地址与应用内置固定版本不一致，请更新应用后重试".into());
     }
     Ok(())
 }
 
+fn validate_video_depth_download(asset: &PinnedModelAsset, url: &str, task_id: &str) -> Result<(), String> {
+    if url != asset.url {
+        return Err("视频深度模型下载地址与应用内置固定版本不一致，请更新应用后重试".into());
+    }
+    if task_id.is_empty() || task_id.len() > 128
+        || !task_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return Err("传输标识无效".into());
+    }
+    Ok(())
+}
+
 /// 缓存和新下载都验证完整大小及 SHA-256；错误页、LFS 指针和截断文件不能视为已安装。
 /// None 表示文件缺失或内容不匹配；读取/取消错误保留为错误，不能当损坏文件直接删除。
-fn verified_speech_model_size(
+fn verified_pinned_model_size(
     path: &Path,
-    asset: &SpeechModelAsset,
+    asset: &PinnedModelAsset,
     content_type: Option<&str>,
     task_id: Option<&str>,
+    read_action: &str,
 ) -> Result<Option<u64>, String> {
     if content_type.is_some_and(|value| {
         matches!(value.split(';').next().unwrap_or_default().trim(),
@@ -181,13 +211,24 @@ fn verified_speech_model_size(
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(model_storage_error(&error, "读取语音模型")),
+        Err(error) => return Err(model_storage_error(&error, read_action)),
     };
-    if !metadata.file_type().is_file() || metadata.len() != asset.bytes {
+    if !metadata.is_file() || crate::path_policy::is_link_or_reparse(&metadata) || metadata.len() != asset.bytes {
         return Ok(None);
     }
-    let mut file = std::fs::File::open(path)
-        .map_err(|error| model_storage_error(&error, "读取语音模型"))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+    }
+    let mut file = options.open(path).map_err(|error| model_storage_error(&error, read_action))?;
+    let metadata = file.metadata().map_err(|error| model_storage_error(&error, read_action))?;
+    if !metadata.is_file() || crate::path_policy::is_link_or_reparse(&metadata) || metadata.len() != asset.bytes {
+        return Ok(None);
+    }
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
     let mut bytes = 0_u64;
@@ -195,8 +236,7 @@ fn verified_speech_model_size(
         if task_id.map(crate::file_transfer::is_cancelled).transpose()?.unwrap_or(false) {
             return Err("文件传输已取消".into());
         }
-        let read = file.read(&mut buffer)
-            .map_err(|error| model_storage_error(&error, "读取语音模型"))?;
+        let read = file.read(&mut buffer).map_err(|error| model_storage_error(&error, read_action))?;
         if read == 0 { break; }
         bytes += read as u64;
         if bytes > asset.bytes { return Ok(None); }
@@ -204,6 +244,15 @@ fn verified_speech_model_size(
     }
     Ok((bytes == asset.bytes && format!("{:x}", hasher.finalize()) == asset.sha256)
         .then_some(bytes))
+}
+
+fn verified_speech_model_size(
+    path: &Path,
+    asset: &PinnedModelAsset,
+    content_type: Option<&str>,
+    task_id: Option<&str>,
+) -> Result<Option<u64>, String> {
+    verified_pinned_model_size(path, asset, content_type, task_id, "读取语音模型")
 }
 
 fn validate_model_name(model_name: &str) -> Result<(), String> {
@@ -255,12 +304,20 @@ fn validate_onnx_file(path: &Path, content_type: Option<&str>) -> Result<u64, St
 
 #[tauri::command]
 pub async fn check_model_exists(model_name: String) -> Result<bool, String> {
+    let depth = video_depth_model_asset(&model_name);
+    if cfg!(not(windows)) && depth.is_some() {
+        return Ok(false);
+    }
     tauri::async_runtime::spawn_blocking(move || {
         validate_model_name(&model_name)?;
         let asset = speech_model_asset(&model_name);
         let models = models_dir().map_err(|error| {
             if asset.is_some() { "无法准备语音模型目录，请检查目录权限和磁盘空间".into() } else { error }
         })?;
+        if let Some(asset) = depth {
+            return verified_pinned_model_size(&models.join(&asset.name), asset, None, None, "读取视频深度模型")
+                .map(|size| size.is_some());
+        }
         let model_path = models.join(&model_name);
         if let Some(asset) = asset {
             return verified_speech_model_size(&model_path, asset, None, None)
@@ -338,19 +395,30 @@ async fn download_onnx_model_inner(
     task_id: String,
 ) -> Result<String, String> {
     validate_model_name(&model_name)?;
-    let asset = speech_model_asset(&model_name);
-    if let Some(asset) = asset { validate_speech_model_url(asset, &url)?; }
+    let depth = video_depth_model_asset(&model_name);
+    let speech = speech_model_asset(&model_name);
+    if let Some(asset) = depth {
+        if cfg!(not(windows)) {
+            return Err("当前平台尚未支持本地视频深度推理".into());
+        }
+        validate_video_depth_download(asset, &url, &task_id)?;
+    } else if let Some(asset) = speech {
+        validate_speech_model_url(asset, &url)?;
+    }
+    let asset = depth.or(speech);
     if crate::file_transfer::is_cancelled(&task_id)? { return Err("文件传输已取消".into()); }
     let models = models_dir().map_err(|error| {
         if asset.is_some() { "无法准备模型目录，请检查目录权限和磁盘空间".into() } else { error }
     })?;
     std::fs::create_dir_all(&models).map_err(|error| model_storage_error(&error, "创建模型目录"))?;
 
-    let dest = models.join(&model_name);
+    let dest = models.join(depth.map_or(model_name.as_str(), |asset| &asset.name));
     let cached_dest = dest.clone();
     let cached_task = task_id.clone();
     let cached_size = tauri::async_runtime::spawn_blocking(move || {
-        if let Some(asset) = asset {
+        if let Some(asset) = depth {
+            verified_pinned_model_size(&cached_dest, asset, None, Some(&cached_task), "读取视频深度模型")
+        } else if let Some(asset) = speech {
             verified_speech_model_size(&cached_dest, asset, None, Some(&cached_task))
         } else {
             Ok(cached_dest.is_file().then(|| validate_onnx_file(&cached_dest, None).ok()).flatten())
@@ -361,10 +429,12 @@ async fn download_onnx_model_inner(
     }
     match std::fs::symlink_metadata(&dest) {
         Ok(metadata) => {
-            if !metadata.file_type().is_file() {
+            if !metadata.is_file() || depth.is_some() && crate::path_policy::is_link_or_reparse(&metadata) {
                 return Err("模型目标不是普通文件，请检查模型目录后重试".into());
             }
-            std::fs::remove_file(&dest).map_err(|error| model_storage_error(&error, "清理无效模型缓存"))?;
+            if depth.is_none() {
+                std::fs::remove_file(&dest).map_err(|error| model_storage_error(&error, "清理无效模型缓存"))?;
+            }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(model_storage_error(&error, "读取模型缓存")),
@@ -443,13 +513,13 @@ fn model_source_failures(
     format!("{}失败：{}；{}失败：{}", label(first), first_message, label(second), second_message)
 }
 
-/// 沿用原子落盘；语音资源必须通过固定版本的完整 SHA-256 才可发布。
+/// 沿用原子落盘；固定资源必须通过完整 SHA-256 才可安装。
 async fn download_to_models_dir(
     app: tauri::AppHandle,
     task_id: String,
     url: String,
     dest: std::path::PathBuf,
-    asset: Option<&'static SpeechModelAsset>,
+    asset: Option<&'static PinnedModelAsset>,
 ) -> Result<crate::file_transfer::FileTransferResult, crate::file_transfer::DownloadFailure> {
     tauri::async_runtime::spawn_blocking(move || {
         // 普通 ONNX 的 GitHub 地址保留既有公开下载兜底；语音固定资产只走下方校验入口。
@@ -459,22 +529,37 @@ async fn download_to_models_dir(
                 |temp_path, metadata| validate_onnx_file(temp_path, metadata.content_type.as_deref()).map(|_| ()),
             ).map_err(|message| crate::file_transfer::DownloadFailure { message, retryable: false });
         }
-        crate::file_transfer::download_model_to_file_attempt(
-            &app,
-            &task_id,
-            &url,
-            &dest,
-            Some(asset.map_or(MAX_ONNX_MODEL_BYTES, |asset| asset.bytes)),
-            |temp_path, metadata| {
-                if let Some(asset) = asset {
-                    verified_speech_model_size(temp_path, asset, metadata.content_type.as_deref(), Some(&task_id))?
-                        .ok_or_else(|| "语音模型大小或 SHA-256 校验不符，文件未安装；请重试或检查下载源".to_string())
-                        .map(|_| ())
-                } else {
-                    validate_onnx_file(temp_path, metadata.content_type.as_deref()).map(|_| ())
-                }
-            },
-        )
+        let depth = asset.is_some_and(|asset| video_depth_model_asset(&asset.name).is_some());
+        // 独占传输到同目录暂存文件，校验通过后再替换损坏的深度模型缓存。
+        let staged = depth.then(|| dest.with_file_name(format!(".video-depth-{task_id}.staged")));
+        let max_bytes = Some(asset.map_or(MAX_ONNX_MODEL_BYTES, |asset| asset.bytes));
+        let validate_temp = |temp_path: &Path, metadata: &crate::file_transfer::DownloadMetadata| {
+            if let Some(asset) = asset.filter(|_| depth) {
+                verified_pinned_model_size(temp_path, asset, metadata.content_type.as_deref(), Some(&task_id), "读取视频深度模型")?
+                    .ok_or_else(|| "视频深度模型大小或 SHA-256 校验不符，文件未安装".to_string())
+                    .map(|_| ())
+            } else if let Some(asset) = asset {
+                verified_speech_model_size(temp_path, asset, metadata.content_type.as_deref(), Some(&task_id))?
+                    .ok_or_else(|| "语音模型大小或 SHA-256 校验不符，文件未安装；请重试或检查下载源".to_string())
+                    .map(|_| ())
+            } else {
+                validate_onnx_file(temp_path, metadata.content_type.as_deref()).map(|_| ())
+            }
+        };
+        let mut result = if let Some(staged) = &staged {
+            crate::file_transfer::download_to_file_attempt(&app, &task_id, &url, staged, max_bytes, None, validate_temp)
+                .map_err(|message| crate::file_transfer::DownloadFailure { message, retryable: false })?
+        } else {
+            crate::file_transfer::download_model_to_file_attempt(&app, &task_id, &url, &dest, max_bytes, validate_temp)?
+        };
+        if let Some(staged) = staged {
+            if let Err(message) = publish_video_depth_download(&staged, &dest, &task_id) {
+                let _ = std::fs::remove_file(&staged);
+                return Err(crate::file_transfer::DownloadFailure { message, retryable: false });
+            }
+            result.path = dest.to_string_lossy().into_owned();
+        }
+        Ok(result)
     })
     .await
     .map_err(|_| crate::file_transfer::DownloadFailure {
@@ -482,17 +567,19 @@ async fn download_to_models_dir(
     })?
 }
 
-// ── Tauri 命令：GPU 状态查询 ──
-
-#[tauri::command]
-pub fn get_onnx_gpu_status() -> Result<String, String> {
-    let config = OnnxGpuConfig::get_or_default();
-    let j = json!({
-        "ep": config.ep,
-        "device_name": config.device_name,
-        "probed_at": config.probed_at,
-    });
-    Ok(j.to_string())
+fn publish_video_depth_download(staged: &Path, dest: &Path, task_id: &str) -> Result<(), String> {
+    if crate::file_transfer::is_cancelled(task_id)? {
+        return Err("文件传输已取消".into());
+    }
+    match std::fs::symlink_metadata(dest) {
+        Ok(metadata) if !metadata.is_file() || crate::path_policy::is_link_or_reparse(&metadata) => {
+            return Err("模型目标不是普通文件，请检查模型目录后重试".into());
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(model_storage_error(&error, "读取模型缓存")),
+    }
+    std::fs::rename(staged, dest).map_err(|error| model_storage_error(&error, "安装视频深度模型"))
 }
 
 // ════════════════════════════════════════════════
@@ -523,268 +610,7 @@ impl From<String> for WorkerFailure {
 }
 
 #[cfg(windows)]
-mod windows_worker_lifecycle {
-    use super::{WorkerFailure, WORKER_EXIT_POLL_INTERVAL};
-    use std::{
-        os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle},
-        process::{Child, Command},
-        sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc, Mutex, OnceLock, TryLockError, Weak,
-        },
-        time::{Duration, Instant},
-    };
-    use windows::{
-        core::PCWSTR,
-        Win32::{
-            Foundation::{HANDLE, WAIT_OBJECT_0},
-            System::{
-                JobObjects::{
-                    AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject,
-                    TerminateJobObject, JobObjectExtendedLimitInformation,
-                    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-                },
-                Threading::WaitForSingleObject,
-            },
-        },
-    };
-
-    const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
-    const START_ERROR: &str = "无法安全启动本地推理进程";
-    const SHUTDOWN_ERROR: &str = "本地推理进程未能安全退出，未启动更新安装";
-
-    /// 句柄始终指向本次启动的进程；Job 句柄不可继承，主进程硬退出也会回收 worker。
-    pub(super) struct OwnedWorker {
-        process: OwnedHandle,
-        job: OwnedHandle,
-        cancelled_for_update: AtomicBool,
-    }
-
-    impl OwnedWorker {
-        fn create_job() -> Result<OwnedHandle, String> {
-            let handle = unsafe { CreateJobObjectW(None, PCWSTR::null()) }
-                .map_err(|_| START_ERROR.to_string())?;
-            // SAFETY: 新建的非继承 Job 句柄只在此交给 OwnedHandle 管理一次。
-            let job = unsafe { OwnedHandle::from_raw_handle(handle.0) };
-            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            unsafe {
-                SetInformationJobObject(
-                    HANDLE(job.as_raw_handle()),
-                    JobObjectExtendedLimitInformation,
-                    (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                )
-            }
-            .map_err(|_| START_ERROR.to_string())?;
-            Ok(job)
-        }
-
-        fn attach(child: &Child, job: OwnedHandle) -> Result<Self, String> {
-            let process = child.as_handle().try_clone_to_owned()
-                .map_err(|_| START_ERROR.to_string())?;
-            unsafe {
-                AssignProcessToJobObject(
-                    HANDLE(job.as_raw_handle()),
-                    HANDLE(process.as_raw_handle()),
-                )
-            }
-            .map_err(|_| START_ERROR.to_string())?;
-            Ok(Self {
-                process,
-                job,
-                cancelled_for_update: AtomicBool::new(false),
-            })
-        }
-
-        fn cancel_for_update(&self) {
-            self.cancelled_for_update.store(true, Ordering::Release);
-            self.terminate();
-        }
-
-        pub(super) fn was_cancelled_for_update(&self) -> bool {
-            self.cancelled_for_update.load(Ordering::Acquire)
-        }
-
-        pub(super) fn terminate(&self) {
-            // 最终以原进程句柄的 signaled 状态为准；Job 恰好为空或进程已退出不算失败。
-            let _ = unsafe { TerminateJobObject(HANDLE(self.job.as_raw_handle()), 1223) };
-        }
-
-        fn wait_until(&self, deadline: Instant) -> Result<(), String> {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let wait_ms = remaining.as_millis().min(u32::MAX as u128) as u32;
-            if unsafe { WaitForSingleObject(HANDLE(self.process.as_raw_handle()), wait_ms) }
-                == WAIT_OBJECT_0
-            {
-                Ok(())
-            } else {
-                Err(SHUTDOWN_ERROR.to_string())
-            }
-        }
-    }
-
-    #[derive(Default)]
-    struct WorkerRegistry {
-        closing: bool,
-        workers: Vec<Weak<OwnedWorker>>,
-    }
-
-    type Registry = Arc<Mutex<WorkerRegistry>>;
-    static REGISTRY: OnceLock<Registry> = OnceLock::new();
-
-    fn registry() -> Registry {
-        Arc::clone(REGISTRY.get_or_init(|| Arc::new(Mutex::new(WorkerRegistry::default()))))
-    }
-
-    fn ensure_open(state: &WorkerRegistry) -> Result<(), WorkerFailure> {
-        if state.closing {
-            Err(WorkerFailure::UpdateShutdown)
-        } else {
-            Ok(())
-        }
-    }
-
-    pub(super) fn spawn_registered(
-        command: &mut Command,
-    ) -> Result<(Child, Arc<OwnedWorker>), WorkerFailure> {
-        let registry = registry();
-        // 与更新关闭共用一把锁：不能在检查 closing 后、注册前漏出一个新 worker。
-        let mut state = registry.lock().map_err(|_| START_ERROR.to_string())?;
-        ensure_open(&state)?;
-        let job = OwnedWorker::create_job()?;
-        let mut child = command.spawn().map_err(|_| START_ERROR.to_string())?;
-        let owned = match OwnedWorker::attach(&child, job) {
-            Ok(owned) => Arc::new(owned),
-            Err(error) => {
-                // Child 自有句柄不会命中复用后的 PID；未注册成功的进程也必须回收。
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(error.into());
-            }
-        };
-        state.workers.retain(|worker| worker.strong_count() > 0);
-        state.workers.push(Arc::downgrade(&owned));
-        Ok((child, owned))
-    }
-
-    #[must_use]
-    pub struct UpdateWorkerShutdownGuard {
-        registry: Registry,
-    }
-
-    impl Drop for UpdateWorkerShutdownGuard {
-        fn drop(&mut self) {
-            // install 返回失败或准备阶段失败时重新允许任务；成功硬退出由 OS 关闭 Job。
-            let mut state = self.registry.lock().unwrap_or_else(|error| error.into_inner());
-            state.closing = false;
-        }
-    }
-
-    fn prepare_shutdown(
-        registry: Registry,
-        deadline: Instant,
-    ) -> Result<UpdateWorkerShutdownGuard, String> {
-        let mut state = loop {
-            match registry.try_lock() {
-                Ok(state) => break state,
-                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
-                    std::thread::sleep(WORKER_EXIT_POLL_INTERVAL);
-                }
-                Err(_) => return Err(SHUTDOWN_ERROR.to_string()),
-            }
-        };
-        ensure_open(&state).map_err(WorkerFailure::into_message)?;
-        state.closing = true;
-        // 在任何可失败的等待前建立 guard，错误路径同样恢复接新任务。
-        let guard = UpdateWorkerShutdownGuard {
-            registry: Arc::clone(&registry),
-        };
-        let workers = state.workers.iter().filter_map(Weak::upgrade).collect::<Vec<_>>();
-        state.workers.retain(|worker| worker.strong_count() > 0);
-        drop(state);
-        // 先通知全部 Job，避免第一个等待吃满期限时，其余进程还未收到终止。
-        for worker in &workers {
-            worker.cancel_for_update();
-        }
-        for worker in &workers {
-            worker.wait_until(deadline)?;
-        }
-        Ok(guard)
-    }
-
-    /// 在阻塞线程调用；锁等待与全部进程等待共用一次五秒期限。
-    pub fn prepare_update_worker_shutdown() -> Result<UpdateWorkerShutdownGuard, String> {
-        prepare_shutdown(registry(), Instant::now() + SHUTDOWN_TIMEOUT)
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn shutdown_lease_blocks_starts_and_does_not_own_expired_workers() {
-            let registry = Arc::new(Mutex::new(WorkerRegistry {
-                closing: false,
-                workers: vec![Weak::new()],
-            }));
-            let guard = prepare_shutdown(Arc::clone(&registry), Instant::now() + SHUTDOWN_TIMEOUT)
-                .expect("空注册表应允许准备更新");
-            {
-                let state = registry.lock().unwrap();
-                assert!(ensure_open(&state).is_err());
-                assert!(state.workers.is_empty(), "过期弱引用不应保活进程句柄");
-            }
-            assert!(prepare_shutdown(Arc::clone(&registry), Instant::now()).is_err());
-            assert!(registry.lock().unwrap().closing, "第二次准备失败不能解除第一份租约");
-            drop(guard);
-            assert!(ensure_open(&registry.lock().unwrap()).is_ok());
-        }
-
-        #[test]
-        fn a_locked_startup_obeys_the_shared_shutdown_deadline() {
-            let registry = Arc::new(Mutex::new(WorkerRegistry::default()));
-            let state = registry.lock().unwrap();
-            assert!(prepare_shutdown(Arc::clone(&registry), Instant::now()).is_err());
-            assert!(!state.closing, "未取得锁的失败不应修改门禁");
-        }
-
-        #[test]
-        fn update_cancellation_survives_reopening_and_waits_for_the_owned_process() {
-            use std::os::windows::process::CommandExt;
-            use std::process::Stdio;
-
-            // set /p 等待本进程持有的管道输入，不会在 Job 绑定前再派生进程。
-            let job = OwnedWorker::create_job().expect("测试 Job 应可创建");
-            let mut child = Command::new("cmd")
-                .args(["/C", "set /p DUMMY="])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-                .spawn()
-                .expect("测试进程应可启动");
-            let owned = match OwnedWorker::attach(&child, job) {
-                Ok(owned) => Arc::new(owned),
-                Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    panic!("{error}");
-                }
-            };
-            let registry = Arc::new(Mutex::new(WorkerRegistry {
-                closing: false,
-                workers: vec![Arc::downgrade(&owned)],
-            }));
-            let guard = prepare_shutdown(Arc::clone(&registry), Instant::now() + SHUTDOWN_TIMEOUT)
-                .expect("应终止并等到本次进程退出");
-            assert!(child.try_wait().unwrap().is_some());
-            drop(guard);
-            assert!(ensure_open(&registry.lock().unwrap()).is_ok());
-            assert!(owned.was_cancelled_for_update(), "重开门禁不能把旧任务当成 GPU 故障");
-        }
-    }
-}
+mod windows_worker_lifecycle;
 
 #[cfg(windows)]
 pub use windows_worker_lifecycle::{prepare_update_worker_shutdown, UpdateWorkerShutdownGuard};
@@ -1204,6 +1030,95 @@ async fn run_in_worker(
     }
 }
 
+async fn run_in_worker_with_cpu_fallback(
+    app: &tauri::AppHandle,
+    mut config: OnnxGpuConfig,
+    request_type: &str,
+    model_path: &Path,
+    extra: &Value,
+    task_id: &str,
+    progress_event: Option<&str>,
+    timeout_secs: u64,
+) -> Result<Value, String> {
+    loop {
+        let result = run_in_worker(
+            app,
+            &config,
+            request_type,
+            model_path,
+            extra,
+            task_id,
+            progress_event,
+            timeout_secs,
+        )
+        .await;
+        match result {
+            Err((true, error)) if config.ep == "directml" => {
+                let worker = match request_type {
+                    "matting" => "Matting Worker",
+                    "asr" => "ASR Worker",
+                    _ => "Worker",
+                };
+                eprintln!("[onnxrt] DirectML {worker} 失败: {error} → 标记 CPU 并重试");
+                // 切到 CPU 后，下一次的结果直接返回。
+                config.ep = "cpu".to_string();
+                config.device_id = None;
+                config.device_name = None;
+                let _ = config.save();
+            }
+            result => return result.map_err(|(_, error)| error),
+        }
+    }
+}
+
+fn prepare_image_inference_paths(
+    app: &tauri::AppHandle,
+    input_path: &str,
+    output_path: &str,
+    model_name: &str,
+) -> Result<(PathBuf, String), String> {
+    use crate::path_policy::{authorize_path, PathAccess};
+
+    // 输入和输出都来自 Renderer，先核对各自的读写权限。
+    let input = authorize_path(app, input_path, PathAccess::Read)?;
+    let output_path = authorize_path(app, output_path, PathAccess::Write)?
+        .to_string_lossy()
+        .into_owned();
+    if !input.is_file() {
+        return Err(format!("输入文件不存在: {input_path}"));
+    }
+
+    let models = models_dir()?;
+    let model_path = models.join(model_name);
+    if !model_path.is_file() {
+        return Err(format!(
+            "模型文件不存在: {}\n请将 .onnx 模型放入: {}",
+            model_name,
+            models.display()
+        ));
+    }
+    Ok((model_path, output_path))
+}
+
+/// 本地视频深度时序推理。只允许主窗口提交固定规格的项目视频暂存任务。
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn onnx_video_depth(
+    app: tauri::AppHandle,
+    webview: tauri::Webview,
+    project_id: String,
+    source_path: String,
+    project_root: String,
+    task_id: String,
+    width: usize,
+    height: usize,
+    frame_count: usize,
+    crop: video_depth::Crop,
+) -> Result<Value, String> {
+    video_depth::extract(app, webview, project_id, source_path, project_root, task_id,
+        video_depth::DepthSpec { width, height, frame_count, crop }).await
+}
+
 // ════════════════════════════════════════════════
 // Tauri 命令：图像超分
 // ════════════════════════════════════════════════
@@ -1218,43 +1133,18 @@ pub async fn image_upscale(
     task_id: String,
 ) -> Result<String, String> {
     crate::path_policy::ensure_trusted_caller(&webview)?;
-    // 输入输出都来自 Renderer；不校验等于任意文件读取与任意位置覆盖写
-    let input = crate::path_policy::authorize_path(
-        &app,
-        &input_path,
-        crate::path_policy::PathAccess::Read,
-    )?;
-    let output_path = crate::path_policy::authorize_path(
-        &app,
-        &output_path,
-        crate::path_policy::PathAccess::Write,
-    )?
-    .to_string_lossy()
-    .into_owned();
-    if !input.is_file() {
-        return Err(format!("输入文件不存在: {input_path}"));
-    }
-
-    let models = models_dir()?;
-    let model_path = models.join(&model_name);
-    if !model_path.is_file() {
-        return Err(format!(
-            "模型文件不存在: {}\n请将 .onnx 模型放入: {}",
-            model_name,
-            models.display()
-        ));
-    }
-
-    let mut config = get_or_probe_gpu_config(&model_path).await?;
+    let (model_path, output_path) =
+        prepare_image_inference_paths(&app, &input_path, &output_path, &model_name)?;
+    let config = get_or_probe_gpu_config(&model_path).await?;
 
     let extra = json!({
         "input_path": input_path,
         "output_path": output_path,
     });
 
-    match run_in_worker(
+    let value = run_in_worker_with_cpu_fallback(
         &app,
-        &config,
+        config,
         "upscale",
         &model_path,
         &extra,
@@ -1262,61 +1152,22 @@ pub async fn image_upscale(
         Some("image-upscale-progress"),
         300,
     )
-    .await
-    {
-        Ok(v) => {
-            let result = v.get("result").ok_or("超分响应缺少 result 字段")?;
-            let input_size = result
-                .get("input_size")
-                .and_then(|s| s.as_str())
-                .unwrap_or("?x?");
-            let output_size = result
-                .get("output_size")
-                .and_then(|s| s.as_str())
-                .unwrap_or("?x?");
-            let j = json!({
-                "output_path": output_path,
-                "input_size": input_size,
-                "output_size": output_size,
-            });
-            Ok(j.to_string())
-        }
-        Err((is_worker_err, e)) => {
-            if is_worker_err && config.ep == "directml" {
-                eprintln!("[onnxrt] DirectML Worker 失败: {e} → 标记 CPU 并重试");
-                config.ep = "cpu".to_string();
-                config.device_id = None;
-                config.device_name = None;
-                let _ = config.save();
-
-                match run_in_worker(
-                    &app,
-                    &config,
-                    "upscale",
-                    &model_path,
-                    &extra,
-                    &task_id,
-                    Some("image-upscale-progress"),
-                    300,
-                )
-                .await
-                {
-                    Ok(v) => {
-                        let result = v.get("result").ok_or("超分响应缺少 result 字段")?;
-                        let j = json!({
-                            "output_path": output_path,
-                            "input_size": result.get("input_size").and_then(|s| s.as_str()).unwrap_or("?x?"),
-                            "output_size": result.get("output_size").and_then(|s| s.as_str()).unwrap_or("?x?"),
-                        });
-                        Ok(j.to_string())
-                    }
-                    Err((_, e2)) => Err(e2),
-                }
-            } else {
-                Err(e)
-            }
-        }
-    }
+    .await?;
+    let result = value.get("result").ok_or("超分响应缺少 result 字段")?;
+    let input_size = result
+        .get("input_size")
+        .and_then(|s| s.as_str())
+        .unwrap_or("?x?");
+    let output_size = result
+        .get("output_size")
+        .and_then(|s| s.as_str())
+        .unwrap_or("?x?");
+    Ok(json!({
+        "output_path": output_path,
+        "input_size": input_size,
+        "output_size": output_size,
+    })
+    .to_string())
 }
 
 // ════════════════════════════════════════════════
@@ -1336,42 +1187,18 @@ pub async fn subject_matting(
     task_id: String,
 ) -> Result<String, String> {
     crate::path_policy::ensure_trusted_caller(&webview)?;
-    let input = crate::path_policy::authorize_path(
-        &app,
-        &input_path,
-        crate::path_policy::PathAccess::Read,
-    )?;
-    let output_path = crate::path_policy::authorize_path(
-        &app,
-        &output_path,
-        crate::path_policy::PathAccess::Write,
-    )?
-    .to_string_lossy()
-    .into_owned();
-    if !input.is_file() {
-        return Err(format!("输入文件不存在: {input_path}"));
-    }
-
-    let models = models_dir()?;
-    let model_path = models.join(&model_name);
-    if !model_path.is_file() {
-        return Err(format!(
-            "模型文件不存在: {}\n请将 .onnx 模型放入: {}",
-            model_name,
-            models.display()
-        ));
-    }
-
-    let mut config = get_or_probe_gpu_config(&model_path).await?;
+    let (model_path, output_path) =
+        prepare_image_inference_paths(&app, &input_path, &output_path, &model_name)?;
+    let config = get_or_probe_gpu_config(&model_path).await?;
 
     let extra = json!({
         "input_path": input_path,
         "output_path": output_path,
     });
 
-    match run_in_worker(
+    let value = run_in_worker_with_cpu_fallback(
         &app,
-        &config,
+        config,
         "matting",
         &model_path,
         &extra,
@@ -1379,63 +1206,21 @@ pub async fn subject_matting(
         None, // matting 无需进度（单次推理，很快）
         120,
     )
-    .await
-    {
-        Ok(v) => {
-            let result = v.get("result").ok_or("主体识别响应缺少 result 字段")?;
-            let subject_path = result
-                .get("subject_path")
-                .and_then(|s| s.as_str())
-                .unwrap_or(&output_path);
-            let input_size = result
-                .get("input_size")
-                .and_then(|s| s.as_str())
-                .unwrap_or("?x?");
-            let j = json!({
-                "subject_path": subject_path,
-                "input_size": input_size,
-            });
-            Ok(j.to_string())
-        }
-        Err((is_worker_err, e)) => {
-            if is_worker_err && config.ep == "directml" {
-                eprintln!("[onnxrt] DirectML Matting Worker 失败: {e} → 标记 CPU 并重试");
-                config.ep = "cpu".to_string();
-                config.device_id = None;
-                config.device_name = None;
-                let _ = config.save();
-
-                match run_in_worker(
-                    &app,
-                    &config,
-                    "matting",
-                    &model_path,
-                    &extra,
-                    &task_id,
-                    None,
-                    120,
-                )
-                .await
-                {
-                    Ok(v) => {
-                        let result = v.get("result").ok_or("主体识别响应缺少 result 字段")?;
-                        let subject_path = result
-                            .get("subject_path")
-                            .and_then(|s| s.as_str())
-                            .unwrap_or(&output_path);
-                        let j = json!({
-                            "subject_path": subject_path,
-                            "input_size": result.get("input_size").and_then(|s| s.as_str()).unwrap_or("?x?"),
-                        });
-                        Ok(j.to_string())
-                    }
-                    Err((_, e2)) => Err(e2),
-                }
-            } else {
-                Err(e)
-            }
-        }
-    }
+    .await?;
+    let result = value.get("result").ok_or("主体识别响应缺少 result 字段")?;
+    let subject_path = result
+        .get("subject_path")
+        .and_then(|s| s.as_str())
+        .unwrap_or(&output_path);
+    let input_size = result
+        .get("input_size")
+        .and_then(|s| s.as_str())
+        .unwrap_or("?x?");
+    Ok(json!({
+        "subject_path": subject_path,
+        "input_size": input_size,
+    })
+    .to_string())
 }
 
 // ════════════════════════════════════════════════
@@ -1497,7 +1282,7 @@ pub async fn speech_to_text(
         }
     }
 
-    let mut config = get_or_probe_gpu_config(&model_path).await?;
+    let config = get_or_probe_gpu_config(&model_path).await?;
 
     let extra = json!({
         "input_path": input_path,
@@ -1505,9 +1290,9 @@ pub async fn speech_to_text(
         "language": language.unwrap_or_default(),
     });
 
-    match run_in_worker(
+    let value = run_in_worker_with_cpu_fallback(
         &app,
-        &config,
+        config,
         "asr",
         &model_path,
         &extra,
@@ -1515,327 +1300,16 @@ pub async fn speech_to_text(
         Some("speech-to-text-progress"),
         ASR_TIMEOUT_SECS,
     )
-    .await
-    {
-        Ok(value) => parse_asr_result(&value),
-        Err((is_worker_err, error)) => {
-            if is_worker_err && config.ep == "directml" {
-                eprintln!("[onnxrt] DirectML ASR Worker 失败: {error} → 标记 CPU 并重试");
-                config.ep = "cpu".to_string();
-                config.device_id = None;
-                config.device_name = None;
-                let _ = config.save();
-
-                match run_in_worker(
-                    &app,
-                    &config,
-                    "asr",
-                    &model_path,
-                    &extra,
-                    &task_id,
-                    Some("speech-to-text-progress"),
-                    ASR_TIMEOUT_SECS,
-                )
-                .await
-                {
-                    Ok(value) => parse_asr_result(&value),
-                    Err((_, retry_error)) => Err(retry_error),
-                }
-            } else {
-                Err(error)
-            }
-        }
-    }
+    .await?;
+    parse_asr_result(&value)
 }
 
 // ════════════════════════════════════════════════
 // Tauri 命令：角色 8 向图自动拆分
 // ════════════════════════════════════════════════
 
-const DIRECTION_CELL_SIZE: u32 = 512;
-const DIRECTION_SUBJECT_MAX_SIZE: u32 = 448;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DirectionPlacement {
-    source_index: usize,
-    target_row: u32,
-    target_col: u32,
-    mirror: bool,
-}
-
-// 源图按 2 列 × 3 行、行优先编号：
-// 0=参考图，1=右侧，2=正面，3=背面，4=右下，5=左上。
-// 中心格保留参考图；其余三个缺失方向由水平镜像补齐。
-const DIRECTION_PLACEMENTS: [DirectionPlacement; 9] = [
-    DirectionPlacement {
-        source_index: 5,
-        target_row: 0,
-        target_col: 0,
-        mirror: false,
-    },
-    DirectionPlacement {
-        source_index: 3,
-        target_row: 0,
-        target_col: 1,
-        mirror: false,
-    },
-    DirectionPlacement {
-        source_index: 5,
-        target_row: 0,
-        target_col: 2,
-        mirror: true,
-    },
-    DirectionPlacement {
-        source_index: 1,
-        target_row: 1,
-        target_col: 0,
-        mirror: true,
-    },
-    DirectionPlacement {
-        source_index: 0,
-        target_row: 1,
-        target_col: 1,
-        mirror: false,
-    },
-    DirectionPlacement {
-        source_index: 1,
-        target_row: 1,
-        target_col: 2,
-        mirror: false,
-    },
-    DirectionPlacement {
-        source_index: 4,
-        target_row: 2,
-        target_col: 0,
-        mirror: false,
-    },
-    DirectionPlacement {
-        source_index: 2,
-        target_row: 2,
-        target_col: 1,
-        mirror: false,
-    },
-    DirectionPlacement {
-        source_index: 4,
-        target_row: 2,
-        target_col: 2,
-        mirror: true,
-    },
-];
-
-fn unique_sibling_png(input: &Path, suffix: &str) -> Result<PathBuf, String> {
-    let parent = input.parent().ok_or("无法解析输入图片目录".to_string())?;
-    let stem = input
-        .file_stem()
-        .and_then(|value| value.to_str())
-        .filter(|value| !value.is_empty())
-        .unwrap_or("image");
-
-    for index in 0..10_000u32 {
-        let numbered = if index == 0 {
-            format!("{stem}_{suffix}.png")
-        } else {
-            format!("{stem}_{suffix}_{index}.png")
-        };
-        let candidate = parent.join(numbered);
-        if !candidate.exists() {
-            return Ok(candidate);
-        }
-    }
-
-    Err("无法为 8 向图生成不冲突的输出文件名".to_string())
-}
-
-/// 键控底色：必须与 8 向图提示词里钉死的纯色背景一致（影视标准绿 #00B140）。
-/// 角色本身是绿色系时改用蓝幕：这里换 [0x00, 0x00, 0xFF]、SPILL_CHANNEL 换 2，
-/// 提示词里的色号同步换掉。品红这类双主通道的底色这套去反光不适用。
-const CHROMA_KEY_COLOR: [u8; 3] = [0x00, 0xB1, 0x40];
-/// 键控色的主通道下标，用于压掉溅在角色轮廓上的底色反光；#00B140 的主通道是 G。
-const CHROMA_KEY_SPILL_CHANNEL: usize = 1;
-/// 到键控色的 RGB 距离：≤SOLID 判定为纯背景，≥EDGE 判定为角色，中间线性羽化边缘。
-/// 模型出图有色偏、背景有布光渐变、再过一道压缩，所以不能按精确色值匹配。
-const CHROMA_KEY_SOLID_DISTANCE: f32 = 60.0;
-const CHROMA_KEY_EDGE_DISTANCE: f32 = 110.0;
-
-fn chroma_key_distance(pixel: &image::Rgba<u8>) -> f32 {
-    let dr = f32::from(pixel[0]) - f32::from(CHROMA_KEY_COLOR[0]);
-    let dg = f32::from(pixel[1]) - f32::from(CHROMA_KEY_COLOR[1]);
-    let db = f32::from(pixel[2]) - f32::from(CHROMA_KEY_COLOR[2]);
-    (dr * dr + dg * dg + db * db).sqrt()
-}
-
-/// 从四边 flood fill 抠掉键控底色。
-/// 只吃与边框连通的那片背景，角色身上的同色图案是孤岛，不会被一起抠掉。
-/// 源图不是键控底（老图、照片）时边框种子为空，整格原样保留。
-fn key_out_chroma_background(cell: &mut image::RgbaImage) {
-    let (width, height) = cell.dimensions();
-    if width == 0 || height == 0 {
-        return;
-    }
-
-    let distances: Vec<f32> = cell.pixels().map(chroma_key_distance).collect();
-    let mut keyed = vec![false; distances.len()];
-    let mut stack: Vec<usize> = Vec::new();
-
-    for y in 0..height {
-        for x in 0..width {
-            if x != 0 && y != 0 && x != width - 1 && y != height - 1 {
-                continue;
-            }
-            let index = (y * width + x) as usize;
-            if !keyed[index] && distances[index] < CHROMA_KEY_EDGE_DISTANCE {
-                keyed[index] = true;
-                stack.push(index);
-            }
-        }
-    }
-
-    while let Some(index) = stack.pop() {
-        let x = index as u32 % width;
-        let y = index as u32 / width;
-        // 减到 0 以下会绕成 u32::MAX，正好被下面的越界判断拦掉
-        for (neighbour_x, neighbour_y) in [
-            (x.wrapping_sub(1), y),
-            (x + 1, y),
-            (x, y.wrapping_sub(1)),
-            (x, y + 1),
-        ] {
-            if neighbour_x >= width || neighbour_y >= height {
-                continue;
-            }
-            let neighbour = (neighbour_y * width + neighbour_x) as usize;
-            if keyed[neighbour] || distances[neighbour] >= CHROMA_KEY_EDGE_DISTANCE {
-                continue;
-            }
-            keyed[neighbour] = true;
-            stack.push(neighbour);
-        }
-    }
-
-    let feather = (CHROMA_KEY_EDGE_DISTANCE - CHROMA_KEY_SOLID_DISTANCE).max(1.0);
-    for (index, pixel) in cell.pixels_mut().enumerate() {
-        if !keyed[index] {
-            continue;
-        }
-        let distance = distances[index];
-        if distance <= CHROMA_KEY_SOLID_DISTANCE {
-            pixel[3] = 0;
-            continue;
-        }
-        // 半透明的过渡像素：按色距羽化，并把底色反光压回另外两个通道的量级
-        let ratio = ((distance - CHROMA_KEY_SOLID_DISTANCE) / feather).clamp(0.0, 1.0);
-        pixel[3] = (f32::from(pixel[3]) * ratio).round() as u8;
-        let other_a = pixel[(CHROMA_KEY_SPILL_CHANNEL + 1) % 3];
-        let other_b = pixel[(CHROMA_KEY_SPILL_CHANNEL + 2) % 3];
-        pixel[CHROMA_KEY_SPILL_CHANNEL] = pixel[CHROMA_KEY_SPILL_CHANNEL].min(other_a.max(other_b));
-    }
-}
-
-fn alpha_bounds(image: &image::RgbaImage) -> Option<(u32, u32, u32, u32)> {
-    let mut min_x = image.width();
-    let mut min_y = image.height();
-    let mut max_x = 0;
-    let mut max_y = 0;
-    let mut found = false;
-
-    for (x, y, pixel) in image.enumerate_pixels() {
-        if pixel[3] == 0 {
-            continue;
-        }
-        found = true;
-        min_x = min_x.min(x);
-        min_y = min_y.min(y);
-        max_x = max_x.max(x);
-        max_y = max_y.max(y);
-    }
-
-    found.then_some((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
-}
-
-fn normalize_direction_cell(
-    subject: &image::RgbaImage,
-    source_index: usize,
-) -> Result<image::RgbaImage, String> {
-    let source_row = source_index / 2;
-    let source_col = source_index % 2;
-    let x0 = source_col as u32 * subject.width() / 2;
-    let x1 = (source_col as u32 + 1) * subject.width() / 2;
-    let y0 = source_row as u32 * subject.height() / 3;
-    let y1 = (source_row as u32 + 1) * subject.height() / 3;
-    let cell_width = x1.saturating_sub(x0);
-    let cell_height = y1.saturating_sub(y0);
-    let inset = (cell_width.min(cell_height) / 128).max(2);
-
-    if cell_width <= inset * 2 || cell_height <= inset * 2 {
-        return Err(format!("源图第 {} 块尺寸过小", source_index + 1));
-    }
-
-    let mut cell = image::imageops::crop_imm(
-        subject,
-        x0 + inset,
-        y0 + inset,
-        cell_width - inset * 2,
-        cell_height - inset * 2,
-    )
-    .to_image();
-    key_out_chroma_background(&mut cell);
-    let (trim_x, trim_y, trim_width, trim_height) = alpha_bounds(&cell)
-        .ok_or_else(|| format!("源图第 {} 块抠底后没剩下主体", source_index + 1))?;
-    let trimmed =
-        image::imageops::crop_imm(&cell, trim_x, trim_y, trim_width, trim_height).to_image();
-
-    let longest = trim_width.max(trim_height) as f64;
-    let scale = DIRECTION_SUBJECT_MAX_SIZE as f64 / longest;
-    let target_width = ((trim_width as f64 * scale).round() as u32).max(1);
-    let target_height = ((trim_height as f64 * scale).round() as u32).max(1);
-    Ok(image::imageops::resize(
-        &trimmed,
-        target_width,
-        target_height,
-        image::imageops::FilterType::Lanczos3,
-    ))
-}
-
-fn compose_character_direction_grid_image(
-    subject: &image::RgbaImage,
-) -> Result<image::RgbaImage, String> {
-    if subject.width() < 4 || subject.height() < 6 {
-        return Err("8 向图源图片尺寸不足，无法按 2×3 拆分".to_string());
-    }
-
-    let sprites = (0..6)
-        .map(|source_index| normalize_direction_cell(subject, source_index))
-        .collect::<Result<Vec<_>, _>>()?;
-    let grid_size = DIRECTION_CELL_SIZE * 3;
-    let mut grid = image::RgbaImage::new(grid_size, grid_size);
-
-    for placement in DIRECTION_PLACEMENTS {
-        let source = &sprites[placement.source_index];
-        let mirrored;
-        let sprite = if placement.mirror {
-            mirrored = image::imageops::flip_horizontal(source);
-            &mirrored
-        } else {
-            source
-        };
-        let cell_x = placement.target_col * DIRECTION_CELL_SIZE;
-        let cell_y = placement.target_row * DIRECTION_CELL_SIZE;
-        let x = cell_x + (DIRECTION_CELL_SIZE - sprite.width()) / 2;
-        let y = cell_y + (DIRECTION_CELL_SIZE - sprite.height()) / 2;
-        image::imageops::overlay(&mut grid, sprite, i64::from(x), i64::from(y));
-    }
-
-    Ok(grid)
-}
-
-fn compose_character_direction_grid(source_path: &Path, output_path: &Path) -> Result<(), String> {
-    let subject = image::open(source_path)
-        .map_err(|error| format!("读取 8 向图源图片失败: {error}"))?
-        .to_rgba8();
-    let grid = compose_character_direction_grid_image(&subject)?;
-    grid.save(output_path)
-        .map_err(|error| format!("保存角色 8 向宫格失败: {error}"))
-}
+mod direction_grid;
+use direction_grid::{compose_character_direction_grid, unique_sibling_png, DIRECTION_CELL_SIZE};
 
 /// 把 2×3 角色视图直接切图，生成由 9 个 512×512 单元组成的宫格图。
 /// 源图带透明通道时按主体裁掉留白，不带则整格铺满。
@@ -1868,332 +1342,4 @@ pub async fn character_direction_grid(
 }
 
 #[cfg(test)]
-mod direction_grid_tests {
-    use super::*;
-
-    fn test_directory(name: &str) -> PathBuf {
-        let unique = format!(
-            "ai-canvas-onnx-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("系统时间应晚于 UNIX epoch")
-                .as_nanos()
-        );
-        let directory = std::env::temp_dir().join(unique);
-        std::fs::create_dir_all(&directory).expect("应创建测试目录");
-        directory
-    }
-
-    #[cfg(windows)]
-    fn spawn_exit_process(exit_code: i32) -> Child {
-        Command::new("cmd")
-            .args(["/C", &format!("exit {exit_code}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("应启动退出测试进程")
-    }
-
-    #[cfg(not(windows))]
-    fn spawn_exit_process(exit_code: i32) -> Child {
-        Command::new("sh")
-            .args(["-c", &format!("exit {exit_code}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("应启动退出测试进程")
-    }
-
-    #[cfg(windows)]
-    fn spawn_stalled_process() -> Child {
-        Command::new("cmd")
-            .args(["/C", "ping 127.0.0.1 -n 30 >NUL"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("应启动超时测试进程")
-    }
-
-    #[cfg(not(windows))]
-    fn spawn_stalled_process() -> Child {
-        Command::new("sh")
-            .args(["-c", "sleep 30"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("应启动超时测试进程")
-    }
-
-    #[test]
-    fn direction_mapping_matches_confirmed_layout() {
-        let source_indices = DIRECTION_PLACEMENTS.map(|placement| placement.source_index);
-        let mirror_flags = DIRECTION_PLACEMENTS.map(|placement| placement.mirror);
-
-        assert_eq!(source_indices, [5, 3, 5, 1, 0, 1, 4, 2, 4]);
-        assert_eq!(
-            mirror_flags,
-            [false, false, true, true, false, false, false, false, true]
-        );
-    }
-
-    #[test]
-    fn validates_model_name_and_rejects_html_payload() {
-        assert!(validate_model_name("rmbg-1.4.onnx").is_ok());
-        assert!(validate_model_name("../rmbg-1.4.onnx").is_err());
-        assert!(validate_model_name("rmbg-1.4.bin").is_err());
-        assert!(validate_model_name("nested/model.onnx").is_err());
-
-        // 辅助文件只允许逐个登记过的名字
-        assert!(validate_model_name("sensevoice-vocab.txt").is_ok());
-        assert!(validate_model_name("sensevoice-tokens.txt").is_err());
-        assert!(validate_model_name("../../secrets/mcp/token").is_err());
-
-        let directory = test_directory("validation");
-        let model_path = directory.join("model.onnx");
-        std::fs::write(&model_path, b"<!doctype html><html>not a model</html>")
-            .expect("应写入测试文件");
-        assert!(validate_onnx_file(&model_path, None)
-            .expect_err("HTML 内容应被拒绝")
-            .contains("HTML"));
-        std::fs::remove_dir_all(directory).expect("应清理测试目录");
-    }
-
-    #[test]
-    fn speech_models_use_pinned_official_urls_and_complete_digests() {
-        let manifest: Value = serde_json::from_str(include_str!("../../../../src/constants/localSpeechModels.json")).unwrap();
-        let revision = manifest["revision"].as_str().unwrap();
-        assert_eq!(revision.len(), 40);
-        assert_eq!(manifest["assets"].as_array().unwrap().len(), 2);
-        for name in ["sensevoice-small-int8.onnx", "sensevoice-vocab.txt"] {
-            let asset = speech_model_asset(name).unwrap();
-            assert!(asset.url.starts_with("https://huggingface.co/OpenVoiceOS/sensevoice-small-onnx/resolve/"));
-            assert!(asset.url.contains(&format!("/resolve/{revision}/")));
-            assert!(!asset.url.contains("/main/"));
-            assert!(asset.bytes > 0);
-            assert_eq!(asset.sha256.len(), 64);
-            assert!(asset.sha256.bytes().all(|value| value.is_ascii_hexdigit()));
-            assert!(validate_speech_model_url(asset, &asset.url).is_ok());
-            assert!(validate_speech_model_url(asset, "https://example.test/model.onnx").is_err());
-        }
-    }
-
-    #[test]
-    fn two_failed_sources_keep_both_safe_reasons_within_display_limit() {
-        use crate::model_mirror::Source;
-        let message = model_source_failures(
-            Source::Mirror, "模型下载返回 HTTP 503",
-            Source::Official, "模型文件校验失败，请检查模型下载来源",
-        );
-        assert!(message.contains("国内镜像失败：模型下载返回 HTTP 503"));
-        assert!(message.contains("官方源失败：模型文件校验失败"));
-        let long = "网络异常🌐".repeat(500);
-        let message = model_source_failures(Source::Official, &long, Source::Mirror, &long);
-        assert!(format!("语音模型下载失败：{message}").encode_utf16().count() <= 400);
-    }
-
-    #[test]
-    fn speech_cache_requires_exact_bytes_and_sha256_before_reuse() {
-        let directory = test_directory("speech-integrity");
-        let path = directory.join("speech.onnx");
-        let asset = SpeechModelAsset {
-            name: "test.onnx".into(), url: "https://example.test/test.onnx".into(),
-            bytes: 4, sha256: format!("{:x}", Sha256::digest(b"good")),
-        };
-        assert_eq!(verified_speech_model_size(&path, &asset, None, None).unwrap(), None);
-        std::fs::write(&path, b"good").unwrap();
-        assert_eq!(verified_speech_model_size(&path, &asset, None, None).unwrap(), Some(4));
-        assert_eq!(verified_speech_model_size(&path, &asset, Some("text/html"), None).unwrap(), None);
-        std::fs::write(&path, b"bad!").unwrap();
-        assert_eq!(verified_speech_model_size(&path, &asset, None, None).unwrap(), None);
-        std::fs::write(&path, b"goo").unwrap();
-        assert_eq!(verified_speech_model_size(&path, &asset, None, None).unwrap(), None);
-        std::fs::write(&path, b"version https://git-lfs.github.com/spec/v1").unwrap();
-        assert_eq!(verified_speech_model_size(&path, &asset, None, None).unwrap(), None);
-        std::fs::write(&path, b"good").unwrap();
-        let task_id = "speech-integrity-cancel";
-        crate::file_transfer::cancel_file_transfer(task_id.into()).unwrap();
-        assert_eq!(verified_speech_model_size(&path, &asset, None, Some(task_id)).unwrap_err(), "文件传输已取消");
-        crate::file_transfer::clear_cancelled(task_id);
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn managed_model_removal_rejects_unknown_names_and_directories() {
-        let directory = test_directory("managed-removal");
-        let model = directory.join("rmbg-1.4.onnx");
-        let unrelated = directory.join("private.txt");
-        std::fs::write(&model, b"model").expect("应写入模型文件");
-        std::fs::write(&unrelated, b"private").expect("应写入无关文件");
-
-        assert!(remove_managed_model(&directory, "../private.txt").is_err());
-        assert!(remove_managed_model(&directory, "private.txt").is_err());
-        assert!(unrelated.is_file());
-        remove_managed_model(&directory, "rmbg-1.4.onnx").expect("应删除已登记模型");
-        assert!(!model.exists());
-        remove_managed_model(&directory, "rmbg-1.4.onnx").expect("重复删除应成功");
-
-        std::fs::create_dir(&model).expect("应创建同名目录");
-        assert!(remove_managed_model(&directory, "rmbg-1.4.onnx").is_err());
-        assert!(model.is_dir());
-        std::fs::remove_dir_all(directory).expect("应清理测试目录");
-    }
-
-    #[test]
-    fn reaps_normal_failed_and_timed_out_children_twenty_times_each() {
-        for exit_code in [0, 7] {
-            for _ in 0..20 {
-                let mut child = spawn_exit_process(exit_code);
-                reap_child(&mut child, WORKER_EXIT_GRACE);
-                assert!(child.try_wait().expect("应读取退出状态").is_some());
-            }
-        }
-
-        for _ in 0..20 {
-            let mut child = spawn_stalled_process();
-            reap_child(&mut child, Duration::from_millis(20));
-            assert!(child.try_wait().expect("应读取退出状态").is_some());
-        }
-    }
-
-    #[test]
-    fn worker_cleanup_does_not_block_async_runtime() {
-        tauri::async_runtime::block_on(async {
-            let cleanup = tauri::async_runtime::spawn_blocking(|| {
-                let mut child = spawn_stalled_process();
-                reap_child(&mut child, Duration::from_millis(500));
-            });
-
-            let started = Instant::now();
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            assert!(
-                started.elapsed() < Duration::from_millis(300),
-                "阻塞回收不应占用 async runtime"
-            );
-            cleanup.await.expect("阻塞回收任务应完成");
-        });
-    }
-
-    #[test]
-    fn composition_creates_three_by_three_transparent_grid() {
-        let mut subject = image::RgbaImage::new(200, 300);
-        let colors = [
-            [220, 20, 20, 255],
-            [20, 220, 20, 255],
-            [20, 20, 220, 255],
-            [220, 220, 20, 255],
-            [220, 20, 220, 255],
-            [20, 220, 220, 255],
-        ];
-
-        for (source_index, color) in colors.into_iter().enumerate() {
-            let row = source_index / 2;
-            let col = source_index % 2;
-            for y in (row as u32 * 100 + 20)..(row as u32 * 100 + 80) {
-                for x in (col as u32 * 100 + 20)..(col as u32 * 100 + 80) {
-                    subject.put_pixel(x, y, image::Rgba(color));
-                }
-            }
-        }
-
-        let grid = compose_character_direction_grid_image(&subject).expect("应成功合成宫格");
-        assert_eq!(grid.dimensions(), (1536, 1536));
-        assert_eq!(grid.get_pixel(0, 0)[3], 0);
-
-        let expected_sources = [5usize, 3, 5, 1, 0, 1, 4, 2, 4];
-        for (target_index, source_index) in expected_sources.into_iter().enumerate() {
-            let row = target_index / 3;
-            let col = target_index % 3;
-            let pixel = grid.get_pixel(col as u32 * 512 + 256, row as u32 * 512 + 256);
-            assert_eq!(pixel.0, colors[source_index]);
-        }
-    }
-
-    /// 不做主体识别后源图整张不透明，仍应按 2×3 切图落到正确的 9 个格子
-    #[test]
-    fn composition_slices_opaque_source_without_matting() {
-        let mut subject = image::RgbaImage::new(200, 300);
-        // 都远离键控色，避免被抠底逻辑碰到，这里只验证切格
-        let colors = [
-            [220, 20, 20, 255],
-            [120, 20, 220, 255],
-            [20, 20, 220, 255],
-            [220, 220, 20, 255],
-            [220, 20, 220, 255],
-            [20, 220, 220, 255],
-        ];
-
-        for (x, y, pixel) in subject.enumerate_pixels_mut() {
-            let source_index = (y / 100 * 2 + x / 100) as usize;
-            *pixel = image::Rgba(colors[source_index]);
-        }
-
-        let grid = compose_character_direction_grid_image(&subject).expect("应成功合成宫格");
-        assert_eq!(grid.dimensions(), (1536, 1536));
-        // 单元格 512、主体最长边 448，四角留白仍是透明的
-        assert_eq!(grid.get_pixel(0, 0)[3], 0);
-
-        let expected_sources = [5usize, 3, 5, 1, 0, 1, 4, 2, 4];
-        for (target_index, source_index) in expected_sources.into_iter().enumerate() {
-            let row = target_index / 3;
-            let col = target_index % 3;
-            let pixel = grid.get_pixel(col as u32 * 512 + 256, row as u32 * 512 + 256);
-            assert_eq!(pixel.0, colors[source_index]);
-        }
-    }
-
-    /// 键控底色被抠掉、主体被裁到边界；角色身上同为键控色的图案不连通边框，必须活下来
-    #[test]
-    fn chroma_key_removes_background_but_keeps_key_colored_island() {
-        let key = [
-            CHROMA_KEY_COLOR[0],
-            CHROMA_KEY_COLOR[1],
-            CHROMA_KEY_COLOR[2],
-            255,
-        ];
-        let colors = [
-            [220, 20, 20, 255],
-            [120, 20, 220, 255],
-            [20, 20, 220, 255],
-            [220, 220, 20, 255],
-            [220, 20, 220, 255],
-            [20, 220, 220, 255],
-        ];
-
-        let mut subject = image::RgbaImage::from_pixel(200, 300, image::Rgba(key));
-        for (source_index, subject_color) in colors.into_iter().enumerate() {
-            let cell_x = (source_index as u32 % 2) * 100;
-            let cell_y = (source_index as u32 / 2) * 100;
-            // 30×30 主体，正中挖一块 10×10 的键控色图案（角色身上的绿）
-            for y in 35..65u32 {
-                for x in 35..65u32 {
-                    let inside_island = (45..55).contains(&x) && (45..55).contains(&y);
-                    let color = if inside_island { key } else { subject_color };
-                    subject.put_pixel(cell_x + x, cell_y + y, image::Rgba(color));
-                }
-            }
-        }
-
-        let grid = compose_character_direction_grid_image(&subject).expect("应成功合成宫格");
-        let expected_sources = [5usize, 3, 5, 1, 0, 1, 4, 2, 4];
-        for (target_index, source_index) in expected_sources.into_iter().enumerate() {
-            let center_x = (target_index as u32 % 3) * 512 + 256;
-            let center_y = (target_index as u32 / 3) * 512 + 256;
-
-            // 主体中心那块键控色图案没被抠掉
-            assert_eq!(grid.get_pixel(center_x, center_y).0, key);
-            // 背景抠干净后主体被裁到 30×30 再放大，中心 +150 仍落在主体上
-            // （取图案与主体边缘的中点，避开 Lanczos 放大在两侧边界的过渡带）
-            assert_eq!(
-                grid.get_pixel(center_x + 150, center_y).0,
-                colors[source_index]
-            );
-            // 抠掉的背景不该跟着主体一起放大进格子
-            assert_eq!(grid.get_pixel(center_x + 240, center_y)[3], 0);
-        }
-    }
-}
+mod direction_grid_tests;

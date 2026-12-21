@@ -3,12 +3,12 @@ import type { NativeProjectUpdateJournal } from './indexedDb/nativeProjectReposi
 import type { ProjectModelTransferImportJournal } from '../types/projectModelTransfer';
 import { remove } from '@tauri-apps/plugin-fs';
 import { configValuesEqual } from './configPatch';
-import { captureNativeProjectArchive, verifyNativeGlobalRecoverySources } from './nativeProjectArchiveService';
+import { captureNativeProjectArchive, verifyNativeGlobalRecoverySources } from './projectTransfer/nativeProjectArchiveService';
 import { applyNativeGlobalRecoveryFiles } from './nativeProjectAssetRecovery';
-import { createBoundProjectModelArchiveExportPort, createBoundProjectModelArchiveImportPort } from './projectModelArchiveNativePort';
+import { createBoundProjectModelArchiveExportPort, createBoundProjectModelArchiveImportPort } from './projectTransfer/projectModelArchiveNativePort';
 import { listNativeContentRecoveryPoints } from './indexedDb/nativeProjectRepository';
 import { nativeUpdateInventory, openNativeUpdateBackup, verifyNativeRestoreAssets, verifyNativeUpdateBackup } from './nativeProjectUpdateMedia';
-import { prepareProjectModelArchiveCapture } from './projectModelArchiveService';
+import { prepareProjectModelArchiveCapture } from './projectTransfer/projectModelArchiveService';
 import { verifyNativeMissingAssetBackups } from './nativeMissingAssetBackup';
 
 /** 不能由 caller 提交回执代替；重新读取原生备份、原材料及已发布的目标文件。 */
@@ -38,7 +38,7 @@ export async function verifyNativeProjectUpdateCommit(operation: NativeProjectUp
   if (operation.recoveryState && !configValuesEqual(nativeUpdateInventory(frozenAssets), operation.recoveryState.assets)) throw new Error('恢复副本素材在更新前发生变化');
   const backup = await openNativeUpdateBackup(operation.projectId, operation.backup);
   try {
-    const projected = await prepareProjectModelArchiveCapture(recovery, frozenAssets, backup.source.snapshot.media);
+    const projected = await prepareProjectModelArchiveCapture(recovery, frozenAssets, backup.source.snapshot.media, 'snapshot');
     if (!configValuesEqual(backup.source.snapshot, projected.snapshot)
       || !configValuesEqual(backup.source.payload.videoEditor, projected.payload.videoEditor)
       || !configValuesEqual(backup.source.payload.assetMetadata, projected.payload.assetMetadata)

@@ -25,6 +25,37 @@ const permissionId = (entry: Capability['permissions'][number]) => (
 );
 
 describe('native application command ACL configuration', () => {
+  it('limits Sculta to the local main window in both ACL and command checks', () => {
+    const granted = capabilities.filter((cap) => cap.permissions.map(permissionId).includes('allow-director-sculta'));
+    expect(granted).toHaveLength(1);
+    expect(granted[0]).toMatchObject({ local: true, windows: ['main'], permissions: ['allow-director-sculta'] });
+    expect(granted[0].webviews).toBeUndefined();
+    expect(granted[0].remote).toBeUndefined();
+    const directory = new URL('../../src-tauri/permissions/', import.meta.url);
+    expect(readdirSync(directory).filter((file) => file.endsWith('.toml')
+      && readFileSync(new URL(file, directory), 'utf8').includes('"director_sculta"'))).toEqual(['director-sculta.toml']);
+    const source = readFileSync(new URL('../../src-tauri/src/director/blender_runtime/sculta.rs', import.meta.url), 'utf8');
+    expect(source).toContain('ensure_trusted_caller(&webview)?');
+    expect(source).toContain('webview.label() != "main"');
+  });
+
+  it('restricts file job control to the local main window with a native origin check', () => {
+    const granted = capabilities.filter((cap) => cap.permissions.map(permissionId).includes('allow-file-job-control'));
+    expect(granted).toHaveLength(1);
+    expect(granted[0]).toMatchObject({
+      identifier: 'file-job-control', local: true, windows: ['main'], permissions: ['allow-file-job-control'],
+    });
+    expect(granted[0].webviews).toBeUndefined();
+    expect(granted[0].remote).toBeUndefined();
+    const directory = new URL('../../src-tauri/permissions/', import.meta.url);
+    const allowed = readdirSync(directory).filter((name) => name.endsWith('.toml')
+      && readFileSync(new URL(name, directory), 'utf8').includes('"control_file_job"'));
+    expect(allowed).toEqual(['file-job-control.toml']);
+    const guard = readFileSync(new URL('../../src-tauri/src/file_job/control.rs', import.meta.url), 'utf8');
+    expect(guard).toContain('ensure_trusted_caller(&webview)?');
+    expect(guard).toContain('webview.label() != "main"');
+  });
+
   it('preserves the existing first-party window grants without remote or wildcard scope', () => {
     const capability = capabilities.find((entry) => entry.identifier === 'default');
     expect(capability).toBeDefined();

@@ -1,5 +1,7 @@
 import { openDB, STORE_METADATA } from '../indexedDb/schema';
 import { joinPath } from './core';
+import { isNativePlacedImagePath, readNativeRootMediaProof } from '../ai/nativeMedia/nativeMediaContentPath';
+import { hasC0ControlCharacters } from '../../utils/controlCharacters';
 
 const normalizePath = (path: string): string => path.replace(/\\/g, '/').replace(/^\/\/\?\/UNC\//i, '//')
   .replace(/^\/\/\?\//, '').replace(/\/+$/, '');
@@ -39,16 +41,77 @@ export interface UndoTrashEntry {
 }
 
 const prefix = (directory: string) => `undo-trash-v1:${encodeURIComponent(trashPathKey(directory))}:`;
+const storageCleanupRelativeDirectory = 'AppData/StorageCleanup';
+export const storageCleanupDirectory = (root: string): string => joinPath(root, storageCleanupRelativeDirectory);
 const activeMoves = new Set<string>();
-export const isUndoTrashName = (name: string): boolean => /^\d+-[a-f0-9-]{36}-[^/\\\0]+$/i.test(name);
+const shortUndoTrashName = /^\d+-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+export const isUndoTrashName = (name: string): boolean => shortUndoTrashName.test(name) || /^\d+-[a-f0-9-]{36}-[^/\\\0]+$/i.test(name);
+
+const uuid = '[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}';
+const nativeImageTrashName = new RegExp(`^native-image-${uuid}\\.(?:png|jpg|jpeg|webp|gif|svg|avif|bmp|tif|tiff|heic|heif)$`);
+const ownerId = new RegExp(`^p2-${uuid}$`);
+const canvasIdPattern = new RegExp(`^c2-${uuid}$`);
+const storageId = new RegExp(`^r2-${uuid}$`);
+const artifactId = new RegExp(`^native-media-${uuid}(?:-[1-9][0-9]{0,2})?$`);
+const nativeImageTrashKey = (projectId: string, artifact: string) => `undo-native-image-v1:${projectId}:${artifact}`;
+
+export interface NativeImageTrashIntent {
+  projectId: string;
+  canvasId: string;
+  nodeId: string;
+  rootRef: string;
+  artifactId: string;
+  originalRelativePath: string;
+  stagedName: string;
+  sha256: string;
+  bytes: number;
+}
+
+function isNativeImageTrashIntent(value: NativeImageTrashIntent): boolean {
+  return !!value && ownerId.test(value.projectId) && storageId.test(value.rootRef) && artifactId.test(value.artifactId)
+    && canvasIdPattern.test(value.canvasId) && typeof value.nodeId === 'string' && value.nodeId.length > 0
+    && value.nodeId.length <= 256 && !hasC0ControlCharacters(value.nodeId)
+    && isNativePlacedImagePath(value.originalRelativePath) && nativeImageTrashName.test(value.stagedName)
+    && value.originalRelativePath.split('.').at(-1)?.toLowerCase() === value.stagedName.split('.').at(-1)
+    && !!readNativeRootMediaProof({ bytes: value.bytes, sha256: value.sha256 });
+}
+
+/** Identities and relative locations only. Never persist the filesystem root or allow generic restore. */
+export async function readNativeImageTrashIntent(projectId: string, artifact: string): Promise<NativeImageTrashIntent | undefined> {
+  if (!ownerId.test(projectId) || !artifactId.test(artifact)) throw new Error('生成图片回收身份无效');
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_METADATA, 'readonly');
+    const key = nativeImageTrashKey(projectId, artifact);
+    const request = tx.objectStore(STORE_METADATA).get(key);
+    tx.oncomplete = () => {
+      const row = request.result as (NativeImageTrashIntent & { id: string }) | undefined;
+      if (!row) resolve(undefined);
+      else if (row.id === key && row.projectId === projectId && row.artifactId === artifact && isNativeImageTrashIntent(row)) resolve(row);
+      else reject(new Error('生成图片回收记录无效'));
+    };
+    tx.onabort = () => reject(tx.error ?? new Error('生成图片回收记录读取失败'));
+  });
+}
+
+/** Must be called while holding the native project mutation fence, before receiving the move. */
+export async function prepareNativeImageTrashIntent(intent: NativeImageTrashIntent): Promise<void> {
+  if (!isNativeImageTrashIntent(intent)) throw new Error('生成图片回收记录无效');
+  const { projectId, canvasId, nodeId, rootRef, artifactId, originalRelativePath, stagedName, bytes, sha256 } = intent;
+  const row = { id: nativeImageTrashKey(projectId, artifactId), projectId, canvasId, nodeId, rootRef, artifactId, originalRelativePath, stagedName, bytes, sha256 };
+  await writeJournal((store) => { store.add(row); });
+}
 
 export const isUndoTrashMoveActive = (entry: UndoTrashEntry): boolean => activeMoves.has(entry.id);
 
 function toEntry(directory: string, row: JournalRow): UndoTrashEntry {
-  const root = directory.replace(/\\/g, '/').slice(0, -'/.trash'.length);
+  const normalized = directory.replace(/\\/g, '/').replace(/\/+$/, '');
+  const suffix = normalized.endsWith(`/${storageCleanupRelativeDirectory}`) ? `/${storageCleanupRelativeDirectory}` : '/.trash';
+  const root = normalized.endsWith(suffix) ? normalized.slice(0, -suffix.length) : '';
   const { originalRelativePath, stagedName } = row;
-  if (typeof originalRelativePath !== 'string' || !originalRelativePath || originalRelativePath.split('/').some((part) => !part || part === '..' || part === '.' || part.toLowerCase() === '.trash')
-    || typeof stagedName !== 'string' || !stagedName.endsWith(`-${originalRelativePath.split('/').at(-1)}`)
+  if (!root || typeof originalRelativePath !== 'string' || !originalRelativePath || originalRelativePath.split('/').some((part) => !part || part === '..' || part === '.' || part.toLowerCase() === '.trash')
+    || isPathInsideDir(joinPath(root, originalRelativePath), storageCleanupDirectory(root))
+    || typeof stagedName !== 'string' || !shortUndoTrashName.test(stagedName) && !stagedName.endsWith(`-${originalRelativePath.split('/').at(-1)}`)
     || /[\\:\0]/.test(originalRelativePath) || !isUndoTrashName(stagedName)
     || row.id !== `${prefix(directory)}${stagedName}`) throw new Error('节点暂存记录无效');
   const stagedAt = Number(stagedName.split('-')[0]);
@@ -81,14 +144,14 @@ async function writeJournal(update: (store: IDBObjectStore) => void): Promise<vo
 }
 
 export async function stageUndoTrashMove(directory: string, originalRelativePath: string, stagedName: string,
-  move: () => Promise<boolean>): Promise<boolean> {
+  move: (entry: UndoTrashEntry) => Promise<boolean>): Promise<boolean> {
   const row = { id: `${prefix(directory)}${stagedName}`, originalRelativePath, stagedName };
   const entry = toEntry(directory, row);
   activeMoves.add(entry.id);
   try {
     // 先提交原路径身份。移动失败时也保留意图，因为 IPC 失败时文件可能已经移动。
     await writeJournal((store) => { store.add(row); });
-    const moved = await move();
+    const moved = await move(entry);
     if (!moved) await forgetUndoTrashEntry(entry);
     return moved;
   } finally { activeMoves.delete(entry.id); }
@@ -112,6 +175,8 @@ export function relativeUndoTrashPath(path: string, directory: string): string |
 export function isUndoTrashPathProtected(path: string, directory: string, entries: readonly UndoTrashEntry[],
   references: ReadonlySet<string>): boolean {
   const top = relativeUndoTrashPath(path, directory)?.split('/')[0];
+  // These belong to the receipt-aware lane, never generic cleanup or its expiry policy.
+  if (top && nativeImageTrashName.test(top.toLowerCase())) return true;
   const entry = top && entries.find((item) => trashPathKey(item.stagedPath) === trashPathKey(joinPath(directory, top)));
   if (!entry) return !top || isUndoTrashName(top);
   const original = originalUndoTrashPath(entry, path);

@@ -16,6 +16,7 @@ import type { StoryGraphAssetOption, StoryGraphCandidateSelection, StoryGraphEvi
 import type { ProjectWindowContext } from './projectWindow';
 import type { SeriesSplitSkillOption } from '../services/seriesSplitSkillService';
 
+export type NovelWriterProjectLinkState = 'unlinked' | 'linked' | 'syncing';
 export type WorkbenchEditorTab = 'outline' | 'original' | 'script' | 'creative' | 'characters' | 'scenes' | 'props' | 'story-graph';
 export type WorkbenchPendingAction = { type: 'close' } | { type: 'switch'; episodeId: string };
 export interface WorkbenchCreativeDraft {
@@ -44,6 +45,7 @@ export interface ScriptWorkbenchSnapshot {
   windowContext?: ProjectWindowContext | null;
   sessionId: string; revision: number; acceptedEditSequence: number; draftVersion: number;
   series: { id: string; name: string; hasScript: boolean; hasOriginal: boolean; originalAddedAt?: number; updatedAt?: number; exchangeEpoch?: number } | null;
+  novelWriterLinkState?: NovelWriterProjectLinkState;
   episodes: Array<{ id: string; name: string; scriptLength: number; hasOutline: boolean; contentPending?: boolean }>;
   currentEpisode: WorkbenchEpisode | null;
   canvasProjectId: string | null;
@@ -81,6 +83,8 @@ export interface ScriptWorkbenchSnapshot {
   sourceLocation?: StoryGraphEvidence & { sequence: number };
   theme?: 'dark' | 'light'; language?: AppConfig['language']; appearance: AppearanceUiSnapshot;
   detached: boolean; openingWindow: boolean;
+  /** 仅由主窗口发出，独立窗口以原会话回传最后一次输入。 */
+  appCloseRequestId?: string;
 }
 
 export type ScriptWorkbenchAction =
@@ -93,7 +97,8 @@ export type ScriptWorkbenchAction =
   | { type: 'select_episode'; episodeId: string }
   | { type: 'reload_episode' }
   | { type: 'set_tab'; tab: WorkbenchEditorTab }
-  | { type: 'save' } | { type: 'close' } | { type: 'dock' } | { type: 'detach' }
+  | { type: 'save'; rebuildScriptFile?: true }
+  | { type: 'close'; appCloseRequestId?: string } | { type: 'dock' } | { type: 'detach' }
   | { type: 'cancel_pending' } | { type: 'discard_pending' } | { type: 'save_pending' }
   | { type: 'open_split' } | { type: 'close_split' }
   | { type: 'read_split_material'; part: SeriesSourcePart }

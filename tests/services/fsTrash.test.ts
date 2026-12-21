@@ -54,9 +54,24 @@ import {
   recoverUndoTrashReferences,
   resolveNodeUndoTrashPaths,
   restoreFromUndoTrash,
+  restoreUndoTrashForHistory,
   waitForPendingNodeFileDeletions,
 } from '../../src/services/fs/trash';
-import { readUndoTrashEntries } from '../../src/services/fs/undoTrashJournal';
+import { isUndoTrashPathProtected, prepareNativeImageTrashIntent, readNativeImageTrashIntent, readUndoTrashEntries } from '../../src/services/fs/undoTrashJournal';
+
+it('生成图片回收意图使用独立相对身份，普通清理和普通撤销不能消费它', async () => {
+  const intent = { projectId: 'p2-12345678-9012-4567-8901-234567890123', rootRef: 'r2-22345678-9012-4567-8901-234567890123',
+    canvasId: 'c2-52345678-9012-4567-8901-234567890123', nodeId: 'generated',
+    artifactId: 'native-media-32345678-9012-4567-8901-234567890123', originalRelativePath: 'Group 2/Generated.PNG',
+    stagedName: 'native-image-42345678-9012-4567-8901-234567890123.png', sha256: 'a'.repeat(64), bytes: 42 };
+  const directory = 'D:/disposable/.trash';
+  await expect(prepareNativeImageTrashIntent({ ...intent, originalRelativePath: 'D:/outside.png' })).rejects.toThrow();
+  await prepareNativeImageTrashIntent(intent);
+  await expect(readNativeImageTrashIntent(intent.projectId, intent.artifactId)).resolves.toMatchObject(intent);
+  await expect(readUndoTrashEntries(directory)).resolves.toEqual([]);
+  expect(isUndoTrashPathProtected(`${directory}/${intent.stagedName}`, directory, [], new Set())).toBe(true);
+  expect(isUndoTrashPathProtected(`${directory}/user.png`, directory, [], new Set())).toBe(false);
+});
 
 describe('显式资产删除的回收站结果', () => {
   beforeEach(() => {
@@ -186,6 +201,29 @@ describe('undo trash media moves', () => {
     await expect(restoreFromUndoTrash(originalPath)).resolves.toBe(false);
   });
 
+  it.each(['a'.repeat(235), '猫'.repeat(80)])('长原名可以按日志恢复，暂存名不超过文件系统限制', async (base) => {
+    const path = `D:/project/media/${base}.png`;
+    await moveToUndoTrash(path);
+    const staged = fsMocks.rename.mock.calls[0][1] as string;
+    expect(staged.split('/').at(-1)).toMatch(/^\d+-[a-f0-9-]{36}$/i);
+    fsMocks.exists.mockImplementation(async (candidate: string) => candidate === staged || !candidate.includes('/.trash/') && candidate !== path);
+    await expect(restoreFromUndoTrash(path)).resolves.toBe(true);
+    expect(fsMocks.rename).toHaveBeenLastCalledWith(staged, path);
+  });
+
+  it('只有原件与暂存件同时存在才报告占用，移走占用文件后可重试', async () => {
+    const path = 'D:/project/media/name-in-use.png';
+    await moveToUndoTrash(path);
+    const staged = fsMocks.rename.mock.calls[0][1];
+    fsMocks.exists.mockImplementation(async (candidate: string) => candidate === staged || !candidate.includes('/.trash/'));
+    await expect(restoreUndoTrashForHistory(path)).resolves.toBe('occupied');
+    expect(fsMocks.rename).toHaveBeenCalledTimes(1);
+    fsMocks.exists.mockImplementation(async (candidate: string) => candidate === staged || candidate !== path && !candidate.includes('/.trash/'));
+    await expect(restoreUndoTrashForHistory(path)).resolves.toBe('restored');
+    fsMocks.exists.mockImplementation(async (candidate: string) => !candidate.includes('/.trash/'));
+    await expect(restoreUndoTrashForHistory(path)).resolves.toBe('untracked');
+  });
+
   it('等待接口能挡住"还原跑在暂存前面"的竞争', async () => {
     const originalPath = 'D:/project/media/slow-video.mp4';
     let finishRename: (() => void) | null = null;
@@ -227,6 +265,17 @@ describe('删除节点文件的项目归属校验', () => {
     expect(fsMocks.rename).not.toHaveBeenCalled();
     expect(coreMocks.invoke).not.toHaveBeenCalled();
     expect(coreMocks.notifyProjectDiskChanged).not.toHaveBeenCalled();
+  });
+
+  it('视频手选参考和本地预览保留共享文件，删除视频节点本身不回收借用的素材', async () => {
+    const image = 'D:/data/project-b/frame.png';
+    const preview = 'D:/data/project-b/preview.png';
+    const data = { videoReferences: [{ url: 'file:///D:/data/project-b/frame.png', previewUrl: preview },
+      { url: 'https://example.com/reference.png' }, { url: 'asset://provider-asset' }] };
+    const keep = collectNodeFileReferences(data);
+    expect(keep).toEqual(new Set([image, preview]));
+    expect(await resolveNodeUndoTrashPaths(data, 'project-b')).toEqual([]);
+    expect(await resolveNodeUndoTrashPaths({ filePath: image.toUpperCase() }, 'project-b', keep)).toEqual([]);
   });
 
   it('路径归属判定兼容反斜杠、大小写与同前缀目录', () => {
@@ -305,6 +354,12 @@ describe('删除节点文件的项目归属校验', () => {
     expect(fsMocks.rename).toHaveBeenCalledTimes(1);
   });
 
+  it('项目没有暂存记录时跳过画布引用收集', async () => {
+    const collect = vi.fn(async () => ({ references: new Set<string>(), groupNames: [] }));
+    await recoverUndoTrashReferences('D:/data/empty-recovery-fixture', collect);
+    expect(collect).not.toHaveBeenCalled();
+  });
+
   it('原项目保存前中断时，按已提交的暂存记录恢复仍引用的原件', async () => {
     const root = 'D:/data/recovery-fixture';
     projectDirMock.get.mockResolvedValue(root);
@@ -320,9 +375,16 @@ describe('删除节点文件的项目归属校验', () => {
       files.add(to);
     });
 
-    await deleteNodeFiles([{ filePath: original }, { filePath: unused }], undefined, 'project-b');
-    await recoverUndoTrashReferences(root, new Set([original]), ['分组']);
+    const deletion = deleteNodeFiles([{ filePath: original }, { filePath: unused }], undefined, 'project-b');
+    const collect = vi.fn(async () => {
+      expect(files.has(original)).toBe(false);
+      expect(files.has(unused)).toBe(false);
+      return { references: new Set([original]), groupNames: ['分组'] };
+    });
+    await recoverUndoTrashReferences(root, collect);
+    await deletion;
 
+    expect(collect).toHaveBeenCalledOnce();
     expect(files.has(original)).toBe(true);
     expect(files.has(unused)).toBe(false);
     expect(await readUndoTrashEntries(`${root}/.trash`)).toEqual([expect.objectContaining({ originalPath: unused })]);

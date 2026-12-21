@@ -1,11 +1,14 @@
 /**
  * mediaRelocations — 重定位持久化媒体引用并协调关联事务。
  */
-import { openDB, STORE_METADATA } from './schema';
+import { openDB, STORE_ASSET_INDEX, STORE_METADATA } from './schema';
+import type { AssetIndexRecord } from '../indexedDbService';
+import { isNativePlacedImagePath } from '../ai/nativeMedia/nativeMediaContentPath';
 import { localMediaUrlToPath } from '../../utils/mediaUrl';
 import { assertDramaAssetWriteCurrent, type DramaAssetWriteOptions } from '../../types/dramaAssets';
 import { withLegacyProjectWrite as withLegacyRelocationWrite } from './legacyProjectWriteGuard';
 import { t } from '../../i18n';
+import type { AssetFileCopyResult } from '../fileService';
 
 export interface MediaRelocation {
   oldPath: string;
@@ -19,8 +22,11 @@ export interface MediaRelocation {
   renamedFileName?: string;
   /** 全局资产移动：项目引用不再使用原项目相对路径，身份保持不变。 */
   assetMove?: { assetId: string; rootPath: string; source: 'project' | 'global' | 'folder'; projectId?: string;
-    digest: string; totalBytes: number; mtimeMs: number; repair?: boolean };
+    digest: string; totalBytes: number; mtimeMs: number; sourceStamp?: string; repair?: boolean };
 }
+export const GLOBAL_ASSET_MOVE_DOMAIN = 'global-assets';
+/** 主窗口提交或完成移动后让正在扫描的目录重新读取待回收清单。 */
+export let globalAssetMoveRevision = 0;
 const JOURNAL_ID = 'media-relocations';
 const STORES = ['projects', 'history', 'chatMessages', 'assetIndex', 'assetMeta', 'assetMetaV2',
   'globalCharacters', 'globalDramaAssets', 'videoEditorProjects', 'agentTasks', 'workflows', 'presets', 'projectExchangeStates'];
@@ -43,8 +49,84 @@ export function mediaFileAllocationKey(path: string): string {
   return /^win/i.test(platform) ? normalized.toLowerCase() : normalized;
 }
 
-/** 精确文件引用迁移；显式修复另同步真实 @asset 路径 token，普通正文不改。 */
-export function relocateMediaReferences<T>(value: T, moves: readonly MediaRelocation[]): T {
+const COPY_PLAN_PREFIX = 'asset-move-plan:';
+const copyPlanRange = () => IDBKeyRange.bound(COPY_PLAN_PREFIX, `${COPY_PLAN_PREFIX}\uffff`);
+const copyPlanKey = (assetId: string, oldPath: string, directory: string) =>
+  COPY_PLAN_PREFIX + JSON.stringify([assetId, mediaFileAllocationKey(oldPath), mediaFileAllocationKey(directory).replace(/\/+$/, '')]);
+interface AssetMovePlan { id: string; copy: AssetFileCopyResult }
+
+function validCopyPlans(rows: AssetMovePlan[]): boolean {
+  return rows.every((row) => typeof row?.copy?.path === 'string' && row.copy.path.length > 0
+    && /^[a-f0-9]{64}$/.test(row.copy.digest) && Number.isSafeInteger(row.copy.totalBytes) && row.copy.totalBytes >= 0);
+}
+
+export async function pendingAssetMoveTargets(): Promise<ReadonlySet<string>> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_METADATA);
+    const request = tx.objectStore(STORE_METADATA).getAll(copyPlanRange());
+    tx.oncomplete = () => {
+      const rows = request.result as AssetMovePlan[];
+      if (!validCopyPlans(rows)) { reject(new Error('资产移动记录无效')); return; }
+      resolve(new Set(rows.map((row) => mediaFileAllocationKey(row.copy.path))));
+    };
+    tx.onabort = () => reject(tx.error ?? new Error('资产移动记录读取失败'));
+  });
+}
+
+/** 发布副本前登记目标。中断后只复用同一素材、同一目标目录、同一内容的计划。 */
+export async function prepareAssetMoveCopy(assetId: string, oldPath: string, directory: string, proposed: AssetFileCopyResult,
+  replace?: AssetFileCopyResult) {
+  const db = await openDB();
+  const id = copyPlanKey(assetId, oldPath, directory);
+  return new Promise<{ copy: AssetFileCopyResult; resume: boolean }>((resolve, reject) => {
+    const tx = db.transaction(STORE_METADATA, 'readwrite', { durability: 'strict' });
+    let copy = proposed, resume = false, failure: Error | undefined;
+    const store = tx.objectStore(STORE_METADATA);
+    withLegacyRelocationWrite(tx, () => {
+      const request = store.getAll(copyPlanRange());
+      request.onsuccess = () => {
+        const plans = request.result as AssetMovePlan[];
+        if (!validCopyPlans(plans)) { failure = new Error('资产移动记录无效'); tx.abort(); return; }
+        const previous = plans.find((plan) => plan.id === id)?.copy;
+        if (replace && (!previous || previous.path !== replace.path || previous.digest !== replace.digest)) {
+          failure = new Error('资产移动计划已变化，请重试');
+          tx.abort();
+        } else if (!replace && previous && previous.digest === proposed.digest && previous.totalBytes === proposed.totalBytes) {
+          copy = previous;
+          resume = true;
+        } else if (plans.some((plan) => plan.id !== id && mediaFileAllocationKey(plan.copy.path) === mediaFileAllocationKey(proposed.path))) {
+          failure = new Error('其他资产移动已占用目标名称，请重试');
+          tx.abort();
+        } else {
+          store.put({ id, copy: proposed });
+        }
+      };
+    }, (error) => { failure = error; });
+    tx.oncomplete = () => resolve({ copy, resume });
+    tx.onabort = () => reject(failure ?? tx.error ?? new Error('资产移动准备未保存'));
+  });
+}
+
+/** 发布前取消且目标仍不存在时解除占位，不影响其他请求登记的新计划。 */
+export async function releaseAssetMoveCopy(assetId: string, oldPath: string, directory: string, copy: AssetFileCopyResult): Promise<void> {
+  const db = await openDB();
+  const id = copyPlanKey(assetId, oldPath, directory);
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_METADATA, 'readwrite');
+    const store = tx.objectStore(STORE_METADATA);
+    const read = store.get(id);
+    read.onsuccess = () => {
+      const previous = (read.result as AssetMovePlan | undefined)?.copy;
+      if (previous?.path === copy.path && previous.digest === copy.digest) store.delete(id);
+    };
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error ?? new Error('资产移动准备未释放'));
+  });
+}
+
+/** 移动素材时更新提示词中的 @asset 引用；显式修复还会检查旧记录里的标记。 */
+export function relocateMediaReferences<T>(value: T, moves: readonly MediaRelocation[], updatePromptTokens = true): T {
   // 只迁移本机映射，不改不可变版本。局部共享副本保留旧文件身份，新副本在捕获时另分配。
   if (value && typeof value === 'object' && 'identities' in value && 'ownerId' in value
     && Array.isArray(value.identities)) {
@@ -63,7 +145,7 @@ export function relocateMediaReferences<T>(value: T, moves: readonly MediaReloca
       if (localId === identity.localId) return identity;
       changed = true; return { ...identity, localId };
     });
-    if (changed) return { ...state, identities } as T;
+    return changed ? { ...state, identities } as T : value;
   }
   const lookup = new Map(moves.map((move) => [pathKey(move.oldPath), move]));
   const repairs = new Map(moves.filter((move) => move.assetMove?.repair).map((move) => [move.assetMove!.assetId, move]));
@@ -80,7 +162,7 @@ export function relocateMediaReferences<T>(value: T, moves: readonly MediaReloca
     return result;
   };
   const seen = new WeakMap<object, unknown>();
-  const visit = (item: unknown): unknown => {
+  const visit = (item: unknown, promptField = false): unknown => {
     if (typeof item === 'string') {
       const direct = resolve(item);
       if (direct) return direct.newPath;
@@ -91,7 +173,8 @@ export function relocateMediaReferences<T>(value: T, moves: readonly MediaReloca
       return item.replace(/@asset\{([^}\r\n]+)\}/g, (token, encoded: string) => {
         try {
           const path = decodeURIComponent(encoded);
-          if (!moves.some((move) => move.assetMove?.repair && pathKey(move.oldPath) === pathKey(path))) return token;
+          const first = lookup.get(pathKey(path));
+          if (!first?.assetMove || (!first.assetMove.repair && !(updatePromptTokens && promptField))) return token;
           const move = resolve(path);
           return move ? `@asset{${encodeURIComponent(move.newPath)}}` : token;
         } catch { return token; }
@@ -114,7 +197,9 @@ export function relocateMediaReferences<T>(value: T, moves: readonly MediaReloca
     seen.set(item, next);
     let changed = false;
     for (const [key, child] of Object.entries(item)) {
-      const rewritten = visit(child);
+      const executable = key === 'prompt' || key === 'chatComposerDraft' || key === 'chatComposerLiveDraft'
+        || key === 'chatComposerDrafts' || key === 'workflowInputs' || key === 'content' && original.role === 'user';
+      const rewritten = visit(child, executable || (promptField && typeof child === 'string'));
       (next as Record<string, unknown>)[key] = rewritten;
       if (rewritten !== child) changed = true;
     }
@@ -209,7 +294,7 @@ function collectRelocationReferences(value: unknown): Set<string> | null {
   return indexable ? references : null;
 }
 
-function relocateJournalReferences<T>(value: T, moves: readonly MediaRelocation[]): T {
+function relocateJournalReferences<T>(value: T, moves: readonly MediaRelocation[], pending: readonly MediaRelocation[]): T {
   if (!moves.length) return value;
   // 只有一条日志时直接执行，省掉额外建立索引的开销。
   let references = moves.length > 1 ? collectRelocationReferences(value) : null;
@@ -219,7 +304,8 @@ function relocateJournalReferences<T>(value: T, moves: readonly MediaRelocation[
       && (move.oldAssetUrl === undefined || !references.has(move.oldAssetUrl))) continue;
     const next = move.ownerId
       ? relocateOwnedMediaReferences(current, move, move.ownerId)
-      : relocateMediaReferences(current, [move]);
+      : relocateMediaReferences(current, [move], pending.some((entry) => entry.oldPath === move.oldPath
+        && entry.newPath === move.newPath && entry.assetMove?.assetId === move.assetMove?.assetId));
     if (references && next !== current) {
       // 旧索引项最多让无效规则多跑一遍；补上可能新写入的字符串，就不用再扫整条记录。
       const added = collectRelocationReferences([move, move.newPath.replace(/\\/g, '/').split('/').pop(),
@@ -233,10 +319,11 @@ function relocateJournalReferences<T>(value: T, moves: readonly MediaRelocation[
 }
 
 /** Read the relocation journal inside the writer's transaction so stale saves cannot resurrect old paths. */
-export function withRelocatedMedia<T>(tx: IDBTransaction, value: T, write: (next: T) => void): void {
+export function withRelocatedMedia<T>(tx: IDBTransaction, value: T, write: (next: T, journalVersion: number) => void): void {
   withLegacyRelocationWrite(tx, () => {
     const request = tx.objectStore(STORE_METADATA).get(JOURNAL_ID);
-    request.onsuccess = () => write(relocateJournalReferences(value, request.result?.moves ?? []));
+    request.onsuccess = () => write(relocateJournalReferences(value, request.result?.moves ?? [], request.result?.pending ?? []),
+      relocationJournalVersion(request.result));
   });
 }
 
@@ -274,9 +361,14 @@ export async function persistMediaRelocation(move: MediaRelocation, sharedNodeId
         const moves = [...(journal.result?.moves ?? []), { ...move, ownerId: sharedNodeId }];
         const pending = [...(journal.result?.pending ?? []), { ...move, ownerId: sharedNodeId }];
         tx.objectStore(STORE_METADATA).put({ id: JOURNAL_ID, moves, pending });
-        for (const name of stores) {
+        if (move.assetMove && !move.assetMove.repair) {
+          const directory = move.newPath.replace(/\\/g, '/').split('/').slice(0, -1).join('/');
+          tx.objectStore(STORE_METADATA).delete(copyPlanKey(move.assetMove.assetId, move.oldPath, directory));
+        }
+        for (const name of move.assetMove ? [...stores, STORE_METADATA] : stores) {
           const store = tx.objectStore(name);
-          const request = store.openCursor();
+          const request = store.openCursor(name === STORE_METADATA
+            ? IDBKeyRange.bound('asset-image:', 'asset-image:\uffff', true) : undefined);
           request.onsuccess = () => {
             const cursor = request.result;
             if (!cursor) return;
@@ -296,6 +388,7 @@ export async function persistMediaRelocation(move: MediaRelocation, sharedNodeId
     tx.oncomplete = () => resolve();
     tx.onerror = tx.onabort = () => reject(failure ?? tx.error ?? new Error('文件引用迁移失败'));
   });
+  if (move.projectId === GLOBAL_ASSET_MOVE_DOMAIN) globalAssetMoveRevision++;
 }
 
 /** 明确选择并验证过的失效文件一起重连；旧索引、目标占用及引用迁移共享同一事务。 */
@@ -360,21 +453,203 @@ export async function persistAssetRepairBatch(
   });
 }
 
-export async function pendingMediaRelocations(projectId: string): Promise<MediaRelocation[]> {
+interface RelocationJournal { moves: MediaRelocation[]; pending: MediaRelocation[] }
+
+/** 日志只追加，每条移动在登记和完成时各计一次；旧日志也能读出同一版本。 */
+function relocationJournalVersion(row?: RelocationJournal): number {
+  const registered = row?.moves?.length ?? 0;
+  return registered + (registered - (row?.pending?.length ?? 0));
+}
+
+export async function readPendingMediaRelocations(projectId: string): Promise<{ moves: MediaRelocation[]; version: number }> {
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const request = db.transaction(STORE_METADATA).objectStore(STORE_METADATA).get(JOURNAL_ID);
-    request.onsuccess = () => resolve((request.result?.pending ?? []).filter((move: MediaRelocation) => move.projectId === projectId));
+    request.onsuccess = () => resolve({ moves: (request.result?.pending ?? []).filter((move: MediaRelocation) => move.projectId === projectId),
+      version: relocationJournalVersion(request.result) });
     request.onerror = () => reject(request.error);
   });
 }
 
+export async function pendingMediaRelocations(projectId: string): Promise<MediaRelocation[]> {
+  return (await readPendingMediaRelocations(projectId)).moves;
+}
+
+/** 关闭的画布可能仍持有旧路径。只承认已完成、同一身份和同一内容的唯一移动链。 */
+export async function completedAssetMoveForPath(path: string) {
+  const db = await openDB();
+  const journal = await new Promise<{ moves: MediaRelocation[]; pending: MediaRelocation[] } | undefined>((resolve, reject) => {
+    const read = db.transaction(STORE_METADATA).objectStore(STORE_METADATA).get(JOURNAL_ID);
+    read.onsuccess = () => resolve(read.result);
+    read.onerror = () => reject(read.error);
+  });
+  if (!Array.isArray(journal?.moves) || !Array.isArray(journal.pending)) return;
+  const steps = new Map<string, MediaRelocation | null>();
+  for (const move of journal.moves) {
+    if (typeof move?.oldPath !== 'string') return;
+    const key = pathKey(move.oldPath);
+    steps.set(key, steps.has(key) ? null : move);
+  }
+  for (const move of journal.pending) {
+    if (typeof move?.oldPath !== 'string') return;
+    steps.set(pathKey(move.oldPath), null);
+  }
+  let key = pathKey(path);
+  const sources: string[] = [];
+  let last: MediaRelocation['assetMove'];
+  let target = '';
+  while (steps.has(key)) {
+    const move = steps.get(key);
+    const proof = move?.assetMove;
+    if (!proof?.assetId || move?.projectId !== GLOBAL_ASSET_MOVE_DOMAIN || proof.repair
+      || !/^[a-f0-9]{64}$/.test(proof.digest) || !Number.isSafeInteger(proof.totalBytes) || proof.totalBytes < 0
+      || typeof move.newPath !== 'string' || !move.newPath
+      || last && (last.assetId !== proof.assetId || last.digest !== proof.digest || last.totalBytes !== proof.totalBytes)) return;
+    steps.set(key, null);
+    sources.push(move.oldPath);
+    last = proof;
+    target = move.newPath;
+    key = pathKey(target);
+  }
+  if (last) return { sources, target, assetId: last.assetId, digest: last.digest, totalBytes: last.totalBytes };
+}
+
 /** 旧路径仍用于修复迟到的保存，不能再分配给另一份项目文件。 */
-export async function retiredMediaPaths(): Promise<ReadonlySet<string>> {
+
+export const isNativeClipboardImageArtifact = (value: unknown): value is string => typeof value === 'string'
+  && /^native-(?:clipboard|manual)-image-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
+
+export interface NativeNamedImagePlacement {
+  id: string; projectId: string; rootRef: string; ownerNodeId: string; artifactId: string;
+  sha256: string; bytes: number; paths: string[];
+  /** Only an ordinary, project-private asset may be bound to a manual placement. */
+  indexedAssetId?: string;
+}
+export function isOrdinaryNamedImageAssetId(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
+}
+export function matchesNamedImageAsset(row: NativeNamedImagePlacement, record: AssetIndexRecord | undefined): record is AssetIndexRecord {
+  return !!record && row.indexedAssetId === record.assetId && record.source === 'project'
+    && (record.projectId === row.projectId || /^c2-[a-f0-9-]{36}$/.test(record.projectId ?? ''))
+    && record.relativePath === row.paths[0] && record.size === row.bytes
+    && !!record.rootPath && mediaFileAllocationKey(record.path) === mediaFileAllocationKey(record.rootPath + '/' + row.paths[0]);
+}
+const NAMED_IMAGE_PLACEMENTS = 'native-named-image-placement:';
+const INDEXED_IMAGE_PLACEMENTS = 'native-indexed-image-placement:';
+const indexedImageKey = (assetId: string) => INDEXED_IMAGE_PLACEMENTS + assetId;
+const namedPrefix = (projectId = '') => NAMED_IMAGE_PLACEMENTS + (projectId ? projectId + ':' : '');
+const namedRange = (projectId?: string) => IDBKeyRange.bound(namedPrefix(projectId), namedPrefix(projectId) + '\uffff');
+const placementPathKey = (path: string) => path.normalize('NFC').toLowerCase();
+
+function readPlacement(value: unknown): NativeNamedImagePlacement {
+  const item = value as NativeNamedImagePlacement;
+  if (!item || !/^p2-[a-f0-9-]{36}$/.test(item.projectId) || !/^r2-[a-f0-9-]{36}$/.test(item.rootRef)
+    || !item.ownerNodeId || !(isNativeClipboardImageArtifact(item.artifactId) || /^native-media-[a-f0-9-]{36}(?:-[1-9]\d{0,2})?$/.test(item.artifactId))
+    || item.id !== namedPrefix(item.projectId) + item.artifactId
+    || !/^[a-f0-9]{64}$/.test(item.sha256) || !Number.isSafeInteger(item.bytes) || item.bytes < 1
+    || item.indexedAssetId !== undefined && (!isOrdinaryNamedImageAssetId(item.indexedAssetId) || !item.artifactId.startsWith('native-manual-image-'))
+    || !Array.isArray(item.paths) || !item.paths.length || item.paths.length > 128
+    || !item.paths.every(isNativePlacedImagePath)) throw new Error('Invalid generated image placement journal');
+  return item;
+}
+
+/** Strict write-ahead placement. Old locators remain reserved. The generated
+ * result bytes and the original task/output receipts are never rewritten. */
+export async function prepareNamedImagePlacement(input: Omit<NativeNamedImagePlacement, 'id' | 'paths'>,
+  source: string, target: string, registerSource: boolean | 'manual' = false, expectedIndex?: AssetIndexRecord): Promise<void> {
+  const db = await openDB();
+  const id = namedPrefix(input.projectId) + input.artifactId;
+  const manual = input.artifactId.startsWith('native-manual-image-');
+  if (registerSource && (!isNativeClipboardImageArtifact(input.artifactId) || source !== target
+    || (registerSource === 'manual') !== manual || !manual && source.includes('/'))) {
+    throw new Error('Invalid local image provenance');
+  }
+  const proposed = readPlacement({ ...input, id, paths: source === target ? [source] : [source, target] });
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(input.indexedAssetId ? [STORE_METADATA, STORE_ASSET_INDEX] : STORE_METADATA, 'readwrite', { durability: 'strict' });
+    const store = tx.objectStore(STORE_METADATA);
+    const request = store.getAll(namedRange(input.projectId));
+    const binding = input.indexedAssetId && store.get(indexedImageKey(input.indexedAssetId));
+    const index = input.indexedAssetId && tx.objectStore(STORE_ASSET_INDEX).get(input.indexedAssetId);
+    let failure: unknown;
+    const write = () => {
+      if (request.readyState !== 'done' || index && index.readyState !== 'done' || binding && binding.readyState !== 'done') return;
+      try {
+        const rows = (request.result as unknown[]).map(readPlacement);
+        const current = rows.find((row) => row.id === id);
+        if (input.indexedAssetId) {
+          const raw = index && index.result as AssetIndexRecord | undefined;
+          if (!raw || !matchesNamedImageAsset(current ?? proposed, raw)
+            || expectedIndex && (raw.path !== expectedIndex.path || raw.projectId !== expectedIndex.projectId
+              || raw.fingerprint !== expectedIndex.fingerprint || raw.relativePath !== expectedIndex.relativePath)
+            || binding && binding.result && indexedNamedImagePlacement([binding.result], input.indexedAssetId)?.id !== id)
+            throw new Error('Indexed image ownership changed');
+        }
+        if (current && current.indexedAssetId !== input.indexedAssetId) throw new Error('Indexed image identity changed');
+        if (isNativeClipboardImageArtifact(input.artifactId) && (registerSource ? Boolean(current) : !current)) {
+          throw new Error('Missing or repeated clipboard image provenance');
+        }
+        if (current && (current.ownerNodeId !== input.ownerNodeId || current.rootRef !== input.rootRef
+          || current.bytes !== input.bytes || current.sha256 !== input.sha256
+          || !current.paths.some((path) => placementPathKey(path) === placementPathKey(source)))) {
+          throw new Error('Generated image placement changed');
+        }
+        const proposedPaths = new Set([source, target].map(placementPathKey));
+        if (rows.some((row) => row.id !== id && row.rootRef === input.rootRef
+          && row.paths.some((path) => proposedPaths.has(placementPathKey(path))))) {
+          throw new Error('An unrelated generated image already owns this path');
+        }
+        const paths = [...new Map([...(current?.paths ?? []), ...proposed.paths]
+          .map((path) => [placementPathKey(path), path])).values()];
+        const next = readPlacement({ ...proposed, paths });
+        store.put(next);
+        if (next.indexedAssetId) store.put({ id: indexedImageKey(next.indexedAssetId), placement: next });
+      } catch (error) { failure = error; tx.abort(); }
+    };
+    request.onsuccess = write;
+    if (index) index.onsuccess = write;
+    if (binding) binding.onsuccess = write;
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(failure ?? tx.error ?? new Error('Could not record generated image placement'));
+  });
+}
+
+export async function listNamedImagePlacements(projectId: string): Promise<NativeNamedImagePlacement[]> {
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_METADATA);
-    const request = tx.objectStore(STORE_METADATA).get(JOURNAL_ID);
+    const request = tx.objectStore(STORE_METADATA).getAll(namedRange(projectId));
+    tx.oncomplete = () => {
+      try { resolve((request.result as unknown[]).map(readPlacement)); } catch (error) { reject(error); }
+    };
+    tx.onabort = () => reject(tx.error ?? new Error('Could not read generated image placement'));
+  });
+}
+
+export function readIndexedNamedImagePlacements(tx: IDBTransaction, assetId?: string): IDBRequest {
+  return tx.objectStore(STORE_METADATA).getAll(assetId ? IDBKeyRange.only(indexedImageKey(assetId)) : IDBKeyRange.bound(INDEXED_IMAGE_PLACEMENTS, INDEXED_IMAGE_PLACEMENTS + '\uffff'));
+}
+
+export function indexedNamedImagePlacement(rows: unknown[], assetId: string): NativeNamedImagePlacement | undefined {
+  const key = indexedImageKey(assetId);
+  const matches = rows.flatMap((raw) => {
+    const entry = raw as { id?: string; placement?: unknown };
+    if (entry?.id !== key) return [];
+    const row = readPlacement(entry.placement);
+    if (row.indexedAssetId !== assetId) throw new Error('Indexed image placement identity mismatch');
+    return [row];
+  });
+  if (matches.length > 1) throw new Error('Ambiguous indexed image placement');
+  return matches[0];
+}
+
+export async function retiredMediaPaths(): Promise<ReadonlySet<string>> {
+  const db = await openDB();
+  const snapshot = await new Promise<{ paths: Set<string>; placements: NativeNamedImagePlacement[] }>((resolve, reject) => {
+    const tx = db.transaction(STORE_METADATA);
+    const store = tx.objectStore(STORE_METADATA);
+    const request = store.get(JOURNAL_ID);
+    const placed = store.getAll(namedRange());
     const paths = new Set<string>();
     request.onsuccess = () => {
       const moves: unknown = request.result === undefined ? [] : request.result?.moves;
@@ -385,9 +660,25 @@ export async function retiredMediaPaths(): Promise<ReadonlySet<string>> {
       }
       for (const move of moves) paths.add(mediaFileAllocationKey(move.oldPath));
     };
-    tx.oncomplete = () => resolve(paths);
+    tx.oncomplete = () => {
+      try { resolve({ paths, placements: (placed.result as unknown[]).map(readPlacement) }); }
+      catch (error) { reject(error); }
+    };
     tx.onerror = tx.onabort = () => reject(tx.error ?? new Error('读取文件引用迁移记录失败'));
   });
+  if (snapshot.placements.length) {
+    const { getNativeProjectOwner, getProjectDataDir } = await import('../fs/core');
+    const roots = new Map<string, string>();
+    for (const row of snapshot.placements) {
+      let directory = roots.get(row.projectId);
+      if (!directory && getNativeProjectOwner(row.projectId) === row.projectId) {
+        const registered = await getProjectDataDir(row.projectId);
+        if (registered) { directory = registered; roots.set(row.projectId, directory); }
+      }
+      if (directory) for (const path of row.paths) snapshot.paths.add(mediaFileAllocationKey(directory + '/' + path));
+    }
+  }
+  return snapshot.paths;
 }
 
 export async function completeMediaRelocation(move: MediaRelocation): Promise<void> {
@@ -405,4 +696,5 @@ export async function completeMediaRelocation(move: MediaRelocation): Promise<vo
     tx.oncomplete = () => resolve();
     tx.onerror = tx.onabort = () => reject(failure ?? tx.error);
   });
+  if (move.projectId === GLOBAL_ASSET_MOVE_DOMAIN) globalAssetMoveRevision++;
 }

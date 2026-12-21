@@ -3,9 +3,11 @@
  */
 import { lazy, Suspense } from 'react';
 import LazyLoadBoundary, { LazyLoadFallback } from './components/shared/LazyLoadBoundary';
+import { useLiquidGlassEnabled } from './services/appearance/liquidGlassMode';
 import OverlayScrollbarLayer from './components/shared/OverlayScrollbarLayer';
-import ReferencePreviewHost from './components/shared/ReferencePreviewHost';
+import glassStyles from './styles/liquid-glass.css?inline';
 
+const LiquidGlass = lazy(() => import('./components/shared/LiquidGlass'));
 const App = lazy(() => import('./App'));
 const AssetSearchWindow = lazy(() => import('./components/AssetSearchWindow'));
 const ChatWindow = lazy(() => import('./components/chat/ChatWindow'));
@@ -15,6 +17,7 @@ const VideoEditorWindow = lazy(() => import('./components/videoEditor/VideoEdito
 // 懒加载：样式预览只在开发者/设计手动唤起时用到，不进主窗口首屏
 const StyleGuideWindow = lazy(() => import('./components/styleGuide/StyleGuideWindow'));
 const ComfyManagementWindow = lazy(() => import('./components/comfyui/ComfyManagementWindow'));
+const ReferencePreviewHost = lazy(() => import('./components/shared/ReferencePreviewHost'));
 
 interface RootViewProps {
   view: string | null;
@@ -30,6 +33,7 @@ const VIEW_LABELS: Record<string, string> = {
 };
 
 export default function RootView({ view }: RootViewProps) {
+  const liquidGlassEnabled = useLiquidGlassEnabled();
   const viewLabel = (view && VIEW_LABELS[view]) || 'AI Canvas';
 
   return (
@@ -52,9 +56,22 @@ export default function RootView({ view }: RootViewProps) {
         </Suspense>
       </LazyLoadBoundary>
       <OverlayScrollbarLayer />
-      {view !== 'script-workbench' && <LazyLoadBoundary label="引用内容预览">
-        <ReferencePreviewHost detached={view === 'chat'} />
-      </LazyLoadBoundary>}
+      {liquidGlassEnabled && (
+        <>
+          {/* 菜单样式与开关同步。渲染器加载中或不可用时，静态控件仍可操作。 */}
+          <style>{glassStyles}</style>
+          <LazyLoadBoundary label="Liquid Glass" errorFallback={null}>
+            <Suspense fallback={null}><LiquidGlass /></Suspense>
+          </LazyLoadBoundary>
+        </>
+      )}
+      {view !== 'script-workbench' && (
+        <LazyLoadBoundary label="引用内容预览">
+          <Suspense fallback={null}>
+            <ReferencePreviewHost detached={view === 'chat'} />
+          </Suspense>
+        </LazyLoadBoundary>
+      )}
     </>
   );
 }

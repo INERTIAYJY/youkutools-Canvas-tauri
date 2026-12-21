@@ -1,18 +1,13 @@
 /**
  * indexedDbService IndexedDB 持久化服务 — 浏览器端本地存储，保存项目、工作流、应用配置等数据
  */
-import type { HistoryQuery } from '../types';
-import { matchesHistoryQuery } from '../utils/historyQuery';
-import type { AgentTask, McpOperationBinding, McpOperationIdentity, McpOperationUpdate } from '../types/agent';
-import type { AgentTeamRun } from '../types/agentTeam';
 import type { StoryGraph, StoryGraphPatch } from '../types/storyGraph';
 import { applyStoryGraphPatch, normalizeStoryGraph } from './storyGraphService';
 import type { ProjectMemory } from '../types/memory';
-import type { DramaAsset, DramaAssetWriteOptions, DramaCharacter, DramaProp, DramaScene } from '../types/dramaAssets';
-import { assertDramaAssetWriteCurrent, MAX_CHARACTER_WEAPONS, normalizeCharacterWeaponIds } from '../types/dramaAssets';
-import { t } from '../i18n';
+import { assertDramaAssetWriteCurrent, type DramaAssetWriteOptions } from '../types/dramaAssets';
 import type { ProjectVisualDescription } from '../types/visualMemory';
 import type { AssetUsageRecord } from '../types/assetUsage';
+import type { AssetImageRecord } from '../types/assetImage';
 import { StorageError } from './storageDiagnostics';
 import { configValuesEqual } from './configPatch';
 import { createDurableSettingsTransaction } from './indexedDb/catalogRepository';
@@ -24,8 +19,6 @@ import {
   STORE_ASSET_META_V2,
   STORE_CHAT_CONVERSATIONS,
   STORE_CHAT_MESSAGES,
-  STORE_GLOBAL_CHARACTERS,
-  STORE_GLOBAL_DRAMA_ASSETS,
   STORE_HISTORY,
   STORE_METADATA,
   STORE_PROJECT_MEMORIES,
@@ -41,35 +34,44 @@ import {
   type ProjectSummaryRecord,
 } from './indexedDb/projectSummary';
 
-import { withRelocatedMedia } from './indexedDb/mediaRelocations';
-import { projectHistoryRange, pruneProjectHistory } from './indexedDb/outputHistoryRetention';
+import { indexedNamedImagePlacement, matchesNamedImageAsset, readIndexedNamedImagePlacements, withRelocatedMedia,
+  type NativeNamedImagePlacement } from './indexedDb/mediaRelocations';
+import { projectHistoryRange } from './indexedDb/outputHistoryRetention';
+import { deleteKeyCursorEntries } from './indexedDb/deleteKeyCursorEntries';
+import { cleanupTimestamp, forgottenAssetKey, forgottenHistoryKey, forgottenPathKey,
+  historyOutputKeys, imageHistoryReferenceKey, type HistoryRecord } from './indexedDb/outputHistoryRepository';
+export type { HistoryQuery } from '../types';
+export {
+  isAssetHistoryRecordActive,
+  type HistoryRecord,
+  type HistoryPageCursor,
+  type HistoryPage,
+  imageHistoryReferenceKey,
+  findImageHistoryByReferences,
+  findVideoHistoryByReferences,
+  getUnprojectedNativeOutputHistory,
+  putNativeOutputHistoryEntries,
+  putHistoryEntry,
+  putHistoryEntries,
+  deleteHistoryEntryFromDb,
+  getHistoryEntriesPage,
+  getHistoryEntriesForExport,
+  getNodeHistoryEntries,
+  getHistoryEntryCount,
+  hasCompletedHistoryMigration,
+  markHistoryMigrationCompleted,
+  claimLegacyHistoryEntries,
+  clearAllHistoryEntries,
+  deleteNodeHistoryEntries,
+} from './indexedDb/outputHistoryRepository';
 import { withLegacyProjectWrite } from './indexedDb/legacyProjectWriteGuard';
-import { localMediaUrlToPath } from '../utils/mediaUrl';
-import { stripVerbatimPrefix } from './fs/core';
 import { isProjectSnapshotDataUrl } from './projectSnapshotValidation';
-import type { ChatConversationRecord, ChatMessageRecord } from './indexedDb/chatConversationRepository';
+import type { ChatMessageRecord } from './indexedDb/chatConversationRepository';
+import type { NativeAssetRecord } from './indexedDb/nativeAssetRepository';
 
 const LAST_ACTIVE_PROJECT_KEY = 'last-active-project';
 const RECENT_ASSET_USAGE_KEY = 'recent-asset-usage';
 const MAX_RECENT_ASSET_USAGE = 10;
-const FORGOTTEN_ASSET_PREFIX = 'forgotten-missing-asset:';
-const FORGOTTEN_PATH_PREFIX = 'forgotten-missing-path:';
-const FORGOTTEN_HISTORY_PREFIX = 'forgotten-missing-history:';
-const forgottenAssetKey = (assetId: string) => `${FORGOTTEN_ASSET_PREFIX}${encodeURIComponent(assetId)}`;
-const forgottenPathKey = (path: string) => `${FORGOTTEN_PATH_PREFIX}${encodeURIComponent(path)}`;
-const forgottenHistoryKey = (historyId: string) => `${FORGOTTEN_HISTORY_PREFIX}${encodeURIComponent(historyId)}`;
-const MEDIA_HISTORY_TYPES = new Set(['ai-image', 'ai-animation', 'ai-panorama', 'ai-storyboard', 'ai-video', 'ai-audio',
-  'source-image', 'source-video', 'source-audio']);
-
-function cleanupTimestamp(value: unknown): number | undefined {
-  if (value === undefined) return undefined;
-  const timestamp = value && typeof value === 'object' && 'forgottenAt' in value ? value.forgottenAt : undefined;
-  if (typeof timestamp !== 'number' || !Number.isFinite(timestamp) || timestamp < 0) {
-    throw new Error('失效素材清理记录无效，请检查存储');
-  }
-  return timestamp;
-}
-
 /** Old identities stay retired; an explicit new import receives an independent asset ID. */
 export function withActiveAsset(tx: IDBTransaction, assetId: string, write: () => void, onForgotten: () => void): void {
   if (assetId.startsWith('na2-')) { onForgotten(); tx.abort(); return; }
@@ -84,55 +86,6 @@ export function withActiveAsset(tx: IDBTransaction, assetId: string, write: () =
   };
 }
 
-/** Only output identity fields count; prompt text and input/reference fields are never matched. */
-function historyOutputKeys(record: HistoryRecord): string[] {
-  const localKey = (reference: string | undefined) => {
-    if (typeof reference !== 'string' || !reference.trim()) return undefined;
-    const path = localMediaUrlToPath(reference) ?? reference;
-    if (!/^[a-z]:[/\\]/i.test(path) && !path.startsWith('/') && !path.startsWith('\\\\')) return undefined;
-    return imageHistoryReferenceKey(path);
-  };
-  // A saved copy owns its history even when its original remote/output URL is shared.
-  if (typeof record.filePath === 'string' && record.filePath.trim()) {
-    const path = localKey(record.filePath);
-    return path ? [path] : [];
-  }
-  return [...new Set([record.mediaUrl, MEDIA_HISTORY_TYPES.has(record.nodeType) ? record.output : undefined]
-    .map(localKey).filter((key): key is string => !!key))];
-}
-
-function withActiveHistory(tx: IDBTransaction, records: readonly HistoryRecord[], write: (active: HistoryRecord[]) => void): void {
-  const paths = [...new Set(records.flatMap(historyOutputKeys))];
-  const historyIds = [...new Set(records.map((record) => record.id))];
-  if (!paths.length && !historyIds.length) { write([]); return; }
-  const cutoffs = new Map<string, number>();
-  const forgotten = new Set<string>();
-  let remaining = paths.length + historyIds.length;
-  const finish = () => {
-    if (--remaining !== 0) return;
-    write(records.filter((record) => !forgotten.has(record.id) && historyOutputKeys(record)
-      .every((key) => !cutoffs.has(key) || record.timestamp > cutoffs.get(key)!)));
-  };
-  for (const historyId of historyIds) {
-    const request = tx.objectStore(STORE_METADATA).get(forgottenHistoryKey(historyId));
-    request.onsuccess = () => {
-      if (request.result !== undefined) forgotten.add(historyId);
-      finish();
-    };
-  }
-  for (const path of paths) {
-    const request = tx.objectStore(STORE_METADATA).get(forgottenPathKey(path));
-    request.onsuccess = () => {
-      try {
-        const cutoff = cleanupTimestamp(request.result);
-        if (cutoff !== undefined) cutoffs.set(path, cutoff);
-        finish();
-      } catch { tx.abort(); }
-    };
-  }
-}
-
-/** A cleared path must not recover its old prompt from an unchanged canvas node. */
 export async function getAssetCleanupTime(references: readonly string[], signal?: AbortSignal): Promise<number | undefined> {
   signal?.throwIfAborted();
   const paths = [...new Set(references.map(imageHistoryReferenceKey).filter((key): key is string => !!key))];
@@ -161,17 +114,6 @@ export async function getAssetCleanupTime(references: readonly string[], signal?
         : failure ?? new Error('失效素材清理读取失败'));
     };
     if (signal?.aborted) abort();
-  });
-}
-
-export async function isAssetHistoryRecordActive(record: HistoryRecord): Promise<boolean> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_METADATA, 'readonly');
-    let active = false;
-    withActiveHistory(tx, [record], (records) => { active = records.length === 1; });
-    tx.oncomplete = () => resolve(active);
-    tx.onerror = tx.onabort = () => reject(new Error('失效素材清理读取失败'));
   });
 }
 
@@ -436,379 +378,7 @@ export async function updateProjectSnapshot(id: string, snapshot: string | undef
   });
 }
 
-// ============================================
-// Global character library CRUD
-// ============================================
-
-function checkedGlobalWeaponIds(value: unknown): string[] {
-  const ids = normalizeCharacterWeaponIds(value);
-  if (!Array.isArray(value) || value.length > MAX_CHARACTER_WEAPONS
-    || value.some((id) => typeof id !== 'string' || !ids.includes(id))) throw new Error(t('武器绑定无效，请重新选择'));
-  return ids;
-}
-
-async function putGlobalLibraryRecord(
-  storeName: string,
-  asset: DramaCharacter | DramaScene | DramaProp,
-  options: DramaAssetWriteOptions = {},
-): Promise<void> {
-  assertDramaAssetWriteCurrent(options);
-  const db = await openDB();
-  assertDramaAssetWriteCurrent(options);
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction([STORE_GLOBAL_CHARACTERS, STORE_GLOBAL_DRAMA_ASSETS, STORE_METADATA], 'readwrite');
-    const store = tx.objectStore(storeName);
-    const abort = () => { try { tx.abort(); } catch { /* 已结束的事务无需再次中止。 */ } };
-    options.signal?.addEventListener('abort', abort, { once: true });
-    const current = store.get(asset.id);
-    current.onsuccess = () => {
-      try {
-        assertDramaAssetWriteCurrent(options);
-        if (current.result && current.result.kind !== asset.kind) throw new Error('资产分类已变化，请重新加载');
-        // 编辑器可能早于一次排序打开，人物正文保存不能覆盖最新手动顺序。
-        const next = asset.kind === 'character'
-          ? { ...asset, libraryOrder: current.result ? (current.result as DramaCharacter).libraryOrder : asset.libraryOrder,
-            weaponIds: asset.weaponIds ?? (current.result as DramaCharacter | undefined)?.weaponIds } : asset;
-        const save = () => withRelocatedMedia(tx, next, (relocated) => {
-          try {
-            assertDramaAssetWriteCurrent(options);
-            store.put(relocated);
-          } catch (error) {
-            tx.abort();
-            reject(error);
-          }
-        });
-        const fail = (error: unknown) => { tx.abort(); reject(error); };
-        if (next.kind === 'character' && next.weaponIds !== undefined) {
-          const ids = checkedGlobalWeaponIds(next.weaponIds);
-          next.weaponIds = ids;
-          let pending = ids.length;
-          if (!pending) save();
-          for (const id of ids) {
-            const weapon = tx.objectStore(STORE_GLOBAL_DRAMA_ASSETS).get(id);
-            weapon.onsuccess = () => {
-              try {
-                assertDramaAssetWriteCurrent(options);
-                if (weapon.result?.kind !== 'prop' || weapon.result.propType !== 'weapon') throw new Error(t('武器绑定无效，请重新选择'));
-                if (--pending === 0) save();
-              } catch (error) { fail(error); }
-            };
-          }
-        } else if (current.result?.kind === 'prop' && current.result.propType === 'weapon'
-          && next.kind === 'prop' && next.propType !== 'weapon') {
-          const characters = tx.objectStore(STORE_GLOBAL_CHARACTERS).getAll();
-          characters.onsuccess = () => {
-            try {
-              assertDramaAssetWriteCurrent(options);
-              if ((characters.result as DramaCharacter[]).some((character) => character.weaponIds?.includes(next.id))) {
-                throw new Error(t('请先解除角色的武器绑定，再改为普通道具'));
-              }
-              save();
-            } catch (error) { fail(error); }
-          };
-        } else save();
-      } catch (error) {
-        tx.abort();
-        reject(error);
-      }
-    };
-    const cleanup = () => options.signal?.removeEventListener('abort', abort);
-    tx.oncomplete = () => { cleanup(); resolve(); };
-    tx.onerror = tx.onabort = () => { cleanup(); reject(tx.error ?? new Error('全局创作资产保存失败')); };
-  });
-}
-
-export async function putGlobalCharacter(character: DramaCharacter, options?: DramaAssetWriteOptions): Promise<void> {
-  return putGlobalLibraryRecord(STORE_GLOBAL_CHARACTERS, character, options);
-}
-
-/** 绑定只改关联字段；与武器删除/分类转换共用两表事务，不重写媒体或角色正文。 */
-export async function putGlobalCharacterWeapons(characterId: string, weaponIds: string[], options: DramaAssetWriteOptions = {}): Promise<void> {
-  const ids = checkedGlobalWeaponIds(weaponIds);
-  assertDramaAssetWriteCurrent(options);
-  const db = await openDB();
-  assertDramaAssetWriteCurrent(options);
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction([STORE_GLOBAL_CHARACTERS, STORE_GLOBAL_DRAMA_ASSETS], 'readwrite');
-    let failure: unknown;
-    const fail = (error: unknown) => { failure ??= error; try { tx.abort(); } catch { /* 已结束事务不再撤销。 */ } };
-    const abort = () => fail(new Error(t('角色武器保存失败，请重试')));
-    options.signal?.addEventListener('abort', abort, { once: true });
-    const character = tx.objectStore(STORE_GLOBAL_CHARACTERS).get(characterId);
-    let remaining = ids.length + 1;
-    const checked = () => {
-      if (--remaining || failure) return;
-      try {
-        assertDramaAssetWriteCurrent(options);
-        if (character.result?.kind !== 'character') throw new Error(t('角色或项目已变化，请重新选择武器'));
-        tx.objectStore(STORE_GLOBAL_CHARACTERS).put({ ...character.result, weaponIds: ids, updatedAt: Date.now() });
-      } catch (error) { fail(error); }
-    };
-    character.onsuccess = checked;
-    for (const id of ids) {
-      const weapon = tx.objectStore(STORE_GLOBAL_DRAMA_ASSETS).get(id);
-      weapon.onsuccess = () => {
-        if (weapon.result?.kind !== 'prop' || weapon.result.propType !== 'weapon') fail(new Error(t('武器绑定无效，请重新选择')));
-        else checked();
-      };
-    }
-    const cleanup = () => options.signal?.removeEventListener('abort', abort);
-    tx.oncomplete = () => { cleanup(); resolve(); };
-    tx.onerror = tx.onabort = () => { cleanup(); reject(failure ?? tx.error ?? new Error(t('角色武器保存失败，请重试'))); };
-  });
-}
-
-export async function putGlobalDramaAsset(asset: DramaScene | DramaProp, options?: DramaAssetWriteOptions): Promise<void> {
-  return putGlobalLibraryRecord(STORE_GLOBAL_DRAMA_ASSETS, asset, options);
-}
-
-interface ImportedGlobalMediaReference { assetId: string; relativePath: string; path: string }
-
-function inspectImportedGlobalAssets(assets: readonly DramaAsset[]): ImportedGlobalMediaReference[] {
-  const invalid = () => { throw new Error('全局创作资产导入记录无效'); };
-  if (!Array.isArray(assets) || assets.length > 500) invalid();
-  const ids = new Set<string>();
-  const media = new Map<string, ImportedGlobalMediaReference>();
-  const record = (value: unknown): Record<string, unknown> => {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return invalid();
-    return value as Record<string, unknown>;
-  };
-  const detached = (value: Record<string, unknown>) => {
-    if (['filePath', 'sourceNodeId', 'imageNodeId'].some((key) => value[key] !== undefined)) invalid();
-  };
-  const relative = (value: unknown): value is string => typeof value === 'string' && !!value
-    && !value.includes('\\') && !value.includes(':') && ![...value].some((character) => character.charCodeAt(0) < 32)
-    && !value.split('/').some((part) => !part || part === '.' || part === '..');
-  const addMedia = (assetId: unknown, relativePath: unknown, url: unknown) => {
-    if (typeof assetId !== 'string' || !assetId.trim() || !relative(relativePath) || typeof url !== 'string') return invalid();
-    const path = localMediaUrlToPath(url);
-    if (!path) return invalid();
-    const previous = media.get(assetId);
-    if (previous && (previous.relativePath !== relativePath || imageHistoryReferenceKey(previous.path) !== imageHistoryReferenceKey(path))) invalid();
-    media.set(assetId, { assetId, relativePath, path });
-    if (media.size > 5000) invalid();
-  };
-  const members = (value: unknown): Record<string, unknown>[] => {
-    if (value === undefined) return [];
-    if (!Array.isArray(value) || value.length > 1000) return invalid();
-    const seen = new Set<string>();
-    return value.map((item) => {
-      const entry = record(item); detached(entry);
-      if (typeof entry.id !== 'string' || !entry.id.trim() || seen.has(entry.id)) invalid();
-      seen.add(entry.id as string); return entry;
-    });
-  };
-  for (const asset of assets) {
-    const value = record(asset); detached(value);
-    if (!['character', 'scene', 'prop'].includes(asset.kind) || typeof asset.id !== 'string' || !asset.id.trim()
-      || typeof asset.name !== 'string' || !asset.name.trim() || ids.has(asset.id)
-      || value.assetId !== undefined || value.relativePath !== undefined) invalid();
-    ids.add(asset.id);
-    if (asset.kind !== 'character') {
-      if (asset.imageUrl !== undefined || asset.imageAssetId !== undefined || asset.imageRelativePath !== undefined) {
-        addMedia(asset.imageAssetId, asset.imageRelativePath, asset.imageUrl);
-      }
-      const references = members(asset.referenceImages);
-      for (const reference of references) addMedia(reference.assetId, reference.relativePath, reference.imageUrl);
-      if (asset.primaryReferenceImageId !== undefined && !references.some((reference) => reference.id === asset.primaryReferenceImageId)) invalid();
-      if (references.length && asset.imageUrl !== undefined
-        && !references.some((reference) => reference.id === asset.primaryReferenceImageId
-          && reference.imageUrl === asset.imageUrl && reference.assetId === asset.imageAssetId
-          && reference.relativePath === asset.imageRelativePath)) invalid();
-      continue;
-    }
-    if (asset.imageAssetId !== undefined || asset.imageRelativePath !== undefined || asset.volcengineBinding !== undefined
-      || (asset.refmods !== undefined && (!Array.isArray(asset.refmods) || asset.refmods.length))) invalid();
-    const references = members(asset.referenceImages);
-    const voices = members(asset.voiceClips);
-    for (const reference of references) addMedia(reference.assetId, reference.relativePath, reference.imageUrl);
-    for (const voice of voices) addMedia(voice.assetId, voice.relativePath, voice.audioUrl);
-    for (const action of members(asset.actions)) {
-      for (const item of members(action.media)) {
-        if (!['image', 'gif', 'video'].includes(item.kind as string)) invalid();
-        addMedia(item.assetId, item.relativePath, item.url);
-      }
-    }
-    for (const [pointer, entries] of [[asset.primaryReferenceImageId, references], [asset.avatarReferenceImageId, references], [asset.primaryVoiceClipId, voices]] as const) {
-      if (pointer !== undefined && !entries.some((entry) => entry.id === pointer)) invalid();
-    }
-    if (asset.imageUrl !== undefined && !references.some((reference) => reference.imageUrl === asset.imageUrl)) invalid();
-  }
-  return [...media.values()];
-}
-
-/** 已固化全局媒体的导入批次只追加；两表及身份检查共用事务，不覆盖已有卡片。 */
-export async function addImportedGlobalDramaAssets(
-  assets: readonly DramaAsset[], options: DramaAssetWriteOptions = {},
-): Promise<DramaAsset[]> {
-  assertDramaAssetWriteCurrent(options);
-  const snapshot = structuredClone(assets).map((asset) => asset.kind === 'character' ? { ...asset, libraryOrder: undefined } : asset);
-  inspectImportedGlobalAssets(snapshot);
-  if (!snapshot.length) return [];
-  const db = await openDB();
-  assertDramaAssetWriteCurrent(options);
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction([STORE_GLOBAL_CHARACTERS, STORE_GLOBAL_DRAMA_ASSETS, STORE_ASSET_INDEX, STORE_METADATA], 'readwrite');
-    let failure: unknown;
-    let saved: DramaAsset[] = [];
-    const fail = (error: unknown) => { failure ??= error; try { tx.abort(); } catch { /* 已结束事务不再撤销。 */ } };
-    const abort = () => fail(new Error('全局创作资产导入已取消'));
-    options.signal?.addEventListener('abort', abort, { once: true });
-    const cleanup = () => options.signal?.removeEventListener('abort', abort);
-    tx.oncomplete = () => { cleanup(); resolve(saved); };
-    tx.onerror = tx.onabort = () => { cleanup(); reject(failure ?? tx.error ?? new Error('全局创作资产导入保存失败')); };
-    withRelocatedMedia(tx, snapshot, (relocated) => {
-      try {
-        assertDramaAssetWriteCurrent(options);
-        const references = inspectImportedGlobalAssets(relocated);
-        let pending = relocated.length * 2 + references.length;
-        const checked = () => {
-          if (--pending !== 0 || failure) return;
-          try {
-            assertDramaAssetWriteCurrent(options);
-            saved = relocated;
-            for (const asset of relocated) {
-              tx.objectStore(asset.kind === 'character' ? STORE_GLOBAL_CHARACTERS : STORE_GLOBAL_DRAMA_ASSETS).add(asset);
-            }
-          } catch (error) { fail(error); }
-        };
-        for (const asset of relocated) {
-          for (const storeName of [STORE_GLOBAL_CHARACTERS, STORE_GLOBAL_DRAMA_ASSETS]) {
-            const request = tx.objectStore(storeName).getKey(asset.id);
-            request.onsuccess = () => {
-              if (request.result !== undefined) fail(new Error('全局创作资产身份已存在，请重新导入'));
-              else checked();
-            };
-          }
-        }
-        for (const reference of references) {
-          const request = tx.objectStore(STORE_ASSET_INDEX).get(reference.assetId);
-          request.onsuccess = () => {
-            const indexed = request.result as AssetIndexRecord | undefined;
-            if (!indexed || indexed.source !== 'global' || indexed.status !== 'online' || indexed.projectId !== undefined
-              || indexed.relativePath !== reference.relativePath
-              || imageHistoryReferenceKey(indexed.path) !== imageHistoryReferenceKey(reference.path)) {
-              fail(new Error('全局创作资产导入记录无效'));
-            } else checked();
-          };
-        }
-      } catch (error) { fail(error); }
-    });
-  });
-}
-
-export async function getAllGlobalDramaAssets(): Promise<Array<DramaScene | DramaProp>> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const request = db.transaction(STORE_GLOBAL_DRAMA_ASSETS, 'readonly')
-      .objectStore(STORE_GLOBAL_DRAMA_ASSETS).getAll();
-    request.onsuccess = () => resolve(request.result as Array<DramaScene | DramaProp>);
-    request.onerror = () => reject(request.error);
-  });
-}
-
-async function deleteGlobalLibraryRecord(storeName: string, id: string, options: DramaAssetWriteOptions = {}): Promise<void> {
-  assertDramaAssetWriteCurrent(options);
-  const db = await openDB();
-  assertDramaAssetWriteCurrent(options);
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(storeName, 'readwrite');
-    const store = tx.objectStore(storeName);
-    const abort = () => { try { tx.abort(); } catch { /* 已结束的事务无需再次中止。 */ } };
-    options.signal?.addEventListener('abort', abort, { once: true });
-    const request = store.get(id);
-    request.onsuccess = () => {
-      try { assertDramaAssetWriteCurrent(options); store.delete(id); }
-      catch (error) { tx.abort(); reject(error); }
-    };
-    const cleanup = () => options.signal?.removeEventListener('abort', abort);
-    tx.oncomplete = () => { cleanup(); resolve(); };
-    tx.onerror = tx.onabort = () => { cleanup(); reject(tx.error ?? new Error('全局创作资产删除失败')); };
-  });
-}
-
-export async function deleteGlobalDramaAsset(id: string, options?: DramaAssetWriteOptions): Promise<void> {
-  assertDramaAssetWriteCurrent(options);
-  const db = await openDB();
-  assertDramaAssetWriteCurrent(options);
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction([STORE_GLOBAL_DRAMA_ASSETS, STORE_GLOBAL_CHARACTERS], 'readwrite');
-    let failure: unknown;
-    const fail = (error: unknown) => { failure ??= error; try { tx.abort(); } catch { /* 已结束事务不再撤销。 */ } };
-    const abort = () => fail(new Error(t('角色武器保存失败，请重试')));
-    options?.signal?.addEventListener('abort', abort, { once: true });
-    const characters = tx.objectStore(STORE_GLOBAL_CHARACTERS).getAll();
-    characters.onsuccess = () => {
-      try {
-        assertDramaAssetWriteCurrent(options);
-        for (const character of characters.result as DramaCharacter[]) {
-          if (!character.weaponIds?.includes(id)) continue;
-          tx.objectStore(STORE_GLOBAL_CHARACTERS).put({ ...character,
-            weaponIds: character.weaponIds.filter((weaponId) => weaponId !== id), updatedAt: Date.now() });
-        }
-        tx.objectStore(STORE_GLOBAL_DRAMA_ASSETS).delete(id);
-      } catch (error) { fail(error); }
-    };
-    const cleanup = () => options?.signal?.removeEventListener('abort', abort);
-    tx.oncomplete = () => { cleanup(); resolve(); };
-    tx.onerror = tx.onabort = () => { cleanup(); reject(failure ?? tx.error ?? new Error(t('全局创作资产删除失败'))); };
-  });
-}
-
-export async function getAllGlobalCharacters(): Promise<DramaCharacter[]> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const request = db.transaction(STORE_GLOBAL_CHARACTERS, 'readonly')
-      .objectStore(STORE_GLOBAL_CHARACTERS)
-      .getAll();
-    request.onsuccess = () => resolve(request.result as DramaCharacter[]);
-    request.onerror = () => reject(request.error);
-  });
-}
-
-/** 单事务只更新排序字段；失败整体回滚，不重存媒体或覆盖并发编辑。 */
-export async function putGlobalCharacterOrder(ids: string[]): Promise<void> {
-  if (new Set(ids).size !== ids.length) throw new Error('角色顺序含重复项');
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_GLOBAL_CHARACTERS, 'readwrite');
-    const store = tx.objectStore(STORE_GLOBAL_CHARACTERS);
-    ids.forEach((id, libraryOrder) => {
-      const request = store.get(id);
-      request.onsuccess = () => {
-        if (!request.result) { tx.abort(); return; }
-        store.put({ ...request.result, libraryOrder });
-      };
-    });
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-    tx.onabort = () => reject(tx.error ?? new Error('角色列表已变化，请重试排序'));
-  });
-}
-
-export async function deleteGlobalCharacter(id: string, options?: DramaAssetWriteOptions): Promise<void> {
-  return deleteGlobalLibraryRecord(STORE_GLOBAL_CHARACTERS, id, options);
-}
-
-export async function clearGlobalCharacters(): Promise<void> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_GLOBAL_CHARACTERS, 'readwrite');
-    tx.objectStore(STORE_GLOBAL_CHARACTERS).clear();
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-}
-
-/** 复用已有主键游标；事务、索引范围和错误处理仍由调用方负责。 */
-function deleteKeyCursorEntries(store: IDBObjectStore, request: IDBRequest<IDBCursor | null>): void {
-  request.onsuccess = () => {
-    const cursor = request.result;
-    if (!cursor) return;
-    store.delete(cursor.primaryKey);
-    cursor.continue();
-  };
-}
+export * from './indexedDb/globalDramaAssetRepository';
 
 /** 原子删除项目及其项目域持久化数据。 */
 export async function deleteProjectFromDb(id: string): Promise<void> {
@@ -914,377 +484,6 @@ export async function getProjectById(id: string): Promise<ProjectRecord | undefi
   });
 }
 
-// ============================================
-// History CRUD — AI 输出历史记录
-// ============================================
-
-export interface HistoryRecord {
-  id: string;
-  projectId: string;
-  nodeId: string;
-  nodeLabel: string;
-  timestamp: number;
-  prompt: string;
-  output: string;
-  nodeType: string;
-  model: string;
-  provider: string;
-  status: string;
-  error?: string;
-  mediaUrl?: string;
-  filePath?: string;
-  relativePath?: string;
-  storageRootRef?: string;
-  params?: Record<string, unknown>;
-}
-
-export interface HistoryPageCursor {
-  timestamp: number;
-  id: string;
-}
-
-export type { HistoryQuery } from '../types';
-
-export interface HistoryPage {
-  records: HistoryRecord[];
-  nextCursor: HistoryPageCursor | null;
-  hasMore: boolean;
-}
-
-/** 图片身份比较仅使用完整路径/地址；不按文件名猜测来源。 */
-export function imageHistoryReferenceKey(reference: string | undefined): string | undefined {
-  if (!reference || reference.startsWith('data:') || reference.startsWith('blob:')) return undefined;
-  const path = stripVerbatimPrefix(localMediaUrlToPath(reference) ?? reference);
-  if (/^[a-z]:[/\\]/i.test(path) || path.startsWith('/') || path.startsWith('\\\\')) {
-    const normalized = path.replace(/\\/g, '/').replace(/\/+$/, '');
-    return /^[a-z]:\//i.test(normalized) || normalized.startsWith('//') ? normalized.toLowerCase() : normalized;
-  }
-  // 普通网络地址保持查询参数与大小写，签名不同的地址不能推断为同一图片。
-  return reference;
-}
-
-/** 预览时只读查询匹配的最新成功图片记录；不加载或切换 Store 历史面板。 */
-export async function findImageHistoryByReferences(references: string[], projectId?: string, signal?: AbortSignal): Promise<HistoryRecord | null> {
-  return findMediaHistoryByReferences(references, 'ai-image', projectId, signal);
-}
-
-export async function findVideoHistoryByReferences(references: string[], projectId?: string, signal?: AbortSignal): Promise<HistoryRecord | null> {
-  return findMediaHistoryByReferences(references, 'ai-video', projectId, signal);
-}
-
-async function findMediaHistoryByReferences(references: string[], nodeType: 'ai-image' | 'ai-video', projectId?: string, signal?: AbortSignal): Promise<HistoryRecord | null> {
-  const keys = new Set(references.map(imageHistoryReferenceKey).filter((key): key is string => !!key));
-  if (!keys.size) return null;
-  if (signal?.aborted) throw new DOMException('Preview closed', 'AbortError');
-  if (projectId?.startsWith('c2-')) {
-    const records = await getHistoryEntriesForExport(projectId);
-    signal?.throwIfAborted();
-    return records.find((record) => record.status === 'success'
-      && (record.nodeType === nodeType || nodeType === 'ai-image' && record.nodeType === 'ai-animation')
-      && [record.filePath, record.mediaUrl, record.output].some((reference) => {
-        const key = imageHistoryReferenceKey(reference); return !!key && keys.has(key);
-      })) ?? null;
-  }
-  const db = await openDB();
-  if (signal?.aborted) throw new DOMException('Preview closed', 'AbortError');
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction([STORE_HISTORY, STORE_METADATA], 'readonly');
-    const store = tx.objectStore(STORE_HISTORY);
-    const request = projectId
-      ? store.index('projectId_timestamp_id').openCursor(projectHistoryRange(projectId), 'prev')
-      : store.openCursor();
-    let latest: HistoryRecord | null = null;
-    let scanned = 0;
-    const abort = () => { try { tx.abort(); } catch { /* 事务已结束 */ } };
-    signal?.addEventListener('abort', abort, { once: true });
-    tx.oncomplete = () => { signal?.removeEventListener('abort', abort); resolve(latest); };
-    tx.onabort = () => {
-      signal?.removeEventListener('abort', abort);
-      reject(signal?.aborted ? new DOMException('Preview closed', 'AbortError') : tx.error ?? new Error('生成记录读取失败'));
-    };
-    request.onerror = () => { /* 由事务统一报告读取失败 */ };
-    request.onsuccess = () => {
-      const cursor = request.result;
-      if (!cursor) return;
-      if (++scanned > 100_000) {
-        reject(new Error('生成记录过多，无法完成媒体来源查询'));
-        abort(); return;
-      }
-      const record = cursor.value as HistoryRecord;
-      if ((record.nodeType === nodeType || nodeType === 'ai-image' && record.nodeType === 'ai-animation') && record.status === 'success'
-        && [record.filePath, record.mediaUrl, record.output].some((reference) => {
-          const key = imageHistoryReferenceKey(reference); return !!key && keys.has(key);
-        }) && (!latest || record.timestamp > latest.timestamp || record.timestamp === latest.timestamp && record.id > latest.id)) {
-        withActiveHistory(tx, [record], (active) => {
-          if (active.length) latest = record;
-          cursor.continue();
-        });
-        return;
-      }
-      cursor.continue();
-    };
-    if (signal?.aborted) abort();
-  });
-}
-
-const HISTORY_MIGRATION_PREFIX = 'output-history-v1:';
-
-const nativeHistoryProjectionKey = (id: string) => `native-output-history-projected:${id}`;
-
-/** 先读消费标记，避免每次打开面板都重验已投影的媒体文件。 */
-export async function getUnprojectedNativeOutputHistory(records: HistoryRecord[]): Promise<HistoryRecord[]> {
-  if (!records.length) return [];
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_METADATA, 'readonly');
-    const unseen = new Set<string>();
-    for (const record of records) {
-      const request = tx.objectStore(STORE_METADATA).get(nativeHistoryProjectionKey(record.id));
-      request.onsuccess = () => { if (request.result === undefined) unseen.add(record.id); };
-    }
-    tx.oncomplete = () => resolve(records.filter((record) => unseen.has(record.id)));
-    tx.onerror = tx.onabort = () => reject(tx.error ?? new Error('新项目输出历史标记读取失败'));
-  });
-}
-
-/** 历史与消费标记原子写入；删除、清空或16条裁剪后不得被outbox再次补回。 */
-export async function putNativeOutputHistoryEntries(records: HistoryRecord[]): Promise<void> {
-  if (!records.length) return;
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction([STORE_HISTORY, STORE_METADATA], 'readwrite');
-    const store = tx.objectStore(STORE_HISTORY), metadata = tx.objectStore(STORE_METADATA);
-    for (const record of records) {
-      const request = metadata.get(nativeHistoryProjectionKey(record.id));
-      request.onsuccess = () => {
-        if (request.result !== undefined) return;
-        const existing = store.index('projectId_timestamp_id').getAll(projectHistoryRange(record.projectId));
-        existing.onsuccess = () => {
-          // 导入已保存完整历史时，不再把相同文件的无原稿补记添加为第二条。
-          const duplicate = (existing.result as HistoryRecord[]).some((entry) => entry.id === record.id
-            || record.params?.originalInputUnavailable === true && entry.status === 'success'
-              && entry.relativePath === record.relativePath && entry.storageRootRef === record.storageRootRef
-              && entry.nodeType === record.nodeType);
-          withActiveHistory(tx, [record], (active) => {
-            if (!duplicate) for (const entry of active) store.put(entry);
-            metadata.put({ id: nativeHistoryProjectionKey(record.id), projectId: record.projectId });
-            pruneProjectHistory(store, record.projectId);
-          });
-        };
-      };
-    }
-    tx.oncomplete = () => resolve();
-    tx.onerror = tx.onabort = () => reject(tx.error ?? new Error('新项目输出历史投影失败'));
-  });
-}
-
-async function syncNativeHistory(projectId: string): Promise<void> {
-  // 前缀只减少旧项目开销；实际身份由新库只读查询确认，不创建或迁移任何项目。
-  if (!projectId.startsWith('c2-')) return;
-  const { syncNativeOutputHistory } = await import('./nativeOutputHistorySync');
-  await syncNativeOutputHistory(projectId);
-}
-
-async function nativeHistoryView(projectId: string, records: HistoryRecord[]): Promise<HistoryRecord[]> {
-  if (!projectId.startsWith('c2-')) return records;
-  const { hydrateNativeOutputHistoryRecords } = await import('./nativeOutputHistorySync');
-  return hydrateNativeOutputHistoryRecords(projectId, records);
-}
-
-async function trimProjectHistory(projectId: string): Promise<void> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_HISTORY, 'readwrite');
-    pruneProjectHistory(tx.objectStore(STORE_HISTORY), projectId);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-}
-
-/** 保存单条历史记录 */
-export async function putHistoryEntry(record: HistoryRecord): Promise<void> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction([STORE_HISTORY, STORE_METADATA], 'readwrite');
-    const store = tx.objectStore(STORE_HISTORY);
-    withRelocatedMedia(tx, record, (next) => {
-      withActiveHistory(tx, [next], (active) => {
-        for (const entry of active) store.put(entry);
-        if (active.length) pruneProjectHistory(store, record.projectId);
-      });
-    });
-    tx.oncomplete = () => resolve();
-    tx.onerror = tx.onabort = () => reject(tx.error ?? new Error('文件引用写入事务失败'));
-  });
-}
-
-/** 在同一事务内写入旧节点中的历史记录。 */
-export async function putHistoryEntries(records: HistoryRecord[]): Promise<void> {
-  if (records.length === 0) return;
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction([STORE_HISTORY, STORE_METADATA], 'readwrite');
-    const store = tx.objectStore(STORE_HISTORY);
-    withRelocatedMedia(tx, records, (next) => {
-      withActiveHistory(tx, next, (active) => {
-        for (const record of active) store.put(record);
-        for (const projectId of new Set(active.map((record) => record.projectId))) pruneProjectHistory(store, projectId);
-      });
-    });
-    tx.oncomplete = () => resolve();
-    tx.onerror = tx.onabort = () => reject(tx.error ?? new Error('文件引用写入事务失败'));
-  });
-}
-
-/** 删除单条历史记录 */
-export async function deleteHistoryEntryFromDb(projectId: string, id: string): Promise<void> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_HISTORY, 'readwrite');
-    const store = tx.objectStore(STORE_HISTORY);
-    const request = store.get(id);
-    request.onsuccess = () => {
-      const record = request.result as HistoryRecord | undefined;
-      if (record?.projectId === projectId) store.delete(id);
-    };
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-}
-
-/** 按时间倒序读取一页历史；筛选在游标扫描期间完成，不保留未命中记录。 */
-export async function getHistoryEntriesPage(
-  projectId: string,
-  limit: number,
-  cursor: HistoryPageCursor | null = null,
-  query: HistoryQuery = {},
-): Promise<HistoryPage> {
-  await syncNativeHistory(projectId);
-  const db = await openDB();
-  const page = await new Promise<HistoryPage>((resolve, reject) => {
-    const tx = db.transaction([STORE_HISTORY, STORE_METADATA], 'readonly');
-    const index = tx.objectStore(STORE_HISTORY).index('projectId_timestamp_id');
-    const request = index.openCursor(projectHistoryRange(projectId, cursor), 'prev');
-    const records: HistoryRecord[] = [];
-    let nextCursor: HistoryPageCursor | null = null;
-    let hasMore = false;
-    tx.oncomplete = () => resolve({ records, nextCursor: hasMore ? nextCursor : null, hasMore });
-    tx.onerror = tx.onabort = () => reject(tx.error ?? new Error('生成记录读取失败'));
-
-    request.onsuccess = () => {
-      const current = request.result;
-      if (!current) return;
-      if (records.length >= limit) {
-        hasMore = true;
-        return;
-      }
-
-      const record = current.value as HistoryRecord;
-      if (matchesHistoryQuery(record, query)) {
-        withActiveHistory(tx, [record], (active) => {
-          if (active.length) {
-            records.push(record);
-            nextCursor = { timestamp: record.timestamp, id: record.id };
-          }
-          current.continue();
-        });
-        return;
-      }
-      current.continue();
-    };
-    request.onerror = () => { /* 事务统一报告。 */ };
-  });
-  return { ...page, records: await nativeHistoryView(projectId, page.records) };
-}
-
-/** 仅在用户显式导出时扫描并返回全部匹配记录。 */
-export async function getHistoryEntriesForExport(
-  projectId: string,
-  query: HistoryQuery = {},
-): Promise<HistoryRecord[]> {
-  await syncNativeHistory(projectId);
-  const db = await openDB();
-  const records = await new Promise<HistoryRecord[]>((resolve, reject) => {
-    const tx = db.transaction([STORE_HISTORY, STORE_METADATA], 'readonly');
-    const request = tx.objectStore(STORE_HISTORY)
-      .index('projectId_timestamp_id')
-      .openCursor(projectHistoryRange(projectId), 'prev');
-    const records: HistoryRecord[] = [];
-    tx.oncomplete = () => resolve(records);
-    tx.onerror = tx.onabort = () => reject(tx.error ?? new Error('生成记录读取失败'));
-    request.onsuccess = () => {
-      const cursor = request.result;
-      if (!cursor) return;
-      const record = cursor.value as HistoryRecord;
-      if (matchesHistoryQuery(record, query)) {
-        withActiveHistory(tx, [record], (active) => { records.push(...active); cursor.continue(); });
-        return;
-      }
-      cursor.continue();
-    };
-    request.onerror = () => { /* 事务统一报告。 */ };
-  });
-  return nativeHistoryView(projectId, records);
-}
-
-/** 使用 nodeId 索引读取指定节点的全部历史记录，按生成时间倒序返回。 */
-export async function getNodeHistoryEntries(projectId: string, nodeId: string): Promise<HistoryRecord[]> {
-  await syncNativeHistory(projectId);
-  const db = await openDB();
-  const entries = await new Promise<HistoryRecord[]>((resolve, reject) => {
-    const tx = db.transaction([STORE_HISTORY, STORE_METADATA], 'readonly');
-    let records: HistoryRecord[] = [];
-    const request = tx.objectStore(STORE_HISTORY)
-      .index('projectId_nodeId')
-      .getAll(IDBKeyRange.only([projectId, nodeId]));
-    request.onsuccess = () => {
-      withActiveHistory(tx, request.result as HistoryRecord[], (active) => {
-        records = active.sort((left, right) => right.timestamp - left.timestamp || right.id.localeCompare(left.id));
-      });
-    };
-    tx.oncomplete = () => resolve(records);
-    tx.onerror = tx.onabort = () => reject(tx.error ?? new Error('生成记录读取失败'));
-  });
-  return nativeHistoryView(projectId, entries);
-}
-
-export async function getHistoryEntryCount(projectId: string): Promise<number> {
-  await syncNativeHistory(projectId);
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const request = db.transaction(STORE_HISTORY, 'readonly')
-      .objectStore(STORE_HISTORY)
-      .index('projectId_timestamp_id')
-      .count(projectHistoryRange(projectId));
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
-}
-
-export async function hasCompletedHistoryMigration(projectId: string): Promise<boolean> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const request = db.transaction(STORE_METADATA, 'readonly')
-      .objectStore(STORE_METADATA)
-      .get(`${HISTORY_MIGRATION_PREFIX}${projectId}`);
-    request.onsuccess = () => resolve(Boolean(request.result));
-    request.onerror = () => reject(request.error);
-  });
-}
-
-export async function markHistoryMigrationCompleted(projectId: string): Promise<void> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_METADATA, 'readwrite');
-    tx.objectStore(STORE_METADATA).put({
-      id: `${HISTORY_MIGRATION_PREFIX}${projectId}`,
-      completedAt: Date.now(),
-    });
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-}
-
 /** 读取上次成功打开的项目；复用 metadata store，不需要升级 schema。 */
 export async function getLastActiveProjectId(): Promise<string | null> {
   const db = await openDB();
@@ -1316,66 +515,6 @@ export async function setLastActiveProjectId(projectId: string): Promise<void> {
   });
 }
 
-/** 把 v14 及更早版本中可由节点 ID 确定归属的历史记录认领到当前项目。 */
-export async function claimLegacyHistoryEntries(
-  projectId: string,
-  nodeIds: readonly string[],
-): Promise<void> {
-  const uniqueNodeIds = [...new Set(nodeIds)];
-  if (uniqueNodeIds.length === 0) return;
-  const db = await openDB();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(STORE_HISTORY, 'readwrite');
-    const nodeIndex = tx.objectStore(STORE_HISTORY).index('nodeId');
-    for (const nodeId of uniqueNodeIds) {
-      const request = nodeIndex.openCursor(IDBKeyRange.only(nodeId));
-      request.onsuccess = () => {
-        const cursor = request.result;
-        if (!cursor) return;
-        const record = cursor.value as HistoryRecord & { projectId?: string };
-        if (!record.projectId) cursor.update({ ...record, projectId });
-        cursor.continue();
-      };
-    }
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-  await trimProjectHistory(projectId);
-}
-
-/** 清空指定项目的全部历史记录 */
-export async function clearAllHistoryEntries(projectId: string): Promise<void> {
-  await syncNativeHistory(projectId);
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_HISTORY, 'readwrite');
-    const store = tx.objectStore(STORE_HISTORY);
-    const request = store
-      .index('projectId_timestamp_id')
-      .openKeyCursor(projectHistoryRange(projectId));
-    deleteKeyCursorEntries(store, request);
-    tx.oncomplete = () => resolve();
-    tx.onerror = tx.onabort = () => reject(tx.error ?? new Error('历史记录清理失败'));
-  });
-}
-
-/** 使用 nodeId 索引批量删除指定节点的历史记录。 */
-export async function deleteNodeHistoryEntries(projectId: string, nodeId: string): Promise<void> {
-  await syncNativeHistory(projectId);
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_HISTORY, 'readwrite');
-    const store = tx.objectStore(STORE_HISTORY);
-    const request = store
-      .index('projectId_nodeId')
-      .openKeyCursor(IDBKeyRange.only([projectId, nodeId]));
-    deleteKeyCursorEntries(store, request);
-    request.onerror = () => reject(request.error);
-    tx.oncomplete = () => resolve();
-    tx.onerror = tx.onabort = () => reject(tx.error ?? new Error('节点历史记录清理失败'));
-  });
-}
-
 // ============================================
 // Asset Meta CRUD — 稳定资产标签（v2 以 assetId 为键；v1 path 仅用于迁移）
 // ============================================
@@ -1391,22 +530,45 @@ export interface AssetMetaRecord {
 // 图片编辑信息按资产身份及内容摘要独立存放，避免标签更新或历史裁剪覆盖它。
 const ASSET_IMAGE_PREFIX = 'asset-image:';
 
-async function legacy_getAssetImageRecords(signal?: AbortSignal): Promise<import('../types/assetImage').AssetImageRecord[]> {
+/** 旧表的主键是 path 或 id。逐页处理时仍沿用调用方的事务，删除本页末项也能接着翻页。 */
+function readRecordPages<T>(store: IDBObjectStore, key: (row: T) => string, visit: (rows: T[]) => void,
+  fail: (error: unknown) => void, prefix?: string) {
+  const pageSize = 32;
+  const upper = prefix === undefined ? undefined : prefix + '\uffff';
+  const read = (after?: string) => {
+    let range: IDBKeyRange | undefined;
+    if (prefix !== undefined && upper !== undefined) range = IDBKeyRange.bound(after ?? prefix, upper, after !== undefined);
+    else if (after !== undefined) range = IDBKeyRange.lowerBound(after, true);
+    const request = store.getAll(range, pageSize);
+    request.onsuccess = () => {
+      try {
+        const rows = request.result as T[];
+        visit(rows);
+        if (rows.length === pageSize) {
+          const last = key(rows[rows.length - 1]);
+          if (last !== upper) read(last);
+        }
+      } catch (error) { fail(error); }
+    };
+  };
+  read();
+}
+
+async function legacy_getAssetImageRecords(signal?: AbortSignal, matches?: (record: AssetImageRecord) => boolean): Promise<AssetImageRecord[]> {
   if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
   const db = await openDB();
   if (signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_METADATA, 'readonly');
-    const records: import('../types/assetImage').AssetImageRecord[] = [];
+    const records: AssetImageRecord[] = [];
     const abort = () => { try { tx.abort(); } catch { /* 已结束 */ } };
     signal?.addEventListener('abort', abort, { once: true });
-    const request = tx.objectStore(STORE_METADATA).openCursor(IDBKeyRange.bound(ASSET_IMAGE_PREFIX, `${ASSET_IMAGE_PREFIX}\uffff`));
-    request.onsuccess = () => {
-      const cursor = request.result;
-      if (!cursor) return;
-      if (records.length >= 10_000) { reject(new Error('图片信息过多，请先整理')); abort(); return; }
-      records.push(cursor.value); cursor.continue();
-    };
+    readRecordPages(tx.objectStore(STORE_METADATA), (row: AssetImageRecord) => row.id, (rows) => {
+      for (const row of rows) if (!matches || matches(row)) {
+        if (records.length >= 10_000) throw new Error('图片信息过多，请先整理');
+        records.push(row);
+      }
+    }, (error) => { reject(error); abort(); }, ASSET_IMAGE_PREFIX);
     tx.oncomplete = () => { signal?.removeEventListener('abort', abort); resolve(records); };
     tx.onabort = () => { signal?.removeEventListener('abort', abort); reject(signal?.aborted ? new DOMException('Cancelled', 'AbortError') : tx.error ?? new Error('图片信息读取失败')); };
     if (signal?.aborted) abort();
@@ -1534,7 +696,6 @@ export {
   putChatConversation,
   setConversationCreationProfileCAS,
   getProjectConversations,
-  getTrashConversations,
   forkChatConversationAtMessage,
 } from './indexedDb/chatConversationRepository';
 export type { ChatConversationRecord, ChatMessageRecord } from './indexedDb/chatConversationRepository';
@@ -1570,6 +731,13 @@ export async function getAssetIndexById(assetId: string): Promise<AssetIndexReco
     const record = await native.readNativeAsset(assetId);
     return record ? native.resolveNativeAssetIndex(record) : undefined;
   }
+  const [raw, placements] = await Promise.all([readRawAssetIndex(assetId), readNamedIndexRows(assetId)]);
+  const row = indexedNamedImagePlacement(placements, assetId);
+  return row && raw ? resolveNamedIndex(raw, row) : raw;
+}
+
+/** Raw compare-and-swap input; never use for display or resolving media. */
+export async function readRawAssetIndex(assetId: string): Promise<AssetIndexRecord | undefined> {
   const db = await openDB();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_ASSET_INDEX, 'readonly');
@@ -1577,6 +745,51 @@ export async function getAssetIndexById(assetId: string): Promise<AssetIndexReco
     request.onsuccess = () => resolve(request.result as AssetIndexRecord | undefined);
     request.onerror = () => reject(request.error);
   });
+}
+
+async function readNamedIndexRows(assetId?: string): Promise<unknown[]> {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_METADATA, 'readonly');
+    const request = readIndexedNamedImagePlacements(tx, assetId);
+    tx.oncomplete = () => resolve(request.result as unknown[]);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
+async function resolveNamedIndex(raw: AssetIndexRecord, row: NativeNamedImagePlacement): Promise<AssetIndexRecord | undefined> {
+  if (!matchesNamedImageAsset(row, raw)) return undefined;
+  const [{ readNativeProject }, { createNativeMediaDisplayResolver }] = await Promise.all([
+    import('./indexedDb/nativeProjectRepository'), import('./ai/nativeMedia/nativeMediaDisplay'),
+  ]);
+  const project = await readNativeProject(row.projectId);
+  if (!project || project.project.storageRootRef !== row.rootRef
+    || raw.projectId !== row.projectId && !project.canvases.some((canvas) => canvas.id === raw.projectId)) return undefined;
+  try {
+    const display = createNativeMediaDisplayResolver(project.project);
+    const directory = await display.directory(row.rootRef);
+    if (!raw.rootPath || nativeIndexPathKey(raw.rootPath) !== nativeIndexPathKey(directory)) return undefined;
+    const resolved = await display.rootImage(row.rootRef, {
+      artifactId: row.artifactId, relativePath: row.paths[0], bytes: row.bytes, sha256: row.sha256,
+    });
+    return { ...raw, path: resolved.filePath, relativePath: resolved.relativePath, status: 'online' };
+  } catch { return undefined; }
+}
+
+async function projectNamedIndexes(records: Array<AssetIndexRecord | undefined>, paths?: readonly string[]) {
+  const rows = await readNamedIndexRows();
+  const ids = new Set(records.flatMap((row) => row ? [row.assetId] : []));
+  if (paths) for (const value of rows) {
+    const row = (value as { placement: Partial<NativeNamedImagePlacement> }).placement;
+    if (typeof row?.indexedAssetId === 'string' && Array.isArray(row.paths) && row.paths.some((alias) =>
+      typeof alias === 'string' && paths.some((path) => nativeIndexPathKey(path).endsWith('/' + nativeIndexPathKey(alias))))) ids.add(row.indexedAssetId);
+  }
+  const byId = new Map(records.flatMap((row) => row ? [[row.assetId, row] as const] : []));
+  return Promise.all([...ids].map(async (id) => {
+    const raw = byId.get(id) ?? await readRawAssetIndex(id);
+    const row = indexedNamedImagePlacement(rows, id);
+    return row && raw ? resolveNamedIndex(raw, row) : raw;
+  })).then((items) => items.filter((item): item is AssetIndexRecord => !!item));
 }
 
 async function legacy_getAllAssetIndexes(): Promise<AssetIndexRecord[]> {
@@ -1626,20 +839,30 @@ async function legacy_getAssetIndexesByPaths(paths: readonly string[]): Promise<
   });
 }
 
+export class AssetScanRelocationChanged extends Error {}
+
 /** 扫描刷新合并小批事务；同值免写仍在墓碑与迁移日志校验之后执行。 */
 export async function putAssetIndexes(
   records: readonly AssetIndexRecord[],
-  options: { skipUnchanged?: boolean; migrateLegacyTags?: boolean; requireExistingPath?: boolean } = {},
+  options: { skipUnchanged?: boolean; migrateLegacyTags?: boolean; requireExistingPath?: boolean;
+    preserveProjectOwnership?: boolean; expectedRelocationVersion?: number; expectedFolderProjection?: AssetIndexRecord; repairMissingProjectLocation?: boolean } = {},
 ): Promise<AssetIndexRecord[]> {
   if (!records.length) return [];
   if (records.length > 128) throw new Error('资产索引保存批次过大');
+  if (options.expectedFolderProjection && (records.length !== 1 || records[0].source !== 'project' || !records[0].projectId
+    || records[0].assetId.startsWith('na2-') || records[0].assetId !== options.expectedFolderProjection.assetId)) {
+    throw new Error('资产归属修复范围无效');
+  }
+  if (options.repairMissingProjectLocation && (records.length !== 1 || records[0].source !== 'project' || !records[0].projectId
+    || !records[0].rootPath || !records[0].relativePath || records[0].assetId.startsWith('na2-'))) {
+    throw new Error('资产归属修复范围无效');
+  }
   if (records.some((record) => record.assetId.startsWith('na2-'))) {
     const verified = new Map<string, AssetIndexRecord>();
-    const normalize = (value: string) => { const path = value.replace(/\\/g, '/').replace(/\/+$/, ''); return /^[a-z]:\//i.test(path) ? path.toLowerCase() : path; };
     for (const record of records) {
       if (!record.assetId.startsWith('na2-')) continue;
       const current = await getAssetIndexById(record.assetId);
-      if (!current || normalize(current.path) !== normalize(record.path)
+      if (!current || nativeIndexPathKey(current.path) !== nativeIndexPathKey(record.path)
         || current.size !== record.size || current.projectId !== record.projectId) throw new Error('恢复素材的身份或字节已变化，不能覆盖原索引');
       verified.set(record.assetId, current);
     }
@@ -1655,26 +878,82 @@ export async function putAssetIndexes(
     const tx = db.transaction(stores, 'readwrite');
     let forgotten = false;
     let identityChanged = false;
+    let relocationChanged = false;
     const saved: AssetIndexRecord[] = new Array(records.length);
+    const namedProjections = new Map<number, { before: AssetIndexRecord; placement: NativeNamedImagePlacement; expectedPath: string }>();
+    const named = readIndexedNamedImagePlacements(tx);
     let pendingActive = records.length;
     records.forEach((record) => {
       withActiveAsset(tx, record.assetId, () => {
         if (--pendingActive !== 0) return;
         // 全批墓碑检查通过后只读一次同事务内的迁移日志，不跨事务缓存。
-        withRelocatedMedia(tx, records, (relocated) => {
+        withRelocatedMedia(tx, records, (relocated, version) => {
+          if (options.expectedRelocationVersion !== undefined && options.expectedRelocationVersion !== version) {
+            relocationChanged = true;
+            tx.abort();
+            return;
+          }
           relocated.forEach((next, position) => {
             const record = records[position];
             const store = tx.objectStore(STORE_ASSET_INDEX);
             const request = store.get(next.assetId);
             request.onsuccess = () => {
               const current = request.result as AssetIndexRecord | undefined;
-              if (options.requireExistingPath && current?.path !== next.path) {
+              try {
+                const placement = indexedNamedImagePlacement(named.result as unknown[], next.assetId);
+                if (placement) {
+                  if (!matchesNamedImageAsset(placement, current) || next.size !== placement.bytes
+                    || !placement.paths.some((path) => next.path.replace(/\\/g, '/').toLowerCase()
+                      === (current.rootPath + '/' + path).replace(/\\/g, '/').toLowerCase())) {
+                    identityChanged = true; tx.abort(); return;
+                  }
+                  namedProjections.set(position, { before: current, placement, expectedPath: next.path });
+                  return; // The raw UUID binding is immutable while its relative journal owns placement.
+                }
+              } catch { identityChanged = true; tx.abort(); return; }
+              const expectedFolder = options.expectedFolderProjection;
+              if ((options.requireExistingPath && current?.path !== next.path)
+                || (expectedFolder && (!current || current.source !== 'folder' || current.projectId !== undefined
+                  || current.path !== expectedFolder.path || current.path !== next.path || current.rootPath !== expectedFolder.rootPath
+                  || current.relativePath !== expectedFolder.relativePath))) {
                 identityChanged = true;
                 tx.abort();
                 return;
               }
+              if (options.repairMissingProjectLocation) {
+                if (current?.source !== 'project' || current.projectId !== record.projectId || current.path !== record.path
+                  || current.size !== record.size || !Object.is(current.mtimeMs, record.mtimeMs)
+                  || next.path !== record.path || next.rootPath !== record.rootPath || next.relativePath !== record.relativePath
+                  || (current.rootPath !== undefined && current.rootPath !== record.rootPath)
+                  || (current.relativePath !== undefined && current.relativePath !== record.relativePath)) {
+                  identityChanged = true;
+                  tx.abort();
+                } else if (current.rootPath === record.rootPath && current.relativePath === record.relativePath) {
+                  saved[position] = current;
+                } else {
+                  // 保留事务中读到的摘要和使用记录，只补缺失的定位字段。
+                  const repaired = { ...current, rootPath: record.rootPath, relativePath: record.relativePath };
+                  store.put(repaired);
+                  saved[position] = repaired;
+                }
+                return;
+              }
+              if (options.preserveProjectOwnership && current?.source === 'project' && next.source !== 'project') {
+                if (current.path !== next.path) {
+                  identityChanged = true;
+                  tx.abort();
+                } else saved[position] = current;
+                return;
+              }
               const lastUsedAt = latestAssetUsageTime(next.lastUsedAt, current?.lastUsedAt);
               const merged = { ...next };
+              if (options.preserveProjectOwnership && current?.source === 'project' && next.source === 'project'
+                && current.path === next.path && next.rootPath === undefined && next.relativePath === undefined) {
+                // 图片详情和自动标签有时只传文件路径，沿用已有的项目归属。
+                merged.projectId = current.projectId ?? next.projectId;
+                merged.rootPath = current.rootPath;
+                merged.relativePath = current.relativePath;
+              }
               if (!merged.contentDigest && current?.size === next.size && current.mtimeMs === next.mtimeMs) {
                 merged.contentDigest = current.contentDigest;
               }
@@ -1705,9 +984,17 @@ export async function putAssetIndexes(
         });
       }, () => { forgotten = true; });
     });
-    tx.oncomplete = () => resolve(saved);
-    tx.onerror = tx.onabort = () => reject(new Error(forgotten ? '素材已被清理，请重新加载后重试'
-      : identityChanged ? '资产身份已变化，请重新扫描' : '文件引用写入事务失败'));
+    tx.oncomplete = () => {
+      void Promise.all([...namedProjections].map(async ([position, state]) => {
+        const current = await resolveNamedIndex(state.before, state.placement);
+        if (!current || nativeIndexPathKey(current.path) !== nativeIndexPathKey(state.expectedPath))
+          throw new AssetScanRelocationChanged('Indexed image placement changed; refresh the asset list');
+        saved[position] = current;
+      })).then(() => resolve(saved), reject);
+    };
+    tx.onerror = tx.onabort = () => reject(relocationChanged ? new AssetScanRelocationChanged('素材位置已变化，请重新扫描')
+      : new Error(forgotten ? '素材已被清理，请重新加载后重试'
+        : identityChanged ? '资产身份已变化，请重新扫描' : '文件引用写入事务失败'));
   });
 }
 
@@ -1735,10 +1022,10 @@ export async function forgetMissingAssetRecords(
     const tx = db.transaction([STORE_ASSET_INDEX, STORE_ASSET_META, STORE_ASSET_META_V2, STORE_METADATA, STORE_HISTORY], 'readwrite');
     const indexes = tx.objectStore(STORE_ASSET_INDEX);
     const metadata = tx.objectStore(STORE_METADATA);
+    const named = readIndexedNamedImagePlacements(tx);
     const historyIds: string[] = [];
     const counts = new Map<string, number>();
     let failure: unknown;
-    let scanned = 0;
     let remaining = snapshot.length;
     const fail = (error: unknown) => { failure ??= error; try { tx.abort(); } catch { /* 已有终态。 */ } };
     const abort = () => fail(new DOMException('失效素材清理已取消', 'AbortError'));
@@ -1750,20 +1037,19 @@ export async function forgetMissingAssetRecords(
       resolve({ assetIds: [...assetIds], historyIds, deletedHistoryCounts: Object.fromEntries(counts) });
     };
     tx.onerror = tx.onabort = () => { cleanup(); reject(failure ?? new Error('失效素材清理保存失败')); };
-    const scan = (store: IDBObjectStore, visit: (cursor: IDBCursorWithValue) => void, range?: IDBKeyRange) => {
-      const request = store.openCursor(range);
-      request.onsuccess = () => {
-        const cursor = request.result;
-        if (!cursor) return;
-        try {
-          assertDramaAssetWriteCurrent(options);
-          if (++scanned > 100_000) throw new Error('失效素材清理扫描超过上限，请按目录分批处理');
-          visit(cursor); cursor.continue();
-        } catch (error) { fail(error); }
-      };
+    // 旧记录的路径可以是本地 URL 或盘符别名。分小页比对，整批仍在同一事务提交。
+    const scan = <T>(store: IDBObjectStore, key: (row: T) => string, visit: (row: T) => void, prefix?: string) => {
+      readRecordPages(store, key, (rows) => {
+        assertDramaAssetWriteCurrent(options);
+        rows.forEach(visit);
+      }, fail, prefix);
     };
     const remove = () => {
       assertDramaAssetWriteCurrent(options);
+      if (snapshot.some((record) => indexedNamedImagePlacement(named.result as unknown[], record.assetId))) {
+        fail(new Error('Image placement changed; refresh the asset list before forgetting it'));
+        return;
+      }
       const forgottenAt = Date.now();
       for (const record of snapshot) {
         indexes.delete(record.assetId);
@@ -1789,21 +1075,22 @@ export async function forgetMissingAssetRecords(
           metadata.put({ ...recent.result, entries: recent.result.entries.filter((entry: AssetUsageRecord) => !assetIds.has(entry?.assetId)) });
         } catch (error) { fail(error); }
       };
-      scan(tx.objectStore(STORE_ASSET_META), (cursor) => {
-        const path = imageHistoryReferenceKey(cursor.value.path);
-        if (path && paths.has(path)) cursor.delete();
+      const oldTags = tx.objectStore(STORE_ASSET_META);
+      scan(oldTags, (row: { path: string }) => row.path, (row) => {
+        const path = imageHistoryReferenceKey(row.path);
+        if (path && paths.has(path)) oldTags.delete(row.path);
       });
-      scan(metadata, (cursor) => {
-        if (assetIds.has(cursor.value.assetId)) cursor.delete();
-      }, IDBKeyRange.bound(ASSET_IMAGE_PREFIX, `${ASSET_IMAGE_PREFIX}\uffff`));
-      scan(tx.objectStore(STORE_HISTORY), (cursor) => {
-        const record = cursor.value as HistoryRecord;
+      scan(metadata, (row: { id: string; assetId: string }) => row.id, (row) => {
+        if (assetIds.has(row.assetId)) metadata.delete(row.id);
+      }, ASSET_IMAGE_PREFIX);
+      const history = tx.objectStore(STORE_HISTORY);
+      scan(history, (record: HistoryRecord) => record.id, (record) => {
         if (!historyOutputKeys(record).some((path) => paths.has(path))) return;
         if (typeof record.id !== 'string' || typeof record.projectId !== 'string') throw new Error('失效素材清理记录无效，请检查存储');
         historyIds.push(record.id);
         counts.set(record.projectId, (counts.get(record.projectId) ?? 0) + 1);
         metadata.put({ id: forgottenHistoryKey(record.id), historyId: record.id, forgottenAt });
-        cursor.delete();
+        history.delete(record.id);
       });
     };
     for (const before of snapshot) {
@@ -1831,12 +1118,14 @@ export async function deleteImportedAssetIndexes(entries: readonly { assetId: st
   if (entries.some((entry) => entry.assetId.startsWith('na2-'))) throw new Error('旧导入清理不能删除新项目恢复素材索引');
   const db = await openDB();
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_ASSET_INDEX, 'readwrite');
+    const tx = db.transaction([STORE_ASSET_INDEX, STORE_METADATA], 'readwrite');
+    const named = readIndexedNamedImagePlacements(tx);
     const store = tx.objectStore(STORE_ASSET_INDEX);
     for (const entry of entries) {
       const request = store.get(entry.assetId);
       request.onsuccess = () => {
-        if (request.result?.assetId === entry.assetId && request.result.path === entry.path) store.delete(entry.assetId);
+        if (request.result?.assetId === entry.assetId && request.result.path === entry.path
+          && !indexedNamedImagePlacement(named.result as unknown[], entry.assetId)) store.delete(entry.assetId);
       };
     }
     tx.oncomplete = () => resolve();
@@ -1860,6 +1149,7 @@ export async function getConversationMessages(
   conversationId: string,
   offset: number = 0,
   limit: number = 50,
+  before?: Pick<ChatMessageRecord, 'sequence' | 'id'>,
 ): Promise<{ messages: ChatMessageRecord[]; total: number }> {
   const db = await openDB();
   return new Promise((resolve, reject) => {
@@ -1868,7 +1158,7 @@ export async function getConversationMessages(
     const index = store.index('conversationId_sequence');
     const range = IDBKeyRange.bound(
       [conversationId, 0],
-      [conversationId, Infinity],
+      [conversationId, before?.sequence ?? Infinity],
     );
     const messages: ChatMessageRecord[] = [];
     let total = 0;
@@ -1878,12 +1168,19 @@ export async function getConversationMessages(
     const countReq = index.count(range);
     countReq.onsuccess = () => {
       total = countReq.result;
-      if (!(limit > 0) || remaining >= total) return;
+      if (total === 0 || (!before && (!(limit > 0) || remaining >= total))) return;
       // 再获取分页数据（cursor 倒序）
       const cursorReq = index.openCursor(range, 'prev');
       cursorReq.onsuccess = () => {
         const cursor = cursorReq.result;
         if (!cursor) return;
+        // 旧记录可共用一个序号。索引以主键打平，翻页时连同上页边界一起跳过。
+        if (before && (cursor.key as [string, number])[1] === before.sequence && String(cursor.primaryKey) >= before.id) {
+          total--;
+          cursor.continue();
+          return;
+        }
+        if (!(limit > 0) || remaining >= total) return;
         if (remaining > 0) {
           // advance 接受 unsigned long；大偏移分批跳过，不逐条分配 JS 回调。
           const step = Math.min(remaining, 0xffff_ffff);
@@ -1899,60 +1196,6 @@ export async function getConversationMessages(
     countReq.onerror = () => reject(countReq.error);
     tx.oncomplete = () => resolve({ messages, total });
     tx.onerror = tx.onabort = () => reject(tx.error ?? new Error('会话消息读取失败'));
-  });
-}
-
-/** 导出时批量读取项目聊天；保持原读取范围，归档关系与正文校验仍由后续流程负责。 */
-export async function getProjectChatForExport(
-  projectId: string,
-  maxMessagesPerConversation: number,
-): Promise<{ conversations: ChatConversationRecord[]; messages: ChatMessageRecord[]; memories: ProjectMemoryRecord[] }> {
-  if (!Number.isInteger(maxMessagesPerConversation) || maxMessagesPerConversation <= 0
-    || maxMessagesPerConversation >= 0xffff_ffff) {
-    throw new Error('会话消息归档上限无效');
-  }
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction([STORE_CHAT_CONVERSATIONS, STORE_CHAT_MESSAGES, STORE_PROJECT_MEMORIES], 'readonly');
-    const range = IDBKeyRange.bound([projectId, 0], [projectId, Infinity]);
-    let conversations: ChatConversationRecord[] = [];
-    let messageGroups: ChatMessageRecord[][] = [];
-    let memories: ProjectMemoryRecord[] = [];
-    let failure: unknown;
-    const abort = (error: unknown) => {
-      failure ??= error;
-      tx.abort();
-    };
-    const conversationRequest = tx.objectStore(STORE_CHAT_CONVERSATIONS).index('projectId_updatedAt').getAll(range);
-    conversationRequest.onsuccess = () => {
-      try {
-        conversations = (conversationRequest.result as ChatConversationRecord[]).filter((conversation) => !conversation.deletedAt);
-        messageGroups = new Array(conversations.length);
-        const messages = tx.objectStore(STORE_CHAT_MESSAGES).index('conversationId_sequence');
-        conversations.forEach((conversation, index) => {
-          const request = messages.getAll(
-            IDBKeyRange.bound([conversation.id, 0], [conversation.id, Infinity]),
-            maxMessagesPerConversation + 1,
-          );
-          request.onsuccess = () => {
-            try {
-              const records = request.result as ChatMessageRecord[];
-              if (records.length > maxMessagesPerConversation) {
-                abort(new Error('会话消息超过当前归档上限，请先拆分会话后重新导出'));
-                return;
-              }
-              // 保留旧 prev 游标再稳定按 sequence 排序时，同序号主键倒序的行为。
-              messageGroups[index] = records.reverse().sort((left, right) => left.sequence - right.sequence);
-            } catch (error) { abort(error); }
-          };
-        });
-      } catch (error) { abort(error); }
-    };
-    const memoryRequest = tx.objectStore(STORE_PROJECT_MEMORIES).index('projectId_updatedAt').getAll(range);
-    memoryRequest.onsuccess = () => { memories = memoryRequest.result as ProjectMemoryRecord[]; };
-    tx.oncomplete = () => resolve({ conversations, messages: messageGroups.flat(), memories });
-    tx.onerror = () => { failure ??= tx.error; };
-    tx.onabort = () => reject(failure ?? tx.error ?? new Error('项目聊天归档读取失败'));
   });
 }
 
@@ -2018,390 +1261,21 @@ export async function deleteConversationMessages(conversationId: string): Promis
   });
 }
 
-/** 在事务中同时删除会话和全部消息 */
-export async function permanentlyDeleteConversation(convId: string): Promise<void> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(
-      [STORE_CHAT_CONVERSATIONS, STORE_CHAT_MESSAGES, STORE_AGENT_TASKS, STORE_METADATA],
-      'readwrite',
-    );
-    // 删除会话
-    tx.objectStore(STORE_CHAT_CONVERSATIONS).delete(convId);
-    // 删除消息
-    const msgStore = tx.objectStore(STORE_CHAT_MESSAGES);
-    const msgIndex = msgStore.index('conversationId_sequence');
-    const range = IDBKeyRange.bound([convId, 0], [convId, Infinity]);
-    const cursorReq = msgIndex.openKeyCursor(range);
-    deleteKeyCursorEntries(msgStore, cursorReq);
-    // 删除该会话的 Agent 任务。
-    const taskStore = tx.objectStore(STORE_AGENT_TASKS);
-    const taskIndex = taskStore.index('conversationId_updatedAt');
-    const taskRange = IDBKeyRange.bound([convId, 0], [convId, Infinity]);
-    const taskCursorReq = taskIndex.openCursor(taskRange);
-    taskCursorReq.onsuccess = () => {
-      const cursor = taskCursorReq.result;
-      if (cursor) {
-        markMcpTaskDeleted(tx, cursor.value as AgentTask);
-        cursor.delete();
-        cursor.continue();
-      }
-    };
-    tx.oncomplete = () => resolve();
-    tx.onerror = tx.onabort = () => reject(tx.error ?? new Error('会话删除失败'));
-  });
-}
-
-// ============================================
-// Agent Tasks CRUD
-// ============================================
-
-export type AgentTaskRecord = AgentTask;
-
-const MCP_OPERATION_DIGEST = /^[a-f0-9]{64}$/;
-
-function sameMcpOperationIdentity(a: McpOperationIdentity, b: McpOperationIdentity): boolean {
-  return a.bindingId === b.bindingId && a.projectId === b.projectId && a.keyDigest === b.keyDigest
-    && a.inputDigest === b.inputDigest && a.toolId === b.toolId && a.effect === b.effect;
-}
-
-function checkedMcpBinding(value: unknown): McpOperationBinding {
-  const binding = value as McpOperationBinding | null;
-  if (!binding || binding.kind !== 'mcp-operation-binding' || binding.version !== 1
-    || typeof binding.id !== 'string' || binding.id !== binding.bindingId
-    || typeof binding.projectId !== 'string' || !binding.projectId || typeof binding.taskId !== 'string' || !binding.taskId
-    || typeof binding.toolId !== 'string' || !binding.toolId
-    || (binding.lastSequence !== undefined && (!Number.isSafeInteger(binding.lastSequence) || binding.lastSequence < 0))
-    || !MCP_OPERATION_DIGEST.test(binding.keyDigest) || !MCP_OPERATION_DIGEST.test(binding.inputDigest)
-    || !['canvas_write', 'media_generation'].includes(binding.effect)) {
-    throw new Error('MCP 操作绑定损坏，停止提交并请只读核实');
-  }
-  return binding;
-}
-
-function mcpOperationTransaction(db: IDBDatabase): IDBTransaction {
-  const stores = [STORE_AGENT_TASKS, STORE_METADATA];
-  try { return db.transaction(stores, 'readwrite', { durability: 'strict' }); }
-  catch (error) {
-    if (!(error instanceof TypeError) && !(error instanceof DOMException && error.name === 'NotSupportedError')) throw error;
-    return db.transaction(stores, 'readwrite');
-  }
-}
-
-export interface McpOperationClaim {
-  claimed: boolean;
-  binding: McpOperationBinding;
-  task: AgentTask | null;
-}
-
-/** 同一事务保留 key 墓碑和任务；事务确认完成前调用方不能启动副作用。 */
-export async function claimMcpAgentTask(record: AgentTask): Promise<McpOperationClaim> {
-  const operation = record.mcpOperation;
-  if (!operation || operation.version !== 1 || operation.phase !== 'reserved' || operation.sequence !== 0
-    || operation.projectId !== record.projectId || record.conversationId !== `mcp-control-${record.projectId}`) {
-    throw new Error('MCP 操作占位无效');
-  }
-  const candidate = checkedMcpBinding({ id: operation.bindingId, bindingId: operation.bindingId,
-    projectId: operation.projectId, keyDigest: operation.keyDigest, inputDigest: operation.inputDigest,
-    toolId: operation.toolId, effect: operation.effect, version: 1,
-    kind: 'mcp-operation-binding', taskId: record.id, createdAt: operation.createdAt });
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = mcpOperationTransaction(db);
-    const metadata = tx.objectStore(STORE_METADATA);
-    let failure: unknown;
-    let result: McpOperationClaim | undefined;
-    const fail = (error: unknown) => { failure = error; tx.abort(); };
-    const deleted = metadata.get(`project-deleted:${record.projectId}`);
-    deleted.onsuccess = () => {
-      if (deleted.result) { fail(new Error('项目已删除，不能提交 MCP 操作')); return; }
-      const bindingRequest = metadata.get(candidate.id);
-      bindingRequest.onsuccess = () => {
-        try {
-          if (bindingRequest.result !== undefined) {
-            const binding = checkedMcpBinding(bindingRequest.result);
-            if (!sameMcpOperationIdentity(binding, candidate)) throw new Error('MCP_OPERATION_KEY_CONFLICT');
-            const task = tx.objectStore(STORE_AGENT_TASKS).get(binding.taskId);
-            task.onsuccess = () => {
-              const existing = binding.taskDeletedAt ? null : (task.result as AgentTask | undefined) ?? null;
-              if (existing && (existing.projectId !== binding.projectId
-                || existing.conversationId !== `mcp-control-${binding.projectId}`
-                || !existing.mcpOperation || !sameMcpOperationIdentity(existing.mcpOperation, binding))) {
-                fail(new Error('MCP 操作任务身份不一致，请只读核实')); return;
-              }
-              result = { claimed: false, binding, task: existing };
-            };
-            return;
-          }
-          const binding: McpOperationBinding = { ...candidate, createdAt: operation.createdAt, lastSequence: 0 };
-          metadata.add(binding);
-          withRelocatedMedia(tx, record, (next) => tx.objectStore(STORE_AGENT_TASKS).add(next));
-          result = { claimed: true, binding, task: record };
-        } catch (error) { fail(error); }
-      };
-    };
-    tx.oncomplete = () => result ? resolve(result) : reject(new Error('MCP 操作占位没有返回结果'));
-    tx.onerror = () => { failure ??= tx.error; };
-    tx.onabort = () => reject(failure ?? tx.error ?? new Error('MCP 操作占位未持久化，未开始执行'));
-  });
-}
-
-export async function getMcpOperationBinding(id: string): Promise<McpOperationBinding | null> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const request = db.transaction(STORE_METADATA, 'readonly').objectStore(STORE_METADATA).get(id);
-    request.onsuccess = () => {
-      try { resolve(request.result === undefined ? null : checkedMcpBinding(request.result)); }
-      catch (error) { reject(error); }
-    };
-    request.onerror = () => reject(request.error);
-  });
-}
-
-function mergeMcpOperationProgress(operation: NonNullable<AgentTask['mcpOperation']>, changes: McpOperationUpdate): McpOperationUpdate {
-  const next = { ...changes };
-  if (operation.phase === 'running' && next.phase === 'reserved') delete next.phase;
-  const stages = ['preparing', 'started', 'generated', 'delivered'];
-  if (operation.mediaStage && next.mediaStage && stages.indexOf(next.mediaStage) < stages.indexOf(operation.mediaStage)) {
-    delete next.mediaStage;
-  }
-  if (operation.persistence && operation.persistence !== 'pending') delete next.persistence;
-  for (const key of ['canvasNodeId', 'messageId', 'artifactId'] as const) {
-    if (operation[key] !== undefined && next[key] !== undefined && operation[key] !== next[key]) {
-      throw new Error('MCP 操作引用身份不能变更');
-    }
-  }
-  if (next.items) {
-    if (new Set(next.items.map((item) => item.nodeId)).size !== next.items.length) throw new Error('MCP 操作条目不能重复');
-    if (operation.items) {
-      const incoming = new Map(next.items.map((item) => [item.nodeId, item]));
-      if (next.items.some((item) => !operation.items!.some((existing) => existing.nodeId === item.nodeId))) {
-        throw new Error('MCP 操作目标集合不能变更');
-      }
-      next.items = operation.items.map((item) => {
-        const changed = incoming.get(item.nodeId);
-        return !changed || ['succeeded', 'failed', 'unknown'].includes(item.status)
-          || (item.status === 'started' && changed.status === 'not_started') ? item : changed;
-      });
-    }
-  }
-  return next;
-}
-
-/** 只有这个事务能推进操作 sequence；普通任务快照保存不能改写回执。 */
-export async function updateMcpOperationTask(taskId: string, changes: McpOperationUpdate): Promise<AgentTask | null> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = mcpOperationTransaction(db);
-    const metadata = tx.objectStore(STORE_METADATA);
-    const tasks = tx.objectStore(STORE_AGENT_TASKS);
-    let result: AgentTask | null = null;
-    let failure: unknown;
-    const request = tasks.get(taskId);
-    request.onsuccess = () => {
-      const task = request.result as AgentTask | undefined;
-      if (!task?.mcpOperation) return;
-      const operation = task.mcpOperation;
-      const bindingRequest = metadata.get(operation.bindingId);
-      bindingRequest.onsuccess = () => {
-        try {
-          const binding = checkedMcpBinding(bindingRequest.result);
-          if (!sameMcpOperationIdentity(binding, operation) || binding.taskId !== taskId
-            || task.projectId !== binding.projectId || task.conversationId !== `mcp-control-${binding.projectId}`) {
-            throw new Error('MCP 操作任务身份不一致');
-          }
-          if (binding.taskDeletedAt) return;
-          if (!['reserved', 'running'].includes(operation.phase)) { result = task; return; }
-          const now = Date.now();
-          const sequence = Math.max(operation.sequence, binding.lastSequence ?? 0) + 1;
-          result = { ...task, mcpOperation: { ...operation, ...mergeMcpOperationProgress(operation, changes), sequence, updatedAt: now } };
-          tasks.put(result);
-          metadata.put({ ...binding, lastSequence: sequence });
-        } catch (error) { failure = error; tx.abort(); }
-      };
-    };
-    tx.oncomplete = () => resolve(result);
-    tx.onerror = () => { failure ??= tx.error; };
-    tx.onabort = () => reject(failure ?? tx.error ?? new Error('MCP 操作回执未保存'));
-  });
-}
-
-function markMcpTaskDeleted(tx: IDBTransaction, task: AgentTask | undefined): void {
-  if (!task?.mcpOperation) return;
-  const metadata = tx.objectStore(STORE_METADATA);
-  const request = metadata.get(task.mcpOperation.bindingId);
-  request.onsuccess = () => {
-    if (!request.result) return;
-    const binding = checkedMcpBinding(request.result);
-    if (binding.taskId === task.id) metadata.put({ ...binding, taskDeletedAt: binding.taskDeletedAt ?? Date.now(),
-      lastSequence: Math.max(binding.lastSequence ?? 0, task.mcpOperation!.sequence) + 1 });
-  };
-}
-
-export async function putAgentTask(record: AgentTaskRecord): Promise<void> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction([STORE_AGENT_TASKS, STORE_METADATA], 'readwrite');
-    withRelocatedMedia(tx, record, (next) => {
-      const tasks = tx.objectStore(STORE_AGENT_TASKS);
-      const metadata = tx.objectStore(STORE_METADATA);
-      const deleted = metadata.get(`project-deleted:${next.projectId}`);
-      deleted.onsuccess = () => {
-        if (deleted.result) return;
-        const currentRequest = tasks.get(next.id);
-        currentRequest.onsuccess = () => {
-          const current = currentRequest.result as AgentTask | undefined;
-          const operation = current?.mcpOperation ?? next.mcpOperation;
-          // v2 图只由下方 CAS 事务推进；后台旧快照不能覆盖已领取的节点租约。
-          const protectedTask = current?.teamRun?.version === 2 ? { ...next, teamRun: current.teamRun } : next;
-          if (!operation) { tasks.put(protectedTask); return; }
-          const bindingRequest = metadata.get(operation.bindingId);
-          bindingRequest.onsuccess = () => {
-            try {
-              const binding = checkedMcpBinding(bindingRequest.result);
-              if (!sameMcpOperationIdentity(binding, operation) || binding.taskId !== next.id
-                || next.projectId !== binding.projectId || next.conversationId !== `mcp-control-${binding.projectId}`
-                || (next.mcpOperation && !sameMcpOperationIdentity(next.mcpOperation, binding))) {
-                throw new Error('MCP 操作任务身份不一致');
-              }
-              if (binding.taskDeletedAt || !current?.mcpOperation) return;
-              tasks.put({ ...protectedTask, mcpOperation: current.mcpOperation });
-            } catch { tx.abort(); }
-          };
-        };
-      };
-    });
-    tx.oncomplete = () => resolve();
-    tx.onerror = tx.onabort = () => reject(tx.error ?? new Error('文件引用写入事务失败'));
-  });
-}
-
-/** 同一事务比较并推进图版本。结构变更/节点领取/完成均不能借普通 put 绕过。 */
-export async function updateTeamRunCAS(
-  taskId: string,
-  expected: { revision: number; boardRevision: number },
-  update: (run: AgentTeamRun) => AgentTeamRun,
-): Promise<AgentTask> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction([STORE_AGENT_TASKS, STORE_METADATA], 'readwrite');
-    const tasks = tx.objectStore(STORE_AGENT_TASKS);
-    let result: AgentTask | undefined;
-    let failure: Error | undefined;
-    const request = tasks.get(taskId);
-    request.onsuccess = () => {
-      const task = request.result as AgentTask | undefined;
-      const run = task?.teamRun;
-      if (!task || task.executionKind !== 'team' || !run || run.version !== 2
-        || run.revision !== expected.revision || (run.boardRevision ?? 0) !== expected.boardRevision) {
-        failure = new Error('TEAM_GRAPH_CAS_CONFLICT'); tx.abort(); return;
-      }
-      const deleted = tx.objectStore(STORE_METADATA).get(`project-deleted:${task.projectId}`);
-      deleted.onsuccess = () => {
-        try {
-          if (deleted.result) throw new Error('项目已删除');
-          const next = update(structuredClone(run));
-          if (next.id !== run.id || next.version !== 2 || !Number.isSafeInteger(next.revision)
-            || next.revision < run.revision || !Number.isSafeInteger(next.boardRevision)
-            || next.boardRevision! <= (run.boardRevision ?? 0)) throw new Error('团队图 CAS 必须推进有效版本');
-          result = { ...task, teamRun: structuredClone(next), updatedAt: Date.now() }; tasks.put(result);
-        } catch (error) { failure = error instanceof Error ? error : new Error('团队图更新失败'); tx.abort(); }
-      };
-    };
-    tx.oncomplete = () => result ? resolve(result) : reject(new Error('团队图更新未完成'));
-    tx.onerror = tx.onabort = () => reject(failure ?? tx.error ?? new Error('团队图事务失败'));
-  });
-}
-
-export async function getAgentTask(id: string): Promise<AgentTaskRecord | null> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_AGENT_TASKS, 'readonly');
-    const request = tx.objectStore(STORE_AGENT_TASKS).get(id);
-    request.onsuccess = () => resolve((request.result as AgentTaskRecord | undefined) ?? null);
-    request.onerror = () => reject(request.error);
-  });
-}
-
-export async function getProjectAgentTasks(projectId: string): Promise<AgentTaskRecord[]> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_AGENT_TASKS, 'readonly');
-    const index = tx.objectStore(STORE_AGENT_TASKS).index('projectId_updatedAt');
-    const range = IDBKeyRange.bound([projectId, 0], [projectId, Infinity]);
-    const request = index.getAll(range);
-    request.onsuccess = () => resolve(request.result as AgentTaskRecord[]);
-    request.onerror = () => reject(request.error);
-  });
-}
-
-export async function getConversationAgentTasks(
-  conversationId: string,
-): Promise<AgentTaskRecord[]> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_AGENT_TASKS, 'readonly');
-    const index = tx.objectStore(STORE_AGENT_TASKS).index('conversationId_updatedAt');
-    const range = IDBKeyRange.bound([conversationId, 0], [conversationId, Infinity]);
-    const request = index.getAll(range);
-    request.onsuccess = () => resolve(request.result as AgentTaskRecord[]);
-    request.onerror = () => reject(request.error);
-  });
-}
-
-export async function deleteAgentTask(id: string): Promise<void> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction([STORE_AGENT_TASKS, STORE_METADATA], 'readwrite');
-    const tasks = tx.objectStore(STORE_AGENT_TASKS);
-    const request = tasks.get(id);
-    request.onsuccess = () => { markMcpTaskDeleted(tx, request.result); tasks.delete(id); };
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-}
-
-export async function deleteConversationAgentTasks(conversationId: string): Promise<void> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction([STORE_AGENT_TASKS, STORE_METADATA], 'readwrite');
-    const index = tx.objectStore(STORE_AGENT_TASKS).index('conversationId_updatedAt');
-    const range = IDBKeyRange.bound([conversationId, 0], [conversationId, Infinity]);
-    const cursorRequest = index.openCursor(range);
-    cursorRequest.onsuccess = () => {
-      const cursor = cursorRequest.result;
-      if (cursor) {
-        markMcpTaskDeleted(tx, cursor.value as AgentTask);
-        cursor.delete();
-        cursor.continue();
-      }
-    };
-    cursorRequest.onerror = () => reject(cursorRequest.error);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-}
-
-export async function deleteProjectAgentTasks(projectId: string): Promise<void> {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction([STORE_AGENT_TASKS, STORE_METADATA], 'readwrite');
-    const index = tx.objectStore(STORE_AGENT_TASKS).index('projectId_updatedAt');
-    const range = IDBKeyRange.bound([projectId, 0], [projectId, Infinity]);
-    const cursorRequest = index.openCursor(range);
-    cursorRequest.onsuccess = () => {
-      const cursor = cursorRequest.result;
-      if (cursor) {
-        markMcpTaskDeleted(tx, cursor.value as AgentTask);
-        cursor.delete();
-        cursor.continue();
-      }
-    };
-    cursorRequest.onerror = () => reject(cursorRequest.error);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
-}
+export {
+  type AgentTaskRecord,
+  type McpOperationClaim,
+  claimMcpAgentTask,
+  getMcpOperationBinding,
+  updateMcpOperationTask,
+  putAgentTask,
+  updateTeamRunCAS,
+  getAgentTask,
+  getProjectAgentTasks,
+  getConversationAgentTasks,
+  deleteAgentTask,
+  deleteConversationAgentTasks,
+  deleteProjectAgentTasks,
+} from './indexedDb/agentTaskRepository';
 
 // ============================================
 // Project Memory CRUD
@@ -2582,51 +1456,203 @@ export async function putProjectVisualDescription(
 
 /** 新项目恢复索引优先，旧索引保持原记录与原身份。 */
 export async function getAllAssetIndexes(): Promise<AssetIndexRecord[]> {
-  const [legacy, rows] = await Promise.all([legacy_getAllAssetIndexes(), availableNativeAssetIndexes()]);
+  const [legacy, rows] = await Promise.all([legacy_getAllAssetIndexes().then((records) => projectNamedIndexes(records)), availableNativeAssetIndexes()]);
   return [...legacy, ...rows];
 }
-export async function getAssetIndexByPath(path: string): Promise<AssetIndexRecord | undefined> {
-  const [legacy, native] = await Promise.all([legacy_getAssetIndexByPath(path), availableNativeAssetIndexes([path])]);
-  const normalize = (value: string) => { const path = value.replace(/\\/g, '/').replace(/\/+$/, ''); return /^[a-z]:\//i.test(path) ? path.toLowerCase() : path; };
-  const matches = native.filter((index) => normalize(index.path) === normalize(path));
-  if (matches.length > 1) throw new Error('同一文件存在多个恢复素材身份，请按原ID核对');
-  // 新库提交的恢复副本是该路径的权威；旧扫描提前发现的索引仍留给旧历史按ID读取。
-  return matches[0] ?? legacy;
+export type NativeAssetPathLookup = (paths: readonly string[]) => Promise<AssetIndexRecord[]>;
+
+function nativeIndexPathKey(value: string) {
+  const path = value.replace(/\\/g, '/').replace(/^\/\/\?\/UNC\//i, '//').replace(/^\/\/\?\//, '').replace(/\/+$/, '');
+  return /^[a-z]:\//i.test(path) ? path.toLowerCase() : path;
 }
-export async function getAssetIndexesByFingerprint(fingerprint: string): Promise<AssetIndexRecord[]> {
-  const [legacy, rows] = await Promise.all([legacy_getAssetIndexesByFingerprint(fingerprint), availableNativeAssetIndexes()]);
-  return [...legacy, ...rows.filter((row) => row.fingerprint === fingerprint)];
-}
-export async function getAssetIndexesByPaths(paths: readonly string[]): Promise<Array<AssetIndexRecord | undefined>> {
-  if (paths.length > 128) throw new Error('资产索引查询批次过大');
-  const [legacy, indexes] = await Promise.all([legacy_getAssetIndexesByPaths(paths), availableNativeAssetIndexes(paths)]);
-  const normalize = (value: string) => { const path = value.replace(/\\/g, '/').replace(/\/+$/, ''); return /^[a-z]:\//i.test(path) ? path.toLowerCase() : path; };
+
+function preferNativeIndexes(paths: readonly string[], indexes: AssetIndexRecord[], legacy: Array<AssetIndexRecord | undefined>) {
+  const byPath = new Map<string, AssetIndexRecord | null>();
+  for (const record of indexes) {
+    const key = nativeIndexPathKey(record.path);
+    byPath.set(key, byPath.has(key) ? null : record);
+  }
   return paths.map((path, i) => {
-    const matches = indexes.filter((row) => normalize(row.path) === normalize(path));
-    if (matches.length > 1) throw new Error('同一文件存在多个恢复素材身份，请按原ID核对');
-    return matches[0] ?? legacy[i];
+    const native = byPath.get(nativeIndexPathKey(path));
+    if (native === null) throw new Error('同一文件存在多个恢复素材身份，请按原ID核对');
+    // 恢复副本优先，旧扫描留下的身份仍可通过原 ID 读取。
+    return native ?? legacy[i];
   });
 }
+
+export async function getAssetIndexByPath(path: string, lookup: NativeAssetPathLookup = availableNativeAssetIndexes): Promise<AssetIndexRecord | undefined> {
+  const [legacy, native] = await Promise.all([legacy_getAssetIndexByPath(path), lookup([path])]);
+  const projected = await projectNamedIndexes([legacy], [path]);
+  return preferNativeIndexes([path], native,
+    [projected.find((row) => nativeIndexPathKey(row.path) === nativeIndexPathKey(path))])[0];
+}
+
+export async function getAssetIndexesByFingerprint(fingerprint: string, includeNative = true): Promise<AssetIndexRecord[]> {
+  // 原生恢复素材归项目所有，也没有磁盘修改时间。
+  if (!includeNative || !fingerprint.endsWith(':0')) return legacy_getAssetIndexesByFingerprint(fingerprint).then((records) => projectNamedIndexes(records));
+  const [legacy, rows] = await Promise.all([legacy_getAssetIndexesByFingerprint(fingerprint), availableNativeAssetIndexes()]);
+  return [...await projectNamedIndexes(legacy), ...rows.filter((row) => row.fingerprint === fingerprint)];
+}
+
+export async function getAssetIndexesByPaths(paths: readonly string[], lookup: NativeAssetPathLookup = availableNativeAssetIndexes): Promise<Array<AssetIndexRecord | undefined>> {
+  if (paths.length > 128) throw new Error('资产索引查询批次过大');
+  const [legacy, indexes] = await Promise.all([legacy_getAssetIndexesByPaths(paths), lookup(paths)]);
+  const projected = await projectNamedIndexes(legacy, paths);
+  const byPath = new Map(projected.map((row) => [nativeIndexPathKey(row.path), row]));
+  return preferNativeIndexes(paths, indexes, paths.map((path) => byPath.get(nativeIndexPathKey(path))));
+}
+
+/** 外部目录的一轮扫描共用原生相对路径索引，只解析确实匹配文件后缀的素材根。 */
+export function createScanNativeAssetPathLookup(signal?: AbortSignal): NativeAssetPathLookup {
+  const roots = new Map<string, string>();
+  const load = async () => {
+    const native = await import('./indexedDb/nativeAssetRepository');
+    const byRelativePath = new Map<string, NativeAssetRecord[]>();
+    for (const row of await native.readNativeAssets({ signal })) {
+      const key = row.relativePath.toLowerCase();
+      const group = byRelativePath.get(key);
+      if (group) group.push(row);
+      else byRelativePath.set(key, [row]);
+    }
+    return byRelativePath;
+  };
+  let snapshot: ReturnType<typeof load> | undefined;
+  return async (paths) => {
+    signal?.throwIfAborted();
+    if (!paths.length) return [];
+    const byRelativePath = await (snapshot ??= load());
+    const candidates = new Set<NativeAssetRecord>();
+    for (const path of paths) {
+      const normalized = path.replace(/\\/g, '/').toLowerCase();
+      for (let slash = normalized.indexOf('/'); slash >= 0; slash = normalized.indexOf('/', slash + 1)) {
+        for (const row of byRelativePath.get(normalized.slice(slash + 1)) ?? []) candidates.add(row);
+      }
+    }
+    return resolveAvailableNativeIndexes(candidates, roots, signal);
+  };
+}
+
+/** 单次作品扫描只取该作品的恢复索引，各批次再查询旧表的精确路径。 */
+export async function loadProjectAssetPathLookup(projectId: string, projectDirectory: string, signal?: AbortSignal) {
+  const byPath = new Map<string, AssetIndexRecord | null>();
+  const unresolved = new Set<string>();
+  const pathKey = (value: string) => {
+    const path = value.replace(/\\/g, '/').replace(/^\/\/\?\/UNC\//i, '//').replace(/^\/\/\?\//, '').replace(/\/+$/, '');
+    return /^(?:[a-z]:\/|\/\/)/i.test(path) ? path.toLowerCase() : path;
+  };
+  const directory = pathKey(projectDirectory);
+  const native = await import('./indexedDb/nativeAssetRepository');
+  const rows = await native.readNativeAssetsForProject(projectId, { signal });
+  const onUnavailable = (row: NativeAssetRecord) => {
+    unresolved.add(pathKey(`${directory}/roots/${row.rootRef}/${row.relativePath}`));
+  };
+  for (const row of await resolveAvailableNativeIndexes(rows, new Map(), signal, onUnavailable)) {
+    const key = pathKey(row.path);
+    byPath.set(key, byPath.has(key) ? null : row);
+  }
+  return async (paths: readonly string[]): Promise<Array<AssetIndexRecord | undefined>> => {
+    signal?.throwIfAborted();
+    const legacy = await legacy_getAssetIndexesByPaths(paths);
+    signal?.throwIfAborted();
+    return paths.map((path, index) => {
+      const key = pathKey(path);
+      if (unresolved.has(key)) throw new Error('此文件所属的恢复素材根不可用，请先核对素材目录');
+      const native = byPath.get(key);
+      if (native === null) throw new Error('同一文件存在多个恢复素材身份，请按原ID核对');
+      return native ?? legacy[index];
+    });
+  };
+}
+
 async function availableNativeAssetIndexes(paths?: readonly string[]): Promise<AssetIndexRecord[]> {
   const native = await import('./indexedDb/nativeAssetRepository');
-  const roots = new Map<string, string | null>(), indexes: AssetIndexRecord[] = [];
-  for (const row of await native.readNativeAssets()) {
-    if (paths && !paths.some((path) => path.replace(/\\/g, '/').toLowerCase().endsWith('/' + row.relativePath.toLowerCase()))) continue;
+  const records = await native.readNativeAssets();
+  const normalized = paths?.map((path) => path.replace(/\\/g, '/').toLowerCase());
+  const candidates = normalized ? records.filter((row) => normalized.some((path) => path.endsWith('/' + row.relativePath.toLowerCase()))) : records;
+  return resolveAvailableNativeIndexes(candidates, new Map());
+}
+
+async function resolveAvailableNativeIndexes(records: Iterable<NativeAssetRecord>, roots: Map<string, string>,
+  signal?: AbortSignal, onUnavailable?: (row: NativeAssetRecord) => void): Promise<AssetIndexRecord[]> {
+  const native = await import('./indexedDb/nativeAssetRepository');
+  const indexes: AssetIndexRecord[] = [];
+  const unavailable = new Set<string>();
+  for (const row of records) {
+    signal?.throwIfAborted();
     const rootKey = JSON.stringify([row.projectId, row.rootRef]);
-    if (roots.get(rootKey) === null) continue;
+    if (unavailable.has(rootKey)) { onUnavailable?.(row); continue; }
     try {
-      const index = await native.resolveNativeAssetIndex(row, roots.get(rootKey) ?? undefined);
+      const index = await native.resolveNativeAssetIndex(row, roots.get(rootKey));
       roots.set(rootKey, index.rootPath!); indexes.push(index);
-    } catch { roots.set(rootKey, null); /* 不可用的新项目根不能阻断旧项目目录；显式按ID读取仍会报告错误。 */ }
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (onUnavailable && row.primary) throw error;
+      unavailable.add(rootKey); /* 全局查询允许其他作品根暂不可用。 */
+      onUnavailable?.(row);
+    }
   }
+  signal?.throwIfAborted();
   return indexes;
 }
 export async function getAllAssetMeta(): Promise<AssetMetaRecord[]> {
   const [legacy, native] = await Promise.all([legacy_getAllAssetMeta(), (await import('./indexedDb/nativeAssetRepository')).readNativeAssets()]);
   return [...legacy, ...native.flatMap((asset) => asset.tags ? [asset.tags] : [])];
 }
-export async function getAssetImageRecords(signal?: AbortSignal): Promise<import('../types/assetImage').AssetImageRecord[]> {
+async function readLegacyAssetTags(assetIds: readonly string[], signal?: AbortSignal): Promise<Map<string, AssetMetaRecord>> {
+  const tags = new Map<string, AssetMetaRecord>();
+  if (!assetIds.length) return tags;
+  const db = await openDB();
   signal?.throwIfAborted();
-  const [legacy, native] = await Promise.all([legacy_getAssetImageRecords(signal), (await import('./indexedDb/nativeAssetRepository')).readNativeAssets({ signal })]);
-  signal?.throwIfAborted(); return [...legacy, ...native.flatMap((asset) => asset.images ?? [])];
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_ASSET_META_V2, 'readonly');
+    const store = tx.objectStore(STORE_ASSET_META_V2);
+    const keys = assetIds.values();
+    const read = () => {
+      if (signal?.aborted) return;
+      const key = keys.next();
+      if (key.done) return;
+      const request = store.get(key.value);
+      request.onsuccess = () => {
+        if (request.result) tags.set(key.value, request.result);
+        read();
+      };
+    };
+    for (let i = 0; i < Math.min(128, assetIds.length); i++) read();
+    tx.oncomplete = () => signal?.aborted ? reject(signal.reason) : resolve(tags);
+    tx.onabort = tx.onerror = () => reject(tx.error ?? new Error('素材标签读取失败'));
+  });
+}
+
+/** 同步同时需要标签和图片记录时，每个原生素材只读一次。 */
+export async function getAssetMetadataForAssets(assetIds: ReadonlySet<string>, { signal, includeTags = true }: {
+  signal?: AbortSignal; includeTags?: boolean;
+} = {}) {
+  signal?.throwIfAborted();
+  const nativeIds = [...assetIds].filter((id) => id.startsWith('na2-'));
+  const tags = includeTags && nativeIds.length < assetIds.size
+    ? await readLegacyAssetTags([...assetIds].filter((id) => !id.startsWith('na2-')), signal) : new Map<string, AssetMetaRecord>();
+  // 找回的旧图片可能沿用原主键，只有记录里的 assetId 表示现在的归属。
+  const images = nativeIds.length === assetIds.size ? [] : await legacy_getAssetImageRecords(signal, (record) => assetIds.has(record.assetId));
+  if (nativeIds.length) {
+    const repository = await import('./indexedDb/nativeAssetRepository');
+    for (const asset of await repository.readNativeAssets({ signal }, nativeIds)) {
+      if (includeTags && asset.tags) tags.set(asset.assetId, asset.tags);
+      for (const image of asset.images ?? []) images.push(image);
+    }
+  }
+  signal?.throwIfAborted();
+  return { tags, images };
+}
+
+export async function getAssetImageRecordsForAssets(assetIds: ReadonlySet<string>, signal?: AbortSignal): Promise<AssetImageRecord[]> {
+  return (await getAssetMetadataForAssets(assetIds, { signal, includeTags: false })).images;
+}
+export async function getAssetImageRecords(signal?: AbortSignal, matches?: (record: AssetImageRecord) => boolean): Promise<AssetImageRecord[]> {
+  signal?.throwIfAborted();
+  const [legacy, native] = await Promise.all([legacy_getAssetImageRecords(signal, matches), (await import('./indexedDb/nativeAssetRepository')).readNativeAssets({ signal })]);
+  signal?.throwIfAborted();
+  for (const asset of native) {
+    for (const record of asset.images ?? []) if (!matches || matches(record)) legacy.push(record);
+  }
+  return legacy;
 }

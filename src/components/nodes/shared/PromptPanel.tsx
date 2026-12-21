@@ -7,7 +7,7 @@ import { Icon } from '@iconify/react';
 import { Sparkles } from 'lucide-react';
 import LazyLoadBoundary from '../../shared/LazyLoadBoundary';
 import SendShortcutMenu from '../../shared/SendShortcutMenu';
-import { lazy, Suspense, useState, useRef, useCallback, useEffect, useMemo, type ReactNode } from 'react';
+import { lazy, Suspense, useState, useRef, useCallback, useEffect, useMemo, useSyncExternalStore, type ReactNode } from 'react';
 import { useReducedMotion } from 'framer-motion';
 const MetalFx = lazy(() => import('./PolishMetalFx'));
 const CinematographyDialog = lazy(() => import('../ShotlistCinematographyDialog'));
@@ -36,7 +36,7 @@ import ModelSelector from './ModelSelector';
 import { RunningHubModelParameterFields } from './RunningHubParameterFields';
 import { getRunningHubModel } from '../../../services/ai/providers/runninghubModelManifest';
 import QualityRatioSelector from './QualityRatioSelector';
-import VideoParamSelector from './VideoParamSelector';
+import VideoParamSelector, { type ComfyVideoParameterFields } from './VideoParamSelector';
 import AudioParamSelector from './AudioParamSelector';
 import CharacterVoiceSelector, { type CharacterVoiceChoice } from './CharacterVoiceSelector';
 import { collectAudioSpeechReferences, resolveAudioSpeechWorkflow } from '../../../services/ai/audioSpeechSettings';
@@ -376,9 +376,19 @@ function AnimationPoseIcon({ action }: { action: AnimationAction }) {
   }
 }
 
+// 面板关闭再打开时，准备中的提交仍归原项目和节点。
+const imageSubmissions = new Set<string>();
+const imageSubmissionListeners = new Set<() => void>();
+
+function subscribeImageSubmissions(listener: () => void) {
+  imageSubmissionListeners.add(listener);
+  return () => { imageSubmissionListeners.delete(listener); };
+}
+
 interface PromptPanelProps {
   onPolish?: () => void;
   polishOpen?: boolean;
+  quickPolishAction?: ReactNode;
   nodeType: NodeType;
   /** 菜单筛选类型与实际节点类型不同（如导演台）时，用于说明真实执行行为。 */
   sourceNodeType?: NodeType;
@@ -402,7 +412,7 @@ interface PromptPanelProps {
   onCancelGeneration?: () => void;
   onChange: (value: string, previousValue?: string) => void;
   onContinuousEditEnd?: () => void;
-  onSubmit: (overridePrompt?: string, postProcess?: ImagePostProcess) => void;
+  onSubmit: (overridePrompt?: string, postProcess?: ImagePostProcess) => void | Promise<void>;
   onModelSelect: (model: ModelOption) => void;
   onClearModel?: () => void;
   onWorkflowSelect?: (workflowId: string | undefined) => void;
@@ -473,6 +483,7 @@ interface PromptPanelProps {
 export default function PromptPanel({
   onPolish,
   polishOpen = false,
+  quickPolishAction,
   nodeType,
   sourceNodeType = nodeType,
   nodeId,
@@ -490,7 +501,7 @@ export default function PromptPanel({
   onAnimationActionChange,
   animationFrames = 8,
   onAnimationFramesChange,
-  canGenerate = true,
+  canGenerate: nodeCanGenerate = true,
   isGenerating = false,
   onCancelGeneration,
   onChange,
@@ -561,6 +572,11 @@ export default function PromptPanel({
 }: PromptPanelProps) {
   const t = useT();
   const projectId = useAppStore((state) => state.currentProjectId ?? undefined);
+  const imageSubmissionKey = JSON.stringify([projectId, nodeId]);
+  const imageSubmissionPending = useSyncExternalStore(subscribeImageSubmissions,
+    () => imageSubmissions.has(imageSubmissionKey), () => false);
+  const canGenerate = nodeCanGenerate && !imageSubmissionPending;
+  const submitBusy = isGenerating || imageSubmissionPending;
   const reduceMotion = useReducedMotion();
   const polishIconPathRef = useRef<Path2D | null>(null);
   const capturePolishIcon = useCallback((icon: SVGSVGElement | null) => {
@@ -624,6 +640,7 @@ export default function PromptPanel({
   const imageCapability = resolveImageOutputCapability(baseImageCapability, outputFormat);
   const imageOutputsPerJob = nodeType === 'ai-image' && !selectedWorkflowId
     ? resolveImageOutputsPerJob(selectedModel, selectedProvider, imageModelConfig) : 1;
+  const imageOutputRange = imageCapability?.outputCountRange;
   const imageResolutions = dreaminaImageModel?.resolutions ?? imageCapability?.resolutions;
   const imageGeneralModel = selectedProvider === 'general'
     ? imageModelConfig.generalModels?.find((model) => model.id === selectedModel?.replace(/^general\//, ''))
@@ -644,11 +661,9 @@ export default function PromptPanel({
     !imageCapability?.ratios?.length
     || (imageCapability?.hasResolutionField !== false && !imageResolutions?.length)
   );
-  const imageRatioValues = useMemo<readonly string[] | undefined>(() => (
-    dreaminaImageModel
-      ? DREAMINA_IMAGE_RATIOS
-      : imageCapability?.ratios?.filter((ratio) => ratio !== 'auto')
-  ), [dreaminaImageModel, imageCapability]);
+  const imageRatioValues = dreaminaImageModel
+    ? DREAMINA_IMAGE_RATIOS
+    : imageCapability?.ratios?.filter((ratio) => ratio !== 'auto');
   const imageSupportsAdaptive = !dreaminaImageModel && (
     !imageCapability
     || imageCapability.defaultRatio === 'auto'
@@ -713,16 +728,37 @@ export default function PromptPanel({
   const pendingPresetAction = useAppStore((s) => s.pendingPresetAction);
   const setPendingPresetAction = useAppStore((s) => s.setPendingPresetAction);
 
-  const handleSubmit = useCallback((overridePrompt?: string, postProcess?: ImagePostProcess) => {
-    const sourcePrompt = overridePrompt ?? prompt;
-    onSubmit(expandSkillReferences(sourcePrompt, listRuntimeSkills()), postProcess);
-  }, [onSubmit, prompt]);
+  const handleSubmit = useCallback(async (count: number, overridePrompt?: string, postProcess?: ImagePostProcess) => {
+    const trackSubmission = !isGenerating && ['ai-image', 'ai-animation', 'ai-panorama'].includes(nodeType);
+    if (trackSubmission) {
+      if (imageSubmissions.has(imageSubmissionKey)) return;
+      imageSubmissions.add(imageSubmissionKey);
+      imageSubmissionListeners.forEach((listener) => listener());
+    }
+    try {
+      onChangeBatchCount?.(count);
+      setBatchMenuOpen(false);
+      const sourcePrompt = overridePrompt ?? prompt;
+      const submission = onSubmit(expandSkillReferences(sourcePrompt, listRuntimeSkills()), postProcess);
+      if (submission) await submission;
+    } catch (error) {
+      if (!trackSubmission) throw error;
+      const current = useAppStore.getState();
+      if ((current.currentProjectId ?? undefined) === projectId && current.activeNodeId === nodeId) {
+        showToast(error instanceof Error ? error.message : t('生成失败'), 'error');
+      }
+    } finally {
+      if (trackSubmission) {
+        imageSubmissions.delete(imageSubmissionKey);
+        imageSubmissionListeners.forEach((listener) => listener());
+      }
+    }
+  }, [imageSubmissionKey, isGenerating, nodeId, nodeType, onChangeBatchCount, onSubmit, projectId, prompt, showToast, t]);
 
+  const imageBatchMinimum = nodeType === 'ai-image' && !selectedWorkflowId ? imageCapability?.minBatchCount ?? 1 : 1;
   const handleSingleSubmit = useCallback((overridePrompt?: string, postProcess?: ImagePostProcess) => {
-    onChangeBatchCount?.(1);
-    setBatchMenuOpen(false);
-    handleSubmit(overridePrompt, postProcess);
-  }, [handleSubmit, onChangeBatchCount]);
+    void handleSubmit(imageBatchMinimum, overridePrompt, postProcess);
+  }, [handleSubmit, imageBatchMinimum]);
 
   const clearBatchLongPress = useCallback(() => {
     if (batchLongPressTimerRef.current) {
@@ -732,12 +768,14 @@ export default function PromptPanel({
   }, []);
 
   const hasGenerationInput = !!prompt.trim() || selectedProvider === 'runninghub' || selectedProvider === 'runninghubwf' || selectedProvider === 'workflow-api';
+  const stopLabel = t(selectedProvider === 'comfyui' ? '终止 ComfyUI 任务' : selectedProvider === 'runninghubwf' ? '请求远端取消'
+    : selectedProvider === 'runninghub' || selectedProvider === 'workflow-api' ? '停止等待' : '取消生成');
   // 单次只能一张的通用模型由画布创建多个节点逐张执行，不限制用户选择的总张数。
   const sequentialImageBatch = selectedProvider === 'general' && !selectedWorkflowId
     && (imageCapability?.supportsBatch === false || imageCapability?.maxBatchCount === 1);
   const imageBatchMaximum = sequentialImageBatch ? MAX_IMAGE_BATCH_COUNT : imageCapability?.supportsBatch === false
     ? 1 : Math.min(MAX_IMAGE_BATCH_COUNT, imageCapability?.maxBatchCount ?? MAX_IMAGE_BATCH_COUNT);
-  const imageBatchCounts = IMAGE_BATCH_COUNTS.filter((count) => count <= imageBatchMaximum);
+  const imageBatchCounts = IMAGE_BATCH_COUNTS.filter((count) => count >= imageBatchMinimum && count <= imageBatchMaximum);
   const batchSupported = (selectedProvider !== 'general' || imageCapability?.supportsBatch === true || sequentialImageBatch)
     && imageBatchMaximum > 1 && nodeType === 'ai-image'
     && Boolean(onChangeBatchCount)
@@ -767,10 +805,8 @@ export default function PromptPanel({
 
   const handleBatchSelect = useCallback((count: number) => (event: React.MouseEvent<HTMLButtonElement>) => {
     event.stopPropagation();
-    onChangeBatchCount?.(count);
-    setBatchMenuOpen(false);
-    handleSubmit();
-  }, [handleSubmit, onChangeBatchCount]);
+    void handleSubmit(count);
+  }, [handleSubmit]);
 
   useEffect(() => clearBatchLongPress, [clearBatchLongPress]);
 
@@ -961,31 +997,79 @@ export default function PromptPanel({
   const cloudWorkflow = runninghubWorkflow ?? (workflowApi?.workflowApi?.version === 2 ? workflowApi : undefined);
   const parameterWorkflow = cloudWorkflow ?? workflows.find((workflow) => workflow.id === selectedWorkflowId
     && (!workflow.adapterType || workflow.adapterType === 'comfyui'));
+  const usesComfyVideoParameters = nodeType === 'ai-video' && Boolean(parameterWorkflow && !cloudWorkflow && onWorkflowInputsChange);
+  const renderVideoParameters = (inlineFields?: ComfyVideoParameterFields) => (
+    <VideoParamSelector
+      provider={selectedProvider}
+      selectedModel={selectedModel}
+      nodeId={nodeId}
+      videoReferences={videoReferences}
+      onChangeVideoReferences={onChangeVideoReferences}
+      videoResolution={videoResolution}
+      videoFps={videoFps}
+      videoFrames={videoFrames}
+      onChangeResolution={onChangeVideoResolution}
+      onChangeFps={onChangeVideoFps}
+      seedanceResolution={seedanceResolution}
+      seedanceRatio={seedanceRatio}
+      seedanceDuration={seedanceDuration}
+      generateAudio={generateAudio}
+      generateInPlace={generateInPlace}
+      generateCount={generateCount}
+      onChangeGenerateInPlace={onChangeGenerateInPlace}
+      onChangeGenerateCount={onChangeGenerateCount}
+      onChangeSeedanceResolution={onChangeSeedanceResolution}
+      onChangeSeedanceRatio={onChangeSeedanceRatio}
+      onChangeSeedanceDuration={onChangeSeedanceDuration}
+      onChangeGenerateAudio={onChangeGenerateAudio}
+      onContinuousEditEnd={onContinuousEditEnd}
+      inlineFields={inlineFields}
+      disabled={Boolean((inlineFields || workflowApi) && isGenerating)}
+      extraParameters={workflowApi?.workflowApi?.version === 1 && onWorkflowInputsChange ? (
+        <div className="mt-3 space-y-2 border-t border-canvas-border pt-2 text-xs text-canvas-text-secondary">
+          <p>{t('引用 1–9 张图片与最多 3 段音频；按引用顺序发送。')}</p>
+          <label className="flex flex-col gap-1">{t('随机种子（可选）')}
+            <input className="ui-input w-full" type="number" step={1} disabled={isGenerating}
+              value={workflowInputs?.seed ?? ''} placeholder={workflowApi.workflowApi.defaults?.seed?.toString() ?? t('留空随机')}
+              onChange={(event) => {
+                const values = { ...workflowInputs };
+                if (event.target.value === '') delete values.seed; else values.seed = event.target.value;
+                onWorkflowInputsChange(values);
+              }} onBlur={onContinuousEditEnd} />
+          </label>
+        </div>
+      ) : undefined}
+    />
+  );
   const generatingFallback = <span className="ui-spinner" role="img" aria-label={t('生成中')} />;
+  const generatingIcon = performanceMode ? generatingFallback : (
+    <LazyLoadBoundary label={t('生成按钮动画')} errorFallback={generatingFallback}>
+      <Suspense fallback={generatingFallback}>
+        <ThinkingOrb state="composing" size={20} aria-label={t('生成中')} />
+      </Suspense>
+    </LazyLoadBoundary>
+  );
   const submitButton = (
     <button
       type="button"
-      className={`ui-ai-input__icon-btn ui-ai-input__submit prompt-btn prompt-submit-btn${isGenerating ? ' is-generating' : ''} ${!canGenerate || !hasGenerationInput ? 'disabled' : ''}`}
-      aria-label={isGenerating ? t('生成中') : t('调用模型生成')}
+      className={`ui-ai-input__icon-btn ui-ai-input__submit prompt-btn prompt-submit-btn${submitBusy ? ' is-generating' : ''} ${!canGenerate || !hasGenerationInput ? 'disabled' : ''}`}
+      aria-label={submitBusy ? t('生成中') : t('调用模型生成')}
       disabled={!canGenerate || !hasGenerationInput}
       aria-haspopup="menu"
       aria-expanded={!!shortcutMenuAnchor || (batchSupported && batchMenuOpen)}
-      data-tooltip={`${isGenerating ? t('生成中') : imageOutputsPerJob > 1
+      data-tooltip={`${submitBusy ? t('生成中') : imageOutputRange
+        ? t('每次作业自动返回 {min}–{max} 张候选图', { min: imageOutputRange.min, max: imageOutputRange.max }) : imageOutputsPerJob > 1
         ? t('点击生成 {count} 张候选图，长按选择作业次数', { count: imageOutputsPerJob })
-        : (batchSupported ? t('点击生成 1 张，长按选择数量') : t('调用模型生成'))} · ${t('右键设置发送快捷键')}`}
+        : (batchSupported ? (imageBatchMinimum > 1
+          ? t('点击生成 {count} 张，长按选择数量', { count: imageBatchMinimum })
+          : t('点击生成 1 张，长按选择数量')) : t('调用模型生成'))} · ${t('右键设置发送快捷键')}`}
       onPointerDown={handleBatchPointerDown}
       onPointerUp={clearBatchLongPress}
       onPointerCancel={clearBatchLongPress}
       onPointerLeave={clearBatchLongPress}
       onClick={handleSubmitClick}
     >
-      {isGenerating && !performanceMode ? (
-        <LazyLoadBoundary label={t('生成按钮动画')} errorFallback={generatingFallback}>
-          <Suspense fallback={generatingFallback}>
-            <ThinkingOrb state="composing" size={20} aria-label={t('生成中')} />
-          </Suspense>
-        </LazyLoadBoundary>
-      ) : (
+      {submitBusy ? generatingIcon : (
         <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
           <line x1="12" y1="19" x2="12" y2="5" />
           <polyline points="5 12 12 5 19 12" />
@@ -1107,7 +1191,11 @@ export default function PromptPanel({
           {parameterWorkflow && onWorkflowInputsChange && (
             <CloudWorkflowParamSelector key={`${nodeId}:${selectedWorkflowId}`}
               workflow={parameterWorkflow} values={workflowInputs}
-              onChange={onWorkflowInputsChange} disabled={isGenerating} onContinuousEditEnd={onContinuousEditEnd} />
+              onChange={onWorkflowInputsChange} disabled={isGenerating} onContinuousEditEnd={onContinuousEditEnd}
+              videoParameters={usesComfyVideoParameters ? {
+                controls: { videoResolution, videoFps, videoFrames, seedanceRatio, seedanceDuration },
+                render: renderVideoParameters,
+              } : undefined} />
           )}
 
           {nodeType === 'ai-image' && !runninghubWorkflow && !runninghubModel && !workflowApi && (
@@ -1164,48 +1252,8 @@ export default function PromptPanel({
             />
           )}
 
-          {nodeType === 'ai-video' && !runninghubWorkflow && !runninghubModel && workflowApi?.workflowApi?.version !== 2 && (
-            <VideoParamSelector
-              provider={selectedProvider}
-              selectedModel={selectedModel}
-              nodeId={nodeId}
-              videoReferences={videoReferences}
-              onChangeVideoReferences={onChangeVideoReferences}
-              videoResolution={videoResolution}
-              videoFps={videoFps}
-              videoFrames={videoFrames}
-              onChangeResolution={onChangeVideoResolution || (() => {})}
-              onChangeFps={onChangeVideoFps || (() => {})}
-              seedanceResolution={seedanceResolution}
-              seedanceRatio={seedanceRatio}
-              seedanceDuration={seedanceDuration}
-              generateAudio={generateAudio}
-              generateInPlace={generateInPlace}
-              generateCount={generateCount}
-              onChangeGenerateInPlace={onChangeGenerateInPlace}
-              onChangeGenerateCount={onChangeGenerateCount}
-              onChangeSeedanceResolution={onChangeSeedanceResolution}
-              onChangeSeedanceRatio={onChangeSeedanceRatio}
-              onChangeSeedanceDuration={onChangeSeedanceDuration}
-              onChangeGenerateAudio={onChangeGenerateAudio}
-              onContinuousEditEnd={onContinuousEditEnd}
-              disabled={Boolean(workflowApi && isGenerating)}
-              extraParameters={workflowApi?.workflowApi?.version === 1 && onWorkflowInputsChange ? (
-                <div className="mt-3 space-y-2 border-t border-canvas-border pt-2 text-xs text-canvas-text-secondary">
-                  <p>{t('引用 1–9 张图片与最多 3 段音频；按引用顺序发送。')}</p>
-                  <label className="flex flex-col gap-1">{t('随机种子（可选）')}
-                    <input className="ui-input w-full" type="number" step={1} disabled={isGenerating}
-                      value={workflowInputs?.seed ?? ''} placeholder={workflowApi.workflowApi.defaults?.seed?.toString() ?? t('留空随机')}
-                      onChange={(event) => {
-                        const values = { ...workflowInputs };
-                        if (event.target.value === '') delete values.seed; else values.seed = event.target.value;
-                        onWorkflowInputsChange(values);
-                      }} onBlur={onContinuousEditEnd} />
-                  </label>
-                </div>
-              ) : undefined}
-            />
-          )}
+          {nodeType === 'ai-video' && !usesComfyVideoParameters && !runninghubWorkflow && !runninghubModel
+            && workflowApi?.workflowApi?.version !== 2 && renderVideoParameters()}
 
           {nodeType === 'ai-audio' && !runninghubWorkflow && !runninghubModel && !workflowApi && (
             <AudioParamSelector
@@ -1297,13 +1345,14 @@ export default function PromptPanel({
                 )}
               </div>
             )}
+            {quickPolishAction}
             {isGenerating && onCancelGeneration ? (
               <div className="prompt-submit-wrap">
                 <button
                   type="button"
                   className="prompt-btn prompt-stop-btn"
-                  data-tooltip={selectedProvider === 'workflow-api' ? t('停止等待') : t('终止 ComfyUI 任务')}
-                  aria-label={selectedProvider === 'workflow-api' ? t('停止等待') : t('终止 ComfyUI 任务')}
+                  data-tooltip={stopLabel}
+                  aria-label={stopLabel}
                   onClick={(event) => {
                     event.stopPropagation();
                     onCancelGeneration();
@@ -1355,24 +1404,28 @@ export default function PromptPanel({
                       aria-label={imageOutputsPerJob > 1 ? t('选择生成作业次数') : t('选择批量生成数量')}
                       aria-hidden={!batchMenuOpen}
                     >
-                      {imageBatchCounts.map((count) => (
-                        <button
+                      {imageBatchCounts.map((count) => {
+                        const candidateLabel = imageOutputRange
+                          ? t('生成 {jobs} 次作业，共 {min}–{max} 张候选图', {
+                            jobs: count, min: count * imageOutputRange.min, max: count * imageOutputRange.max,
+                          })
+                          : imageOutputsPerJob > 1
+                            ? t('生成 {jobs} 次作业，共 {count} 张候选图', { jobs: count, count: count * imageOutputsPerJob })
+                            : undefined;
+                        return <button
                           key={count}
                           type="button"
                           role="menuitem"
                           tabIndex={batchMenuOpen ? 0 : -1}
                           className={`image-batch-menu-item${batchCount === count ? ' active' : ''}`}
-                          aria-label={imageOutputsPerJob > 1
-                            ? t('生成 {jobs} 次作业，共 {count} 张候选图', { jobs: count, count: count * imageOutputsPerJob })
-                            : t('生成 {count} 张图片', { count })}
-                          title={imageOutputsPerJob > 1
-                            ? t('生成 {jobs} 次作业，共 {count} 张候选图', { jobs: count, count: count * imageOutputsPerJob })
-                            : count >= 4 ? t('生成 {count} 张，费用可能按张计算', { count }) : t('生成 {count} 张', { count })}
+                          aria-label={candidateLabel ?? t('生成 {count} 张图片', { count })}
+                          title={candidateLabel ?? (count >= 4
+                            ? t('生成 {count} 张，费用可能按张计算', { count }) : t('生成 {count} 张', { count }))}
                           onClick={handleBatchSelect(count)}
                         >
                           {count}
-                        </button>
-                      ))}
+                        </button>;
+                      })}
                     </div>
                   </div>
                 )}

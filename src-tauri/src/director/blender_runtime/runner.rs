@@ -39,6 +39,7 @@ use macos_process::ManagedProcess;
 const JOB_PROTOCOL: &str = "ai-canvas-blender-job-v1";
 const ADAPTER_VERSION: &str = "1.0.0";
 const MAX_SCENE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SCULTA_GLB_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STAGING_RESULT_BYTES: usize = 64 * 1024;
 const MAX_FRAME: u64 = 10_000_000;
 const MAX_FRAME_IMAGE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -321,6 +322,66 @@ fn build_blender_arguments(
     arguments
 }
 
+/// 固定命令只读工作目录里的宿主建模文件。输出由调用方校验后才能交给 Blender。
+pub(super) fn run_sculta_cli(
+    executable: &Path,
+    directory: &Path,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<(), &'static str> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err("SCULTA_CANCELLED");
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (executable, directory);
+        Err("SCULTA_FAILED")
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let started = Instant::now();
+        let mut arguments = vec![executable.as_os_str().to_owned()];
+        arguments.extend(
+            [
+                "eval", "--strict", "--no-fs", "--scene", "--view", "iso", "--size", "768",
+                "--out", "scene.glb", "--render", "preview.png", "scene.sculta",
+            ]
+            .into_iter()
+            .map(OsString::from),
+        );
+        #[cfg(windows)]
+        let process = {
+            let environment = build_windows_environment().map_err(|_| "SCULTA_FAILED")?;
+            spawn_managed_process(executable, &arguments, Some(&environment), directory, true)
+        };
+        #[cfg(target_os = "macos")]
+        let process = macos_process::spawn_managed_process(executable, &arguments, directory, true);
+        let process = process.map_err(|_| "SCULTA_FAILED")?;
+        let stop = |reason: &'static str| {
+            process.terminate();
+            let _ = process.wait_for_exit(TERMINATION_WAIT);
+            Err(reason)
+        };
+        if process.resume().is_err() {
+            return stop("SCULTA_FAILED");
+        }
+        loop {
+            if cancelled.load(Ordering::Acquire) {
+                return stop("SCULTA_CANCELLED");
+            }
+            if started.elapsed() >= Duration::from_secs(20) {
+                return stop("SCULTA_TIMEOUT");
+            }
+            match process.poll_exit(PROCESS_POLL) {
+                Ok(None) => continue,
+                Ok(Some(_)) if cancelled.load(Ordering::Acquire) => return Err("SCULTA_CANCELLED"),
+                Ok(Some(0)) => return Ok(()),
+                Ok(Some(_)) => return Err("SCULTA_FAILED"),
+                Err(_) => return stop("SCULTA_FAILED"),
+            }
+        }
+    }
+}
+
 fn cancelled_failure() -> BlenderJobRunnerFailure {
     BlenderJobRunnerFailure::new(BlenderJobRunnerFailureKind::Cancelled)
 }
@@ -358,12 +419,14 @@ struct FixedJobRequest<'a> {
     scene_sha256: &'a str,
     manifest_revision: u64,
     target_frame: Option<u64>,
-    base_blend: Option<BaseBlendRequest>,
+    base_blend: Option<StagedInput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sculta_glb: Option<StagedInput>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct BaseBlendRequest {
+struct StagedInput {
     staged_file_name: &'static str,
     sha256: String,
     bytes: u64,
@@ -386,6 +449,23 @@ fn prepare_job_layout(job: &PreparedBlenderJob) -> Result<JobLayout, String> {
         return Err("保存工程模式缺少已验证的 Blender 工程".to_string());
     }
     let job_directory = create_private_job_directory(&job.trusted.private_root, &job.job_id)?;
+    if let Err(error) = stage_job_inputs(job, &job_directory, &scene_bytes, base_artifact) {
+        cleanup_job_directory(&job.trusted.private_root, &job_directory);
+        return Err(error);
+    }
+    Ok(JobLayout {
+        output_directory: job_directory.join("output"),
+        job_directory,
+        previous_artifacts,
+    })
+}
+
+fn stage_job_inputs(
+    job: &PreparedBlenderJob,
+    job_directory: &Path,
+    scene_bytes: &[u8],
+    base_artifact: Option<BlenderResultArtifact>,
+) -> Result<(), String> {
     let input_directory = job_directory.join("input");
     let output_directory = job_directory.join("output");
     for directory in [&input_directory, &output_directory] {
@@ -393,13 +473,13 @@ fn prepare_job_layout(job: &PreparedBlenderJob) -> Result<JobLayout, String> {
         ensure_plain_directory(directory)?;
     }
 
-    write_new_synced(&input_directory.join("scene.json"), &scene_bytes)?;
+    write_new_synced(&input_directory.join("scene.json"), scene_bytes)?;
     let base_blend = if let Some(artifact) = base_artifact {
         let source = join_project_relative(&job.trusted.project_root, &artifact.relative_path)?;
         verify_artifact_file(&job.trusted.project_root, &source, &artifact)?;
         let staged = input_directory.join("base.blend");
         copy_new_synced(&source, &staged, artifact.bytes, &artifact.sha256)?;
-        Some(BaseBlendRequest {
+        Some(StagedInput {
             staged_file_name: "base.blend",
             sha256: artifact.sha256,
             bytes: artifact.bytes,
@@ -408,6 +488,19 @@ fn prepare_job_layout(job: &PreparedBlenderJob) -> Result<JobLayout, String> {
         None
     };
 
+    let sculta_glb = if let Some(glb) = job.trusted.sculta_glb.as_deref() {
+        if glb.is_empty() || glb.len() > MAX_SCULTA_GLB_BYTES {
+            return Err("Sculta 布景大小无效".to_string());
+        }
+        write_new_synced(&input_directory.join("sculta.glb"), glb)?;
+        Some(StagedInput {
+            staged_file_name: "sculta.glb",
+            sha256: format!("{:x}", Sha256::digest(glb)),
+            bytes: glb.len() as u64,
+        })
+    } else {
+        None
+    };
     let manifest_revision = job
         .request
         .previous_manifest_revision
@@ -424,17 +517,12 @@ fn prepare_job_layout(job: &PreparedBlenderJob) -> Result<JobLayout, String> {
         manifest_revision,
         target_frame: job.request.target_frame,
         base_blend,
+        sculta_glb,
     };
     let mut request_bytes = serde_json::to_vec_pretty(&fixed_request)
         .map_err(|_| "无法构造 Blender Job 请求".to_string())?;
     request_bytes.push(b'\n');
-    write_new_synced(&job_directory.join("request.json"), &request_bytes)?;
-
-    Ok(JobLayout {
-        job_directory,
-        output_directory,
-        previous_artifacts,
-    })
+    write_new_synced(&job_directory.join("request.json"), &request_bytes)
 }
 
 fn load_previous_manifest(
@@ -803,225 +891,8 @@ fn artifact_limit(kind: BlenderResultArtifactKind) -> u64 {
 }
 
 #[cfg(test)]
-mod artifact_validation_tests {
-    use super::*;
-
-    fn candidate(kind: BlenderResultArtifactKind, frame: Option<u64>) -> StagedArtifact {
-        let hash = "a".repeat(64);
-        let (start_frame, end_frame, fps) = match kind {
-            BlenderResultArtifactKind::ReferenceVideo => {
-                (Some(1), Some(24), serde_json::Number::from_f64(24.0))
-            }
-            _ => (None, None, None),
-        };
-        StagedArtifact {
-            artifact_id: format!("{}-{hash}", artifact_prefix(kind)),
-            kind,
-            mime_type: kind.expected_mime_type().to_string(),
-            staged_file_name: staged_file_name(kind).to_string(),
-            sha256: hash,
-            bytes: 64,
-            frame,
-            start_frame,
-            end_frame,
-            fps,
-        }
-    }
-
-    fn collected_frame(frame: u64) -> BlenderResultArtifact {
-        let hash = "a".repeat(64);
-        BlenderResultArtifact {
-            artifact_id: format!("frame-{hash}"),
-            kind: BlenderResultArtifactKind::FrameImage,
-            mime_type: "image/png".to_string(),
-            relative_path: format!("director/scenes/scene/results/frame-{hash}-{hash}.png"),
-            sha256: hash,
-            bytes: 64,
-            frame: Some(frame),
-            start_frame: None,
-            end_frame: None,
-            fps: None,
-        }
-    }
-
-    #[test]
-    fn open_editor_requires_exactly_one_current_frame_and_one_blend() {
-        let valid = [
-            candidate(BlenderResultArtifactKind::FrameImage, Some(42)),
-            candidate(BlenderResultArtifactKind::BlendProject, None),
-        ];
-        assert!(validate_operation_artifacts(
-            BlenderJobOperation::OpenEditor,
-            BlenderSceneSource::DirectorScene,
-            None,
-            &valid,
-        )
-        .is_ok());
-        assert!(validate_operation_artifacts(
-            BlenderJobOperation::OpenEditor,
-            BlenderSceneSource::DirectorScene,
-            Some(42),
-            &valid,
-        )
-        .is_err());
-
-        let missing_frame = [candidate(BlenderResultArtifactKind::BlendProject, None)];
-        assert!(validate_operation_artifacts(
-            BlenderJobOperation::OpenEditor,
-            BlenderSceneSource::DirectorScene,
-            None,
-            &missing_frame,
-        )
-        .is_err());
-
-        let duplicate_frame = [
-            candidate(BlenderResultArtifactKind::FrameImage, Some(42)),
-            candidate(BlenderResultArtifactKind::FrameImage, Some(42)),
-            candidate(BlenderResultArtifactKind::BlendProject, None),
-        ];
-        assert!(validate_operation_artifacts(
-            BlenderJobOperation::OpenEditor,
-            BlenderSceneSource::DirectorScene,
-            None,
-            &duplicate_frame,
-        )
-        .is_err());
-
-        let video_mixed_in = [
-            candidate(BlenderResultArtifactKind::FrameImage, Some(42)),
-            candidate(BlenderResultArtifactKind::BlendProject, None),
-            candidate(BlenderResultArtifactKind::ReferenceVideo, None),
-        ];
-        assert!(validate_operation_artifacts(
-            BlenderJobOperation::OpenEditor,
-            BlenderSceneSource::DirectorScene,
-            None,
-            &video_mixed_in,
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn render_frame_remains_bound_to_the_requested_frame() {
-        let valid = [
-            candidate(BlenderResultArtifactKind::FrameImage, Some(42)),
-            candidate(BlenderResultArtifactKind::BlendProject, None),
-        ];
-        assert!(validate_operation_artifacts(
-            BlenderJobOperation::RenderFrame,
-            BlenderSceneSource::DirectorScene,
-            Some(42),
-            &valid,
-        )
-        .is_ok());
-        assert!(validate_operation_artifacts(
-            BlenderJobOperation::RenderFrame,
-            BlenderSceneSource::DirectorScene,
-            Some(41),
-            &valid,
-        )
-        .is_err());
-        assert!(validate_operation_artifacts(
-            BlenderJobOperation::RenderFrame,
-            BlenderSceneSource::DirectorScene,
-            None,
-            &valid,
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn saved_scene_frames_allow_current_frame_but_still_bind_explicit_targets() {
-        let valid = [
-            candidate(BlenderResultArtifactKind::FrameImage, Some(185)),
-            candidate(BlenderResultArtifactKind::BlendProject, None),
-        ];
-        assert!(validate_operation_artifacts(
-            BlenderJobOperation::RenderFrame,
-            BlenderSceneSource::SavedBlender,
-            None,
-            &valid
-        )
-        .is_ok());
-        assert!(validate_operation_artifacts(
-            BlenderJobOperation::RenderFrame,
-            BlenderSceneSource::SavedBlender,
-            Some(42),
-            &valid
-        )
-        .is_err());
-        let invalid = [
-            candidate(BlenderResultArtifactKind::FrameImage, None),
-            candidate(BlenderResultArtifactKind::BlendProject, None),
-        ];
-        assert!(validate_operation_artifacts(
-            BlenderJobOperation::RenderFrame,
-            BlenderSceneSource::SavedBlender,
-            None,
-            &invalid
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn saved_scene_video_checks_duration_and_frame_limits_using_actual_fps() {
-        for (end, fps, accepted) in [
-            (14399, 24.0, true),
-            (14400, 240.0, false),
-            (600, 1.0, false),
-            (299, 30.0 / 1.001, true),
-            (299, 241.0, false),
-        ] {
-            let mut video = candidate(BlenderResultArtifactKind::ReferenceVideo, None);
-            video.start_frame = Some(0);
-            video.end_frame = Some(end);
-            video.fps = serde_json::Number::from_f64(fps);
-            let artifacts = [
-                video,
-                candidate(BlenderResultArtifactKind::BlendProject, None),
-            ];
-            assert_eq!(
-                validate_operation_artifacts(
-                    BlenderJobOperation::RenderVideo,
-                    BlenderSceneSource::SavedBlender,
-                    None,
-                    &artifacts
-                )
-                .is_ok(),
-                accepted
-            );
-        }
-    }
-
-    #[test]
-    fn repeated_identical_frame_moves_the_current_metadata_to_the_end() {
-        let repeated = collected_frame(42);
-        let mut artifacts = vec![
-            repeated.clone(),
-            BlenderResultArtifact {
-                artifact_id: format!("blend-{}", "b".repeat(64)),
-                kind: BlenderResultArtifactKind::BlendProject,
-                mime_type: "application/x-blender".to_string(),
-                relative_path: "director/scenes/scene/results/project.blend".to_string(),
-                sha256: "b".repeat(64),
-                bytes: 64,
-                frame: None,
-                start_frame: None,
-                end_frame: None,
-                fps: None,
-            },
-        ];
-        let current = BlenderResultArtifact {
-            frame: Some(84),
-            ..repeated
-        };
-
-        append_latest_artifact(&mut artifacts, current.clone());
-
-        assert_eq!(artifacts.len(), 2);
-        assert_eq!(artifacts.last(), Some(&current));
-    }
-}
+#[path = "artifact_validation_tests.rs"]
+mod artifact_validation_tests;
 
 fn verify_artifact_file(
     root: &Path,
@@ -1086,7 +957,11 @@ fn hash_plain_file(root: &Path, path: &Path, maximum: u64) -> Result<(u64, Strin
     Ok((total, format!("{:x}", hasher.finalize()), metadata.len()))
 }
 
-fn read_bounded_plain_file(root: &Path, path: &Path, maximum: usize) -> Result<Vec<u8>, String> {
+pub(super) fn read_bounded_plain_file(
+    root: &Path,
+    path: &Path,
+    maximum: usize,
+) -> Result<Vec<u8>, String> {
     ensure_contained_plain_file(root, path)?;
     let metadata = fs::symlink_metadata(path).map_err(|_| "文件不可用".to_string())?;
     if metadata.len() == 0 || metadata.len() > maximum as u64 {
@@ -1192,7 +1067,7 @@ fn commit_create_new(temporary: &Path, target: &Path) -> io::Result<()> {
     fs::remove_file(temporary)
 }
 
-fn write_new_synced(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(super) fn write_new_synced(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1243,7 +1118,10 @@ fn copy_new_synced(
     Ok(())
 }
 
-fn create_private_job_directory(private_root: &Path, job_id: &str) -> Result<PathBuf, String> {
+pub(super) fn create_private_job_directory(
+    private_root: &Path,
+    job_id: &str,
+) -> Result<PathBuf, String> {
     ensure_plain_directory(private_root)?;
     let jobs_root = private_root.join("jobs");
     fs::create_dir_all(&jobs_root).map_err(|_| "无法创建 Blender Job 根目录".to_string())?;
@@ -1271,7 +1149,7 @@ fn create_private_job_directory(private_root: &Path, job_id: &str) -> Result<Pat
     Err("无法分配 Blender Job 私有目录".to_string())
 }
 
-fn cleanup_job_directory(private_root: &Path, job_directory: &Path) {
+pub(super) fn cleanup_job_directory(private_root: &Path, job_directory: &Path) {
     let jobs_root = private_root.join("jobs");
     let safe_name = job_directory
         .file_name()
@@ -1598,98 +1476,8 @@ where
 }
 
 #[cfg(all(test, windows))]
-mod environment_tests {
-    use super::*;
-
-    fn decode_environment(block: &[u16]) -> HashMap<String, String> {
-        block
-            .split(|value| *value == 0)
-            .take_while(|entry| !entry.is_empty())
-            .map(|entry| String::from_utf16(entry).expect("环境块应为 UTF-16"))
-            .map(|entry| {
-                let (name, value) = entry.split_once('=').expect("环境项应包含等号");
-                (name.to_ascii_uppercase(), value.to_string())
-            })
-            .collect()
-    }
-
-    #[test]
-    fn blender_environment_reuses_default_user_directories_without_path_overrides() {
-        let inherited = [
-            (
-                OsString::from("APPDATA"),
-                OsString::from(r"C:\Users\Tester\AppData\Roaming"),
-            ),
-            (
-                OsString::from("BLENDER_USER_CONFIG"),
-                OsString::from(r"C:\untrusted-config"),
-            ),
-            (
-                OsString::from("BLENDER_USER_SCRIPTS"),
-                OsString::from(r"C:\untrusted-scripts"),
-            ),
-            (
-                OsString::from("BLENDER_SYSTEM_SCRIPTS"),
-                OsString::from(r"C:\untrusted-system-scripts"),
-            ),
-            (
-                OsString::from("PYTHONPATH"),
-                OsString::from(r"C:\untrusted-python"),
-            ),
-        ];
-        let block = build_windows_environment_from(inherited).expect("应能构造 Blender 环境");
-        let environment = decode_environment(&block);
-
-        assert_eq!(
-            environment.get("APPDATA").map(String::as_str),
-            Some(r"C:\Users\Tester\AppData\Roaming")
-        );
-        assert!(!environment.contains_key("BLENDER_USER_CONFIG"));
-        assert!(!environment.contains_key("BLENDER_USER_SCRIPTS"));
-        assert!(!environment.contains_key("BLENDER_SYSTEM_SCRIPTS"));
-        assert!(!environment.contains_key("PYTHONPATH"));
-    }
-
-    #[test]
-    fn editor_inherits_preferences_while_background_jobs_use_factory_startup() {
-        let executable = Path::new(r"C:\Blender\blender.exe");
-        let startup_blend = Path::new(r"C:\AI Canvas\startup.blend");
-        let template_init = Path::new(r"C:\AI Canvas\__init__.py");
-        let job_script = Path::new(r"C:\AI Canvas\job.py");
-
-        let editor =
-            build_blender_arguments(executable, startup_blend, template_init, job_script, false);
-        assert!(!editor.contains(&OsString::from("--background")));
-        assert!(!editor.contains(&OsString::from("--factory-startup")));
-        assert!(!editor.contains(&OsString::from("--app-template")));
-        assert!(editor.contains(&startup_blend.as_os_str().to_owned()));
-        assert!(editor.contains(&template_init.as_os_str().to_owned()));
-        assert_eq!(
-            editor
-                .iter()
-                .filter(|argument| argument.as_os_str() == "--python")
-                .count(),
-            2
-        );
-
-        let background =
-            build_blender_arguments(executable, startup_blend, template_init, job_script, true);
-        assert!(background.contains(&OsString::from("--background")));
-        assert!(background.contains(&OsString::from("--factory-startup")));
-        assert!(background.contains(&OsString::from("--disable-autoexec")));
-        assert!(!background.contains(&OsString::from("--app-template")));
-    }
-
-    #[test]
-    fn editor_inherits_parent_environment_while_background_jobs_are_sanitized() {
-        assert!(build_windows_environment_for(false)
-            .expect("编辑器环境模式应可构造")
-            .is_none());
-        assert!(build_windows_environment_for(true)
-            .expect("后台环境模式应可构造")
-            .is_some());
-    }
-}
+#[path = "environment_tests.rs"]
+mod environment_tests;
 
 #[cfg(windows)]
 fn wide_nul(value: &OsStr) -> Result<Vec<u16>, String> {

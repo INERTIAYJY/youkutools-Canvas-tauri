@@ -6,7 +6,7 @@ import type { AssetImageRecord } from '../../types/assetImage';
 import type { AssetIndexRecord, AssetMetaRecord, ProjectRecord } from '../indexedDbService';
 import { imageHistoryReferenceKey, withActiveAsset } from '../indexedDbService';
 import { configValuesEqual } from '../configPatch';
-import { withRelocatedMedia } from './mediaRelocations';
+import { indexedNamedImagePlacement, readIndexedNamedImagePlacements, withRelocatedMedia } from './mediaRelocations';
 import { toProjectSummaryRecord } from './projectSummary';
 import { nativeSharedAssetReceiptKey } from './nativeSharedAssetSyncRepository';
 import {
@@ -123,6 +123,7 @@ export async function putSharedAssetSyncPlan(rawInput: {
   for (const row of [...input.mappings, ...input.outbox, ...(input.conflicts ?? [])]) row.generation ??= 'legacy';
   assertId(input.ownerId);
   if ([...input.mappings, ...input.outbox, ...(input.conflicts ?? [])].some((row) => !row.id || row.ownerId !== input.ownerId)) throw failConflict();
+  const expectedById = new Map(input.expectedMappings?.map((mapping) => [mapping.id, mapping]));
   const db = await openDB();
   return transaction<void>(db, SYNC_STORES, 'readwrite', (tx, fail, finish) => {
     finish(undefined);
@@ -130,8 +131,10 @@ export async function putSharedAssetSyncPlan(rawInput: {
       const request = tx.objectStore(STORE_SHARED_ASSET_MAPPINGS).get(mapping.id);
       request.onsuccess = () => {
         const current = request.result as SharedAssetMapping | undefined;
-        const expected = input.expectedMappings?.find((item) => item.id === mapping.id);
-        if (current && !(expected ? configValuesEqual(current, expected) : configValuesEqual(current, mapping))) { fail(failConflict()); return; }
+        const expected = expectedById.get(mapping.id);
+        if (expected && !configValuesEqual(current, expected)) { fail(failConflict()); return; }
+        if (configValuesEqual(current, mapping)) return;
+        if (current && !expected) { fail(failConflict()); return; }
         tx.objectStore(STORE_SHARED_ASSET_MAPPINGS).put(mapping);
       };
     }
@@ -235,9 +238,13 @@ export async function applySharedAssetSyncCommit(rawInput: SharedAssetSyncCommit
         const read = tx.objectStore(store).get(key);
         read.onsuccess = () => guarded(() => { verify(read.result); checked(); });
       };
+      const placements = readIndexedNamedImagePlacements(tx);
       const active = (assetId: string, work: () => void) => {
         pending += 1;
-        withActiveAsset(tx, assetId, () => guarded(() => { work(); checked(); }), () => fail(new Error('素材已被清理，请重新预览')));
+        withActiveAsset(tx, assetId, () => guarded(() => {
+          if (indexedNamedImagePlacement(placements.result as unknown[], assetId)) throw failConflict();
+          work(); checked();
+        }), () => fail(new Error('素材已被清理，请重新预览')));
       };
       const relocated = <T>(value: T, work: (next: T) => void) => {
         pending += 1;

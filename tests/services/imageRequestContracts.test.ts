@@ -23,10 +23,33 @@ describe('built-in image request contracts', () => {
     expect(() => contractFor('gpt-image-2.6', '1K', '16:9')).toThrow('1:1');
     expect(() => resolveBuiltInImageRequestContract(getProviderDefinition('grsai'),
       'gpt-image-2.6', '1K', '1:1', 'high')).toThrow('不支持质量');
-    expect(resolveBuiltInImageRequestContract(getProviderDefinition('grsai'), 'gpt-image-2.6-flare', '1K', '1:1')).toBeUndefined();
-    expect(resolveBuiltInImageRequestContract(getProviderDefinition('grsai'), 'gpt-image-2.6-sunburst', '1K', '1:1')).toBeUndefined();
     expect(resolveBuiltInImageRequestContract(getProviderDefinition('cccapi'), 'gpt-image-2.6', '1K', '1:1'))
       .toEqual({ kind: 'standard', imageReferenceRequestMode: 'edits-multipart' });
+  });
+
+  it.each(['gpt-image-2.6-flare', 'gpt-image-2.6-sunburst'])('%s 默认提交 PNG，并保留精确像素和质量', (model) => {
+    const definition = getProviderDefinition('grsai');
+    for (const [size, pixels, quality] of [
+      ['1K', '1280x720', 'low'], ['2K', '2048x1152', 'medium'], ['4K', '3840x2160', 'high'],
+    ]) {
+      const contract = resolveBuiltInImageRequestContract(definition, model, size, '16:9', quality, 'transparent');
+      if (contract?.kind !== 'protocol') throw new Error(`缺少 ${model} 的图片请求合同`);
+      const request = previewModelProtocolRequest({
+        baseUrl: 'https://gateway.example/v1', protocol: contract.protocol,
+        variables: { model, prompt: '钟摆照片', imageUrls: [] },
+      });
+      expect(request.relativeUrl).toBe('/v1/api/generate');
+      expect(request.body).toEqual({ model, prompt: '钟摆照片', images: [], aspectRatio: pixels, quality,
+        outputFormat: 'png', replyType: 'json' });
+    }
+    expect(contractFor(model).protocol.submit.body).toMatchObject({ outputFormat: 'png', quality: 'medium' });
+    const gif = resolveBuiltInImageRequestContract(definition, model, '2K', '16:9', undefined, undefined, { imageOutputFormat: 'gif' });
+    expect(gif?.kind === 'protocol' && gif.protocol.submit.body).toMatchObject({ outputFormat: 'gif', quality: 'medium' });
+    expect(() => resolveBuiltInImageRequestContract(definition, model, '2K', '16:9', undefined, undefined, { imageOutputFormat: 'svg' }))
+      .toThrow('图片输出格式');
+    for (const quality of ['auto', 'xhigh', 'max']) {
+      expect(() => resolveBuiltInImageRequestContract(definition, model, '2K', '16:9', quality)).toThrow('不支持质量');
+    }
   });
 
   it.each(['gpt-image-2-vip', 'gpt-image-2.5-flare', 'gpt-image-2.5-sunburst'])(
@@ -63,7 +86,14 @@ describe('built-in image request contracts', () => {
     expect(() => resolveBuiltInImageRequestContract(getProviderDefinition('grsai'),
       'gpt-image-2', '1K', '16:9', 'high')).toThrow('不支持质量');
   });
-  it.each(['nano-banana-2.1', 'nano-banana-2-lite'])('uses the native generation contract for %s', (model) => {
+  it('GRSAI 香蕉 3 普通请求最高 4K，不附加分层参数', () => {
+    expect(contractFor('nano-banana-3', '4K').protocol.submit.body).toEqual({
+      model: '{{model}}', prompt: '{{prompt}}', images: '{{imageUrls}}', aspectRatio: '16:9', imageSize: '4K', replyType: 'json',
+    });
+    expect(() => contractFor('nano-banana-3', '8K')).toThrow('不支持图片档位');
+  });
+
+  it.each(['nano-banana-3', 'nano-banana-2.1', 'nano-banana-2-lite'])('uses the native generation contract for %s', (model) => {
     const { protocol } = contractFor(model);
     expect(protocol.submit.path).toBe('/api/generate');
     expect(protocol.submit.body).toMatchObject({ imageSize: model.endsWith('lite') ? '1K' : '2K', aspectRatio: '16:9', images: '{{imageUrls}}' });

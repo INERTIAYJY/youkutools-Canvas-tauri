@@ -10,6 +10,7 @@ import type {
 } from '@tenney95/xiaoluo-image-editor';
 import '@tenney95/xiaoluo-image-editor/style.css';
 import type { BaseNodeData, ImageAnnotationLayer as ImageAnnotationLayerData } from '../../types';
+import { selectRegisteredImageLayers } from './shared/image/composer/registeredImageLayers';
 import NodeLabel from './shared/NodeLabel';
 import GooeyBtn from './shared/GooeyBtn';
 import ImageNodeToolbar from './shared/image/ImageNodeToolbar';
@@ -47,6 +48,7 @@ import {
 } from '../../services/canvasDerivationGuard';
 import { useImageNodeOnnxActions } from './shared/image/useImageNodeOnnxActions';
 import { useT } from '../../i18n';
+import { getCanvasNodeById } from '../../utils/canvasRenderProjection';
 import { getImageLoadRetryDelay, isRetryableImageSource } from '../../utils/imageLoadRetry';
 import NodeGenerationProgress from './shared/NodeGenerationProgress';
 import MediaTaskStatus from './shared/MediaTaskStatus';
@@ -57,6 +59,13 @@ const ExpandEditor = lazy(() => import('./shared/image/ExpandEditor'));
 const CropEditor = lazy(() => import('./shared/image/CropEditor'));
 const ImageComposerEditor = lazy(() => import('./shared/image/composer/ImageComposerEditor'));
 const CameraStudioPanel = lazy(() => import('./shared/image/CameraStudioPanel'));
+const gridSourceFields = ['type', 'imageUrl', 'thumbnailUrl', 'sourceUrl', 'filePath', 'relativePath',
+  'storageRootRef', 'assetId', 'artifactId', 'mediaVersion'] as const;
+interface ImageGridRequest {
+  guard: CanvasDerivationGuard;
+  imageUrl: string;
+  sourceIn: (nodes: Node<BaseNodeData>[]) => Node<BaseNodeData> | undefined;
+}
 const fullscreenRequests: { pending?: CanvasDerivationGuard } = import.meta.hot?.data.imageFullscreenRequests ?? {};
 if (import.meta.hot) import.meta.hot.data.imageFullscreenRequests = fullscreenRequests;
 
@@ -116,6 +125,48 @@ const PointEditEditor = lazy(async () => {
     },
   };
 });
+
+function startEditedImage({ id, label, nodeWidth, operation, pending, t }: {
+  id: string;
+  label: BaseNodeData['label'];
+  nodeWidth: number;
+  operation: 'crop' | 'compose';
+  pending: { current: CanvasDerivationGuard | null };
+  t: ReturnType<typeof useT>;
+}): boolean {
+  const store = useAppStore.getState();
+  const currentPos = store.nodes.find((node) => node.id === id)?.position || { x: 0, y: 0 };
+  const newNodeId = `node-${generateId()}`;
+  const projectId = store.currentProjectId;
+  const derivation = registerCanvasDerivation(store, id, {
+    placeholderNodeId: newNodeId,
+    onCancel: () => {
+      const liveStore = useAppStore.getState();
+      if (liveStore.currentProjectId !== projectId) return;
+      liveStore.setNodes(liveStore.nodes.filter((node) => node.id !== newNodeId));
+    },
+  });
+  if (!derivation) {
+    store.showToast(t('图片节点已失效，请重试'), 'error');
+    return false;
+  }
+  pending.current = derivation;
+
+  store.addNode({
+    id: newNodeId,
+    type: 'ai-image',
+    position: { x: currentPos.x + nodeWidth + 40, y: currentPos.y },
+    data: {
+      label: t(operation === 'crop' ? '{name} 裁切' : '{name} 合成', { name: label || t('图像') }),
+      type: 'ai-image',
+      role: 'source',
+      status: 'loading',
+      nodeWidth,
+      nodeHeight: 158,
+    },
+  });
+  return true;
+}
 
 /* ════════════════════════════════════════════
    AIImageNode
@@ -296,43 +347,10 @@ function AIImageNode({ id, data, selected }: { id: string; data: BaseNodeData; s
     setIsCrop(false);
   }, []);
 
-  /** 确认裁切时立即调用：创建 loading 状态的新节点并关闭弹窗 */
   const handleCropStart = useCallback(() => {
-    const store = useAppStore.getState();
-    const currentNodes = store.nodes;
-    const currentPos = currentNodes.find((n) => n.id === id)?.position || { x: 0, y: 0 };
-
-    const newNodeId = `node-${generateId()}`;
-    const projectId = store.currentProjectId;
-    const derivation = registerCanvasDerivation(store, id, {
-      placeholderNodeId: newNodeId,
-      onCancel: () => {
-        const liveStore = useAppStore.getState();
-        if (liveStore.currentProjectId !== projectId) return;
-        liveStore.setNodes(liveStore.nodes.filter((node) => node.id !== newNodeId));
-      },
-    });
-    if (!derivation) {
-      store.showToast(t('图片节点已失效，请重试'), 'error');
-      return;
+    if (startEditedImage({ id, label: data.label, nodeWidth, operation: 'crop', pending: pendingCropDerivation, t })) {
+      setIsCrop(false);
     }
-    pendingCropDerivation.current = derivation;
-
-    const newNode: Node<BaseNodeData> = {
-      id: newNodeId,
-      type: 'ai-image',
-      position: { x: currentPos.x + nodeWidth + 40, y: currentPos.y },
-      data: {
-        label: t('{name} 裁切', { name: (data.label as string) || t('图像') }),
-        type: 'ai-image',
-        role: 'source',
-        status: 'loading',
-        nodeWidth,
-        nodeHeight: 158,
-      } as BaseNodeData,
-    };
-    store.addNode(newNode);
-    setIsCrop(false);
   }, [id, data.label, nodeWidth, t]);
 
   /** 裁切和合成共用保存流程，各自保留独立的派生任务。 */
@@ -419,98 +437,98 @@ function AIImageNode({ id, data, selected }: { id: string; data: BaseNodeData; s
   /* ════════════════════════════════════════════
      CustomGrid State — 自定义宫格裁切
      ════════════════════════════════════════════ */
-  const [isCustomGrid, setIsCustomGrid] = useState(false);
+  const [customGrid, setCustomGrid] = useState<ImageGridRequest | null>(null);
+  const pendingGrids = useRef(new Set<CanvasDerivationGuard>());
+  useEffect(() => {
+    const pending = pendingGrids.current;
+    return () => pending.forEach(cancelCanvasDerivation);
+  }, [id, previewProjectId]);
 
-  const handleOpenCustomGrid = useCallback(() => setIsCustomGrid(true), []);
-  const handleCloseCustomGrid = useCallback(() => setIsCustomGrid(false), []);
+  const beginGrid = useCallback((): ImageGridRequest | null => {
+    const initial = useAppStore.getState();
+    if (initial.currentProjectId !== previewProjectId) return null;
+    const imageUrl = data.imageUrl || data.thumbnailUrl;
+    if (!imageUrl) {
+      initial.showToast(t('无可裁切的图像'), 'error');
+      return null;
+    }
+    const sourceIn = (nodes: typeof initial.nodes) => {
+      const node = getCanvasNodeById(nodes, id);
+      return node && gridSourceFields.every((key) => node.data[key] === data[key]) ? node : undefined;
+    };
+    if (!sourceIn(initial.nodes)) return null;
+    const guard = registerCanvasDerivation(initial, id, {
+      onCancel: () => {
+        unsubscribe();
+        if (guard) pendingGrids.current.delete(guard);
+        setCustomGrid((open) => open?.guard === guard ? null : open);
+      },
+    });
+    if (!guard) return null;
+    pendingGrids.current.add(guard);
+    // 即使原节点删掉又以同一 ID 加回来，旧读图也不能继续。
+    const unsubscribe = useAppStore.subscribe((next, previous) => {
+      if (next.nodes !== previous.nodes && !sourceIn(next.nodes)) cancelCanvasDerivation(guard);
+    });
+    return { guard, imageUrl, sourceIn };
+  }, [data, id, previewProjectId, t]);
 
-  /** 确认自定义宫格：按实际线位置生成 StoryboardNode */
-  const handleCustomGridConfirm = useCallback(
-    async (hPercentages: number[], vPercentages: number[]) => {
-      setIsCustomGrid(false);
-      const store = useAppStore.getState();
-      const imageUrl = (data.imageUrl || data.thumbnailUrl) as string | undefined;
-      if (!imageUrl) {
-        store.showToast(t('无可裁切的图像'), 'error');
-        return;
-      }
-
-      const rows = hPercentages.length + 1;
-      const cols = vPercentages.length + 1;
-
-      store.commitToHistory();
-      const srcPos = store.nodes.find((n) => n.id === id)?.position || { x: 0, y: 0 };
+  const createGrid = useCallback(async (
+    request: ImageGridRequest, rows: number, cols: number,
+    lines?: { storyboardRowPositions: number[]; storyboardColPositions: number[] },
+  ) => {
+    const { guard, imageUrl, sourceIn } = request;
+    try {
+      if (!isCanvasDerivationFresh(guard, useAppStore.getState())) return;
       const dims = await computeImageNodeDimensions(imageUrl);
-
-      store.addNodeTransient({
+      const live = useAppStore.getState();
+      const source = sourceIn(live.nodes);
+      if (!source || !isCanvasDerivationFresh(guard, live)) return;
+      const name = source.data.label || t('图像');
+      const label = lines
+        ? t('{name} 自定义宫格{rows}×{cols}', { name, rows, cols })
+        : t('{name} 宫格{rows}×{cols}', { name, rows, cols });
+      live.addNode({
         id: `node-${generateId()}`,
         type: 'ai-storyboard',
-        position: { x: srcPos.x + nodeWidth + 60, y: srcPos.y },
+        position: { x: source.position.x + (source.data.nodeWidth || 280) + 60, y: source.position.y },
         data: {
-          label: t('{name} 自定义宫格{rows}×{cols}', { name: (data.label as string) || t('图像'), rows, cols }),
-          type: 'ai-storyboard',
-          role: 'source',
-          status: 'success',
-          imageUrl,
-          filePath: data.filePath as string | undefined,
-          storyboardRows: rows,
-          storyboardCols: cols,
-          storyboardRowPositions: hPercentages,
-          storyboardColPositions: vPercentages,
-          nodeWidth: dims.nodeWidth,
-          nodeHeight: dims.nodeHeight,
-        } as BaseNodeData,
+          label, type: 'ai-storyboard', role: 'source', status: 'success',
+          imageUrl, filePath: source.data.filePath,
+          storyboardRows: rows, storyboardCols: cols, ...lines,
+          nodeWidth: dims.nodeWidth, nodeHeight: dims.nodeHeight,
+        },
       });
-      store.commitToHistory();
-      store.showToast(t('已按线生成 {rows}×{cols} 自定义宫格节点', { rows, cols }));
-    },
-    [id, data.imageUrl, data.thumbnailUrl, data.label, data.filePath, nodeWidth, t],
-  );
+      live.showToast(lines ? t('已按线生成 {rows}×{cols} 自定义宫格节点', { rows, cols })
+        : t('已生成 {rows}×{cols} 宫格分镜节点', { rows, cols }));
+    } finally {
+      cancelCanvasDerivation(guard);
+    }
+  }, [t]);
 
-  /* ════════════════════════════════════════════
-     宫格裁切：源图生成一个「宫格分镜」节点（单节点内按 side×side 网格拼接展示）
-     ════════════════════════════════════════════ */
-  const handleMultiGrid = useCallback(
-    async (side: number) => {
-      const store = useAppStore.getState();
-      const imageUrl = (data.imageUrl || data.thumbnailUrl) as string | undefined;
-      if (!imageUrl) {
-        store.showToast(t('无可裁切的图像'), 'error');
-        return;
-      }
-
-      store.commitToHistory();
-      const srcPos = store.nodes.find((n) => n.id === id)?.position || { x: 0, y: 0 };
-      // 分镜节点按源图纵横比展示 → 复用图像节点的尺寸计算
-      const dims = await computeImageNodeDimensions(imageUrl);
-
-      store.addNodeTransient({
-        id: `node-${generateId()}`,
-        type: 'ai-storyboard',
-        position: { x: srcPos.x + nodeWidth + 60, y: srcPos.y },
-        data: {
-          label: t('{name} 宫格{side}×{side}', { name: (data.label as string) || t('图像'), side }),
-          type: 'ai-storyboard',
-          role: 'source',
-          status: 'success',
-          imageUrl,
-          filePath: data.filePath as string | undefined,
-          storyboardRows: side,
-          storyboardCols: side,
-          nodeWidth: dims.nodeWidth,
-          nodeHeight: dims.nodeHeight,
-        } as BaseNodeData,
-      });
-      store.commitToHistory();
-      store.showToast(t('已生成 {side}×{side} 宫格分镜节点', { side }));
-    },
-    [id, data.imageUrl, data.thumbnailUrl, data.label, data.filePath, nodeWidth, t],
-  );
+  const handleMultiGrid = useCallback((rows: number, cols: number) => {
+    const request = beginGrid();
+    if (request) return createGrid(request, rows, cols);
+  }, [beginGrid, createGrid]);
+  const handleOpenCustomGrid = useCallback(() => {
+    if (!customGrid) setCustomGrid(beginGrid());
+  }, [beginGrid, customGrid]);
+  const handleCloseCustomGrid = () => {
+    if (customGrid) cancelCanvasDerivation(customGrid.guard);
+  };
+  const handleCustomGridConfirm = (rowPositions: number[], colPositions: number[]) => {
+    if (!customGrid) return;
+    setCustomGrid(null);
+    return createGrid(customGrid, rowPositions.length + 1, colPositions.length + 1, {
+      storyboardRowPositions: rowPositions, storyboardColPositions: colPositions,
+    });
+  };
 
   /* ════════════════════════════════════════════
      Compose (多图自由编辑) State
      ════════════════════════════════════════════ */
   const [isCompose, setIsCompose] = useState(false);
+  const [composeLayerUrls, setComposeLayerUrls] = useState<string[]>();
   const pendingComposeDerivation = useRef<CanvasDerivationGuard | null>(null);
 
   const handleOpenCompose = useCallback(() => {
@@ -518,48 +536,23 @@ function AIImageNode({ id, data, selected }: { id: string; data: BaseNodeData; s
       useAppStore.getState().showToast(t('已有合成任务正在处理，请稍候'));
       return;
     }
+    const store = useAppStore.getState();
+    const current = store.nodes.find((node) => node.id === id)?.data;
+    const urls = current?.imageLayer ? selectRegisteredImageLayers(current, store.nodes) : [];
+    if (current?.imageLayer && urls.length === 0) {
+      store.showToast(t('图层不完整，已打开当前图片'), 'error');
+    }
+    setComposeLayerUrls(urls.length ? urls : undefined);
     setIsCompose(true);
-  }, [t]);
+  }, [id, t]);
   const handleCloseCompose = useCallback(() => {
     setIsCompose(false);
   }, []);
 
-  /** 确认合成：立即创建 loading 新节点并关闭弹窗 */
   const handleComposeStart = useCallback(() => {
-    const store = useAppStore.getState();
-    const currentPos = store.nodes.find((n) => n.id === id)?.position || { x: 0, y: 0 };
-
-    const newNodeId = `node-${generateId()}`;
-    const projectId = store.currentProjectId;
-    const derivation = registerCanvasDerivation(store, id, {
-      placeholderNodeId: newNodeId,
-      onCancel: () => {
-        const liveStore = useAppStore.getState();
-        if (liveStore.currentProjectId !== projectId) return;
-        liveStore.setNodes(liveStore.nodes.filter((node) => node.id !== newNodeId));
-      },
-    });
-    if (!derivation) {
-      store.showToast(t('图片节点已失效，请重试'), 'error');
-      return;
+    if (startEditedImage({ id, label: data.label, nodeWidth, operation: 'compose', pending: pendingComposeDerivation, t })) {
+      setIsCompose(false);
     }
-    pendingComposeDerivation.current = derivation;
-
-    const newNode: Node<BaseNodeData> = {
-      id: newNodeId,
-      type: 'ai-image',
-      position: { x: currentPos.x + nodeWidth + 40, y: currentPos.y },
-      data: {
-        label: t('{name} 合成', { name: (data.label as string) || t('图像') }),
-        type: 'ai-image',
-        role: 'source',
-        status: 'loading',
-        nodeWidth,
-        nodeHeight: 158,
-      } as BaseNodeData,
-    };
-    store.addNode(newNode);
-    setIsCompose(false);
   }, [id, data.label, nodeWidth, t]);
 
   const handleComposeSave = useCallback(
@@ -762,7 +755,7 @@ function AIImageNode({ id, data, selected }: { id: string; data: BaseNodeData; s
     || isAnnotate
     || isExpand
     || isCrop
-    || isCustomGrid
+    || !!customGrid
     || isCameraStudio
     || isCompose;
 
@@ -1030,10 +1023,10 @@ function AIImageNode({ id, data, selected }: { id: string; data: BaseNodeData; s
         )}
 
         {/* CustomGrid Editor */}
-        {isCustomGrid && (
+        {customGrid && (
           <CustomGridEditor
-            isOpen={isCustomGrid}
-            imageUrl={(data.imageUrl || data.thumbnailUrl) as string}
+            isOpen
+            imageUrl={customGrid.imageUrl}
             onClose={handleCloseCustomGrid}
             onConfirm={handleCustomGridConfirm}
           />
@@ -1058,6 +1051,7 @@ function AIImageNode({ id, data, selected }: { id: string; data: BaseNodeData; s
             isOpen={isCompose}
             nodeId={id}
             imageUrl={(data.imageUrl || data.thumbnailUrl) as string}
+            registeredLayerUrls={composeLayerUrls}
             onClose={handleCloseCompose}
             onStart={handleComposeStart}
             onSave={handleComposeSave}

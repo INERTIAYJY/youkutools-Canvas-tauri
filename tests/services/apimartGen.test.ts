@@ -72,7 +72,7 @@ import { APIMART_OMNI_MODELS, APIMART_UPDATED_VIDEO_MODELS, getApimartSeedanceCa
 import { fetchProviderModelCatalog } from '../../src/services/ai/providerCatalogService';
 import { assertVideoInputConstraints } from '../../src/services/ai/videoInputValidation';
 import { buildImageCapabilityRequest } from '../../src/services/ai/mediaModelCapabilities';
-import { getMediaModelOptions } from '../../src/components/nodes/shared/defaultModels';
+import { getMediaModelOptions } from '../../src/services/ai/modelCatalog';
 import { resolveMediaDownloadRequest } from '../../src/services/ai/mediaDownloadAccess';
 
 describe('APIMart 错误凭据隔离', () => {
@@ -335,6 +335,107 @@ describe('APIMart Omni 视频合同', () => {
   });
 });
 
+describe('APIMart Omni 1.2 视频合同', () => {
+  const flash = 'gemini-omni-1.2-flash';
+  const ext = 'gemini-omni-1.2-flash-ext';
+  const firstFrameUrl = 'https://cdn.example/first.png';
+  const lastFrameUrl = 'https://cdn.example/last.png';
+  const videoUrls = ['https://cdn.example/source.mp4'];
+  const imageUrls = ['https://cdn.example/ref.png', 'https://cdn.example/product.png'];
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.unstubAllGlobals();
+    serviceMocks.resolveMediaReferenceUrl.mockImplementation(async (url: string) => url.startsWith('asset:')
+      ? firstFrameUrl : url);
+  });
+
+  it.each([flash, ext])('%s 生成时显式使用整数秒，双帧最多 10 秒', (model) => {
+    expect(buildApimartSeedanceRequest(model, 'prompt', {})).toEqual({
+      model, prompt: 'prompt', resolution: '720p', aspect_ratio: '16:9', duration: 10,
+    });
+    expect(buildApimartSeedanceRequest(model, 'prompt', {
+      firstFrameUrl, duration: 15, resolution: '2160p', ratio: '9:16',
+    })).toEqual({
+      model, prompt: 'prompt', resolution: '4k', aspect_ratio: '9:16', duration: 15, first_frame_image: firstFrameUrl,
+    });
+    expect(buildApimartSeedanceRequest(model, 'prompt', { firstFrameUrl, lastFrameUrl, duration: 3 })).toMatchObject({
+      first_frame_image: firstFrameUrl, last_frame_image: lastFrameUrl, duration: 3,
+    });
+    expect(() => buildApimartSeedanceRequest(model, 'prompt', { duration: 4.5 })).toThrow('时长');
+    expect(() => buildApimartSeedanceRequest(model, 'prompt', { duration: 16 })).toThrow('时长');
+    expect(() => buildApimartSeedanceRequest(model, 'prompt', { firstFrameUrl, lastFrameUrl, duration: 11 })).toThrow('时长');
+    expect(() => buildApimartSeedanceRequest(model, 'prompt', { lastFrameUrl })).toThrow('必须同时提供首帧');
+  });
+
+  it.each([flash, ext])('%s 要求提示词、公开素材地址和最长 15 秒的源视频', async (model) => {
+    expect(() => buildApimartSeedanceRequest(model, ' ', { imageUrls })).toThrow('提示词不能为空');
+    expect(() => buildApimartSeedanceRequest(model, 'prompt', { imageUrls: ['data:image/png;base64,eA=='] }))
+      .toThrow('HTTP/HTTPS');
+    expect(() => buildApimartSeedanceRequest(model, 'prompt', { audioUrls: ['https://cdn.example/voice.mp3'] }))
+      .toThrow('不支持参考音频');
+    const capability = getApimartSeedanceCapability(model);
+    expect(capability?.inputConstraints?.referenceVideo?.durationSeconds).toEqual({ max: 15 });
+    await expect(assertVideoInputConstraints({
+      prompt: 'prompt', operation: 'video-to-video', videoUrls, imageUrls: [], audioUrls: [],
+    }, { inputConstraints: capability?.inputConstraints }, model, {
+      probeMediaMetadata: async () => ({ durationSeconds: 16 }),
+    })).rejects.toThrow('不能超过');
+  });
+
+  it('Flash 合计限制帧和参考图，Ext 的独立帧与参考素材互斥', () => {
+    const subjects = Array.from({ length: 8 }, (_, index) => `https://cdn.example/ref-${index}.png`);
+    expect(buildApimartSeedanceRequest(flash, 'prompt', { firstFrameUrl, lastFrameUrl, imageUrls: subjects })).toMatchObject({
+      first_frame_image: firstFrameUrl, last_frame_image: lastFrameUrl, image_urls: subjects,
+    });
+    expect(() => buildApimartSeedanceRequest(flash, 'prompt', { firstFrameUrl, lastFrameUrl, imageUrls: [...subjects, ...imageUrls] }))
+      .toThrow('合计最多 10 张');
+    expect(buildApimartSeedanceRequest(ext, 'prompt', { imageUrls, duration: 11 })).toMatchObject({
+      image_urls: imageUrls, duration: 11,
+    });
+    expect(() => buildApimartSeedanceRequest(ext, 'prompt', { firstFrameUrl, imageUrls })).toThrow('不能混用');
+    expect(() => buildApimartSeedanceRequest(ext, 'prompt', { firstFrameUrl, videoUrls })).toThrow('不能混用');
+  });
+
+  it('视频输入默认编辑，Ext 显式声明编辑，保持参考图并省略输出时长', () => {
+    expect(buildApimartSeedanceRequest(flash, 'edit', { videoUrls, duration: 14 })).toEqual({
+      model: flash, prompt: 'edit', resolution: '720p', video_urls: videoUrls,
+    });
+    expect(buildApimartSeedanceRequest(ext, 'edit', { videoUrls, imageUrls, duration: 14 })).toEqual({
+      model: ext, prompt: 'edit', resolution: '720p', video_urls: videoUrls, image_urls: imageUrls,
+      omni_reference_task_type: 'edit',
+    });
+  });
+
+  it('Ext 通过 Adapter 上传本地首帧，按原任务回收带动态标记的视频', async () => {
+    const taskId = `omni12-${crypto.randomUUID()}`;
+    const prompt = `生成转场 ${taskId}`;
+    const url = `https://cdn.example/${taskId}.mp4`;
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ code: 200, data: [{ task_id: taskId, status: 'submitted' }] }))
+      .mockResolvedValueOnce(jsonResponse({ code: 200, data: { status: 'completed', result: { videos: [{ url: [url] }] } } }));
+    vi.stubGlobal('fetch', fetchMock);
+    const referenceMedia = [
+      { kind: 'image' as const, url: 'asset://localhost/first.png', origin: 'prompt' as const, role: 'first_frame' as const },
+      { kind: 'image' as const, url: lastFrameUrl, origin: 'prompt' as const, role: 'last_frame' as const },
+    ];
+    await expect(apimartMediaProviderAdapter.generateVideo?.({
+      params: { provider: 'apimart', model: `apimart/${ext}`, prompt, referenceMedia, seedanceDuration: 8 }, prompt,
+      resolveReferenceInput: async () => ({
+        prompt, operation: 'image-to-video', imageUrls: referenceMedia.map((ref) => ref.url),
+        videoUrls: [], audioUrls: [], references: referenceMedia,
+      }),
+    })).resolves.toMatchObject({ url });
+    expect(fetchMock.mock.calls.map(([endpoint]) => endpoint)).toEqual([
+      'https://api.example.com/videos/generations', `https://api.example.com/tasks/${taskId}?language=zh`,
+    ]);
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({
+      model: ext, prompt, resolution: '720p', aspect_ratio: '16:9', duration: 8,
+      first_frame_image: firstFrameUrl, last_frame_image: lastFrameUrl,
+    });
+  });
+});
+
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -343,6 +444,27 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 describe('APIMart image polling', () => {
+  it('网页长图只映射网页技能与分辨率，普通图片保留比例及批量', () => {
+    expect(buildImageCapabilityRequest('apimart/kling-v4-long-image', 'Layout', { resolution: '2K', ratio: '21:9' })?.body)
+      .toEqual({ model: 'kling-v4-long-image', prompt: 'Layout', skill: 'webpage', resolution: '2K', n: 1 });
+    expect(buildImageCapabilityRequest('apimart/kling-v4-image', 'Layout', { resolution: '8K', ratio: '21:9', count: 9 })?.body)
+      .toMatchObject({ size: '21:9', resolution: '8K', n: 9 });
+  });
+
+  it.each(['gemini-nano-banana-3', 'gemini-nano-banana-3-ext'])('posts %s with its actual aspect ratio and count fields', async (model) => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ code: 200, data: [{ task_id: 'fixture-banana' }] }))
+      .mockResolvedValueOnce(jsonResponse({ code: 200, data: { status: 'completed',
+        result: { images: [{ url: ['https://cdn.example/image.png'] }] } } }));
+    vi.stubGlobal('fetch', fetchMock);
+    await generateApimartImagesBatch('fixture', 'https://api.example/v1', model, 'note', '8K', '4:1',
+      { width: 4096, height: 1024 }, ['https://cdn.example/ref.png']);
+    expect(fetchMock.mock.calls[0][0]).toBe('https://api.example/v1/images/generations');
+    const request = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+    expect(request).toEqual({ model, prompt: 'note', resolution: '8K', image_urls: ['https://cdn.example/ref.png'],
+      ...(model.endsWith('-ext') ? { aspect_ratio: '4:1' } : { size: '4:1', n: 1 }) });
+  });
+
   it('Grok 官方 2.0 使用稳定响应版本和独立幂等键，保持多图参考顺序', async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(jsonResponse({ code: 200, data: [{ task_id: 'grok-image' }] }))
@@ -914,7 +1036,33 @@ describe('APIMart Seedance 2.5 video', () => {
 describe('APIMart 新视频模型', () => {
   beforeEach(() => { vi.clearAllMocks(); vi.unstubAllGlobals(); });
 
-  it.each(APIMART_UPDATED_VIDEO_MODELS.map((model) => model.id))('%s 通过 Adapter 提交视频端点并轮询', async (model) => {
+  it('Kling 4.0 与 Flash 采用不同的档位与帧限制，不套用 Kling v3 的 mode', () => {
+    const url = 'https://cdn.example/a.png';
+    const result = buildApimartSeedanceRequest('kling-v4', 'scene', { resolution: '1080p',
+      duration: 30, firstFrameUrl: url, lastFrameUrl: 'https://cdn.example/end.png' });
+    expect(result).toMatchObject({ model: 'kling-v4', resolution: '1080p', duration: 30, image_with_roles: [
+      { url, role: 'first_frame' }, { url: 'https://cdn.example/end.png', role: 'last_frame' },
+    ] });
+    expect(result).not.toHaveProperty('aspect_ratio');
+    expect(result).not.toHaveProperty('mode');
+    expect(() => buildApimartSeedanceRequest('kling-v4-flash', 'scene', { resolution: '1080p' })).toThrow('分辨率');
+    expect(() => buildApimartSeedanceRequest('kling-v4-flash', 'scene', { firstFrameUrl: url, lastFrameUrl: url })).toThrow('尾帧');
+  });
+
+  it('Zoe 普通生成发送公开的原生字段，分开首尾帧与参考素材', () => {
+    const url = 'https://cdn.example/photo.png';
+    expect(buildApimartSeedanceRequest('apimart-zoe', 'scene', { resolution: '4k', ratio: '16:9',
+      duration: 30, generateAudio: false, firstFrameUrl: url })).toEqual({
+      model: 'apimart-zoe', prompt: 'scene', resolution: '4k', aspect_ratio: '16:9', duration: 30,
+      audio: false, image_with_roles: [{ url, role: 'first_frame' }],
+    });
+    expect(buildApimartSeedanceRequest('apimart-zoe', 'scene', { imageUrls: [url] }))
+      .toMatchObject({ image_urls: [url], omni_reference_task_type: 'reference' });
+    expect(() => buildApimartSeedanceRequest('apimart-zoe', 'scene', { audioUrls: ['https://cdn.example/a.mp3'] }))
+      .toThrow('参考音频不能单独使用');
+  });
+
+  it.each(['kling-v3', ...APIMART_UPDATED_VIDEO_MODELS.map((model) => model.id)])('%s 通过 Adapter 提交视频端点并轮询', async (model) => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(jsonResponse({ code: 200, data: [{ task_id: 'new-video', status: 'submitted' }] }))
       .mockResolvedValueOnce(jsonResponse({ code: 200, data: { status: 'completed', result: { videos: [{ url: ['https://cdn.example/result.mp4'] }] } } }));
@@ -961,6 +1109,42 @@ describe('APIMart 新视频模型', () => {
       .toHaveProperty('img_references', ['https://cdn.example/ref.png']);
   });
 
+  it('Kling V3 通过原视频任务取回结果，按首尾帧角色排序并发送专业模式', async () => {
+    const first = 'https://cdn.example/start.png', last = 'https://cdn.example/end.png';
+    const referenceMedia = [
+      { kind: 'image' as const, role: 'last_frame' as const, url: last, origin: 'prompt' as const },
+      { kind: 'image' as const, role: 'first_frame' as const, url: first, origin: 'prompt' as const },
+    ];
+    serviceMocks.resolveMediaReferenceUrl.mockImplementation(async (url: string) => url);
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ code: 200, data: [{ task_id: 'kling-task' }] }))
+      .mockResolvedValueOnce(jsonResponse({ code: 200, data: { status: 'completed', result: { videos: [{ url: ['https://cdn.example/result.mp4'] }] } } }));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(apimartMediaProviderAdapter.generateVideo?.({
+      params: { provider: 'apimart', model: 'apimart/kling-v3', prompt: 'prompt', seedanceResolution: '1080p',
+        seedanceDuration: 8, seedanceRatio: '9:16', generateAudio: true, referenceMedia },
+      prompt: 'prompt', resolveReferenceInput: async () => ({ prompt: 'prompt', references: referenceMedia,
+        imageUrls: [last, first], videoUrls: [], audioUrls: [], operation: 'image-to-video' }),
+    })).resolves.toMatchObject({ url: 'https://cdn.example/result.mp4' });
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(['https://api.example.com/videos/generations', 'https://api.example.com/tasks/kling-task?language=zh']);
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+      model: 'kling-v3', prompt: 'prompt', image_urls: [first, last], mode: 'pro', duration: 8, aspect_ratio: '9:16', audio: true,
+    });
+  });
+
+  it('Kling V3 支持文生、单首帧与顺序双帧，拒绝单尾帧及超量素材', () => {
+    const first = 'https://cdn.example/start.png', last = 'https://cdn.example/end.png';
+    expect(buildApimartSeedanceRequest('kling-v3', 'prompt', {})).toEqual({
+      model: 'kling-v3', prompt: 'prompt', duration: 5, aspect_ratio: '16:9', mode: 'std', audio: false,
+    });
+    expect(buildApimartSeedanceRequest('kling-v3', 'prompt', { firstFrameUrl: first, resolution: '4k' }))
+      .toMatchObject({ image_urls: [first], mode: '4k' });
+    expect(buildApimartSeedanceRequest('kling-v3', 'prompt', { imageUrls: [first, last] })).toHaveProperty('image_urls', [first, last]);
+    expect(() => buildApimartSeedanceRequest('kling-v3', 'prompt', { lastFrameUrl: last })).toThrow('尾帧必须同时提供首帧');
+    expect(() => buildApimartSeedanceRequest('kling-v3', 'prompt', { imageUrls: [first, last, first] })).toThrow('最多支持 2 张');
+    expect(() => buildApimartSeedanceRequest('kling-v3', '', { imageUrls: [first] })).toThrow('提示词不能为空');
+  });
+
   it('Seedance 新 ID 支持自动时长，旧 ID 保持可用', () => {
     expect(buildApimartSeedanceRequest('seedance-2.5', 'prompt', { duration: -1, resolution: '1080p' }))
       .toMatchObject({ model: 'seedance-2.5', duration: -1, resolution: '1080p' });
@@ -999,6 +1183,79 @@ describe('APIMart 新视频模型', () => {
     vi.stubGlobal('fetch', fetchMock);
     await expect(generateApimartVideo('key', 'https://api.example/v1', 'flux-3-video', 'prompt', undefined, {}, controller.signal)).rejects.toMatchObject({ name: 'AbortError' });
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('APIMart updated model contracts', () => {
+  const firstFrame = 'https://assets.example/first.png';
+  const lastFrame = 'https://assets.example/last.png';
+  const image = 'https://assets.example/image.png';
+  const video = 'https://assets.example/video.mp4';
+  const audio = 'https://assets.example/audio.mp3';
+
+  it.each([['MiniMax-H3-Lite', '480P', 4], ['MiniMax-H3-Max', '1080P', 5]] as const)(
+    '%s uses its own resolution and duration with the H3 reference and frame contracts', (model, resolution, duration) => {
+      expect(buildApimartSeedanceRequest(model, 'prompt', { resolution, duration, imageUrls: [image],
+        videoUrls: [video], audioUrls: [audio] })).toEqual({ model, resolution, duration, prompt: 'prompt',
+        aspect_ratio: '16:9', image_urls: [image], video_urls: [video], audio_urls: [audio], watermark: false });
+      const frames = buildApimartSeedanceRequest(model, 'frames', { firstFrameUrl: firstFrame, lastFrameUrl: lastFrame });
+      expect(frames).toMatchObject({ first_frame_image: firstFrame, last_frame_image: lastFrame, resolution: '768P' });
+      expect(frames).not.toHaveProperty('aspect_ratio');
+      expect(() => buildApimartSeedanceRequest(model, 'prompt', { audioUrls: [audio] })).toThrow('参考音频不能单独使用');
+      expect(() => buildApimartSeedanceRequest(model, 'prompt', { lastFrameUrl: lastFrame })).toThrow('尾帧必须同时提供首帧');
+      expect(() => buildApimartSeedanceRequest(model, 'prompt', { resolution: '2K' })).toThrow('分辨率仅支持');
+      expect(() => buildApimartSeedanceRequest(model, 'prompt', { duration: duration - 1 })).toThrow('视频时长超出');
+    },
+  );
+
+  it('MAGI-2 uses fixed 1080p and marks ordinary pictures as references', () => {
+    expect(buildApimartSeedanceRequest('magi-2', 'refs', { imageUrls: [image], videoUrls: [video],
+      audioUrls: [audio], generateAudio: false })).toMatchObject({ model: 'magi-2', resolution: '1080p',
+      omni_reference_task_type: 'reference', generate_audio: false, image_urls: [image], video_urls: [video], audio_urls: [audio] });
+    const frames = buildApimartSeedanceRequest('magi-2', 'frame', { firstFrameUrl: firstFrame });
+    expect(frames).toMatchObject({ image_with_roles: [{ url: firstFrame, role: 'first_frame' }] });
+    expect(frames).not.toHaveProperty('omni_reference_task_type');
+  });
+
+  it('Seedance 2.5 Flash uses the documented ID, adaptive frame size and reference task type', () => {
+    const model = 'seedance-2-5-flash';
+    expect(buildApimartSeedanceRequest(model, 'references', { imageUrls: [image], audioUrls: [audio],
+      duration: -1, generateAudio: false })).toMatchObject({ model, size: 'adaptive', resolution: '720p', duration: -1,
+      omni_reference_task_type: 'reference', image_urls: [image], audio_urls: [audio], generate_audio: false });
+    const frames = buildApimartSeedanceRequest(model, 'frame', { firstFrameUrl: firstFrame, ratio: '16:9' });
+    expect(frames).toMatchObject({ size: 'adaptive', image_with_roles: [{ url: firstFrame, role: 'first_frame' }] });
+    expect(frames).not.toHaveProperty('omni_reference_task_type');
+    expect(() => buildApimartSeedanceRequest(model, 'wrong resolution', { resolution: '1080p' })).toThrow('分辨率仅支持');
+  });
+
+  it.each(['happywan', 'happywan-prime'])('%s explicitly requests reference generation for media inputs', (model) => {
+    expect(buildApimartSeedanceRequest(model, '', { imageUrls: [image], duration: -1, generateAudio: false })).toEqual({
+      model, prompt: '', resolution: '1080P', duration: -1, audio: false, aspect_ratio: 'adaptive',
+      omni_reference_task_type: 'reference', generation_type: 'reference', image_urls: [image],
+    });
+    expect(buildApimartSeedanceRequest(model, 'motion', { videoUrls: [video] }))
+      .toMatchObject({ omni_reference_task_type: 'reference', video_urls: [video] });
+    const tail = buildApimartSeedanceRequest(model, 'tail', { lastFrameUrl: lastFrame });
+    expect(tail).toMatchObject({ image_with_roles: [{ url: lastFrame, role: 'last_frame' }] });
+    expect(tail).not.toHaveProperty('omni_reference_task_type');
+  });
+
+  it.each(['minimax-h3-image', 'minimax-h3-image-highspeed'])('%s sends the documented image request', (model) => {
+    expect(buildImageCapabilityRequest(`apimart/${model}`, 'prompt', { resolution: '2K', ratio: '9:16',
+      count: 10, imageUrls: [image] })?.body).toEqual({ model, prompt: 'prompt', n: 10, resolution: '2K', size: '9:16', image_urls: [image] });
+  });
+
+  it.each(['mai-image-2.7', 'mai-image-2.7-flash'])('%s uses the documented pixel table and caps native outputs at one', (model) => {
+    expect(buildImageCapabilityRequest(`apimart/${model}`, 'prompt', { resolution: '2K', ratio: '16:9', count: 10 }))
+      .toMatchObject({ requestedCount: 1, body: { model, n: 1, resolution: '2K', size: '16:9' },
+        dimensions: { width: 2720, height: 1536 } });
+  });
+
+  it('Seedream 5.5 uses the async image endpoint contract and a transparent PNG', () => {
+    expect(buildImageCapabilityRequest('apimart/seedream-5-5', 'prompt', { resolution: '1.5K', ratio: '16:9',
+      imageBackground: 'transparent', imageUrls: [image], count: 4 })).toMatchObject({ requestedCount: 1,
+        body: { model: 'seedream-5-5', size: '16:9', resolution: '1.5K', n: 1,
+          background: 'transparent', output_format: 'png', image_urls: [image] } });
   });
 });
 
@@ -1045,6 +1302,73 @@ describe('APIMart MiniMax-H3 video', () => {
       video_urls: ['https://cdn.example/motion.mp4'],
       audio_urls: ['https://cdn.example/voice.mp3'],
     });
+  });
+
+  it('APIMart H3 Adapter uploads local video and audio before a single submission', async () => {
+    const taskId = `h3-reference-${crypto.randomUUID()}`;
+    const localVideo = `data:video/mp4;base64,${btoa(`video-${taskId}`)}`;
+    const localAudio = `data:audio/wav;base64,${btoa(`audio-${taskId}`)}`;
+    const videoUrl = `https://cdn.example/${taskId}/motion.mp4`;
+    const audioUrl = `https://cdn.example/${taskId}/voice.wav`;
+    const resultUrl = `https://cdn.example/${taskId}.mp4`;
+    const { resolveMediaReferenceUrl } = await vi.importActual<typeof import('../../src/services/uploadService')>(
+      '../../src/services/uploadService',
+    );
+    serviceMocks.resolveMediaReferenceUrl.mockReset()
+      .mockImplementationOnce(resolveMediaReferenceUrl).mockImplementationOnce(resolveMediaReferenceUrl);
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(jsonResponse({ url: videoUrl }))
+      .mockResolvedValueOnce(jsonResponse({ url: audioUrl }))
+      .mockResolvedValueOnce(jsonResponse({ code: 200, data: [{ task_id: taskId, status: 'submitted' }] }))
+      .mockResolvedValueOnce(jsonResponse({ code: 200, data: { status: 'completed', result: { videos: [{ url: [resultUrl] }] } } }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(apimartMediaProviderAdapter.generateVideo?.({
+      params: { provider: 'apimart', model: 'apimart/MiniMax-H3', prompt: 'motion and voice' },
+      prompt: 'motion and voice',
+      resolveReferenceInput: async () => ({
+        prompt: 'motion and voice', operation: 'video-to-video', imageUrls: [],
+        videoUrls: [localVideo], audioUrls: [localAudio],
+      }),
+    })).resolves.toMatchObject({ url: resultUrl });
+
+    expect(serviceMocks.resolveMediaReferenceUrl.mock.calls).toEqual([
+      [localVideo, { provider: 'apimart', kind: 'video', signal: undefined }],
+      [localAudio, { provider: 'apimart', kind: 'audio', signal: undefined }],
+    ]);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      'https://api.example.com/uploads/videos?retention_days=3',
+      'https://api.example.com/uploads/audios?retention_days=3',
+      'https://api.example.com/videos/generations', `https://api.example.com/tasks/${taskId}?language=zh`,
+    ]);
+    const videoFile = (fetchMock.mock.calls[0][1]?.body as FormData).get('file') as File;
+    const audioFile = (fetchMock.mock.calls[1][1]?.body as FormData).get('file') as File;
+    expect(await videoFile.text()).toBe(`video-${taskId}`);
+    expect(await audioFile.text()).toBe(`audio-${taskId}`);
+    expect(JSON.parse(fetchMock.mock.calls[2][1]?.body as string)).toMatchObject({
+      model: 'MiniMax-H3', video_urls: [videoUrl], audio_urls: [audioUrl],
+    });
+  });
+
+  it('APIMart H3 Adapter stops before submitting or recording a video task when audio upload fails', async () => {
+    const referenceVideo = 'https://cdn.example/h3/already-public.mp4';
+    serviceMocks.resolveMediaReferenceUrl.mockReset().mockResolvedValueOnce(referenceVideo)
+      .mockRejectedValueOnce(new Error('音频上传失败 429'));
+    const fetchMock = vi.fn();
+    const beforeSubmit = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(apimartMediaProviderAdapter.generateVideo?.({
+      params: { provider: 'apimart', model: 'apimart/MiniMax-H3', prompt: 'motion and voice', nodeId: 'h3-node' },
+      prompt: 'motion and voice', beforeSubmit,
+      resolveReferenceInput: async () => ({
+        prompt: 'motion and voice', operation: 'video-to-video', imageUrls: [],
+        videoUrls: [referenceVideo], audioUrls: ['asset://localhost/h3-unavailable.wav'],
+      }),
+    })).rejects.toThrow('音频上传失败 429');
+    expect(beforeSubmit).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(pollingMocks.savePendingTask).not.toHaveBeenCalled();
   });
 
   it('rejects mixing first/last frame with reference media for MiniMax-H3', () => {

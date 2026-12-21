@@ -30,8 +30,9 @@ import {
 } from '../types/videoEditor';
 import { renderFrameAt, type ClipSourceResolver } from './videoCompositor';
 import { MIX_CHANNELS, MIX_SAMPLE_RATE, mixTimelineAudio, toAudioBuffers, type ClipAudioResolver } from './videoAudioMixer';
-import { shouldLoadNativeComfyImage } from './comfyImageSource';
+import { shouldLoadNativeComfyImage } from './comfyWorkflow/comfyImageSource';
 import { corsSafeFetch } from './ai/httpTransport';
+import { isTauriEnv } from './fs/core';
 
 /** 单次 Range 请求的上限，超出由 mediabunny 自行分片 */
 const MAX_RANGE_BYTES = 8 * 1024 * 1024;
@@ -299,6 +300,71 @@ export interface VideoFrameCanvasSample {
   canvas: HTMLCanvasElement | OffscreenCanvas;
 }
 
+/** 在主视频轨上直接抽取一帧，返回的画布由调用方编码和释放。 */
+export async function decodeVideoFrameAt(
+  source: string,
+  targetTime: number | 'last',
+  maxDimension: number,
+  signal: AbortSignal,
+): Promise<VideoFrameCanvasSample | null> {
+  if (!Number.isInteger(maxDimension) || maxDimension <= 0) throw new Error('抽帧尺寸必须是正整数');
+  if (targetTime !== 'last' && !Number.isFinite(targetTime)) throw new Error('抽帧时间点无效');
+  signal.throwIfAborted();
+  const input = await createVideoInput(source);
+  let disposed = false;
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    input.dispose();
+  };
+  signal.addEventListener('abort', dispose, { once: true });
+  let sample: VideoFrameCanvasSample | null = null;
+  try {
+    signal.throwIfAborted();
+    const track = await input.getPrimaryVideoTrack();
+    signal.throwIfAborted();
+    if (!track) return null;
+    const decodable = await track.canDecode();
+    signal.throwIfAborted();
+    if (!decodable) return null;
+
+    const [firstTimestamp, end] = await Promise.all([track.getFirstTimestamp(), track.computeDuration()]);
+    signal.throwIfAborted();
+    const { displayWidth, displayHeight } = track;
+    const start = Math.max(0, firstTimestamp);
+    if (![firstTimestamp, end, displayWidth, displayHeight].every(Number.isFinite)
+      || end < start || displayWidth <= 0 || displayHeight <= 0) return null;
+
+    // 主视频轨的结束位置是开区间，整段媒体时长可能还包括更长的音轨。
+    const last = Math.max(start, end - 0.000001);
+    const requestedTime = targetTime === 'last' ? last : Math.min(last, Math.max(start, targetTime));
+    const limit = Math.min(maxDimension, Math.max(1, Math.round(Math.max(displayWidth, displayHeight))));
+    const dimensions = displayWidth >= displayHeight ? { width: limit } : { height: limit };
+    const sink = new CanvasSink(track, { ...dimensions, fit: 'contain', poolSize: 0 });
+    for await (const frame of sink.canvasesAtTimestamps([requestedTime])) {
+      if (frame) {
+        sample = {
+          requestedTime, actualTime: frame.timestamp, duration: frame.duration,
+          width: frame.canvas.width, height: frame.canvas.height, canvas: frame.canvas,
+        };
+      }
+      break;
+    }
+    signal.throwIfAborted();
+    return sample;
+  } catch (error) {
+    if (sample) {
+      sample.canvas.width = 1;
+      sample.canvas.height = 1;
+    }
+    signal.throwIfAborted();
+    throw error;
+  } finally {
+    signal.removeEventListener('abort', dispose);
+    dispose();
+  }
+}
+
 /** 顺序处理小尺寸视频帧；调用方必须在下一轮前消费 canvas，不保留池中的画布。 */
 export async function* iterateVideoFrames(
   input: Input,
@@ -414,16 +480,29 @@ export class VideoExportCanceledError extends Error {
   }
 }
 
-/** 无损直通导出的结果；入点被吸附到关键帧，实际起点可能早于请求值 */
+/** 无损直通导出的结果 */
 export type LosslessTrimResult = {
   bytes: Uint8Array;
-  /** 实际生效的入点（最近的前置关键帧位置） */
+  /** 与请求入点对齐的源关键帧时间 */
   actualStart: number;
   /** 是否保留源音轨；有声但无法直通时会抛错，交给合成处理 */
   audioKept: boolean;
   /** 源素材没有音轨时的说明，供调用方展示 */
   audioDropReason?: string;
 };
+
+const KEYFRAME_TIME_EPSILON = 1e-6; // 仅容许媒体时标与浮点秒数之间的换算误差。
+
+async function readLosslessStart(sink: EncodedPacketSink, start: number, signal?: AbortSignal) {
+  if (signal?.aborted) throw new VideoExportCanceledError();
+  const packet = await sink.getKeyPacket(start + KEYFRAME_TIME_EPSILON) ?? await sink.getFirstKeyPacket();
+  if (signal?.aborted) throw new VideoExportCanceledError();
+  if (!packet) throw new Error('视频轨没有可用的关键帧');
+  if (Math.abs(packet.timestamp - start) > KEYFRAME_TIME_EPSILON) {
+    throw new Error('片段入点未对齐关键帧，需要合成导出以保留裁切位置');
+  }
+  return packet;
+}
 
 function audioDecoderSignature(config: AudioDecoderConfig | null): string | null {
   if (!config) return null;
@@ -438,14 +517,7 @@ function audioDecoderSignature(config: AudioDecoderConfig | null): string | null
 
 /**
  * 关键帧对齐的无损裁剪导出。
- *
- * mediabunny 的 `Conversion` 只要入点不等于轨道起点就强制重编码
- * （`firstTimestamp < startTimestamp`），而 WKWebView 上 4K 的
- * `VideoEncoder.isConfigSupported` 会直接抛 TypeError，导致导出不可用。
- *
- * 这里绕开 Conversion，直接搬运已编码分组：从入点前最近的关键帧开始，
- * 把分组原样写进新容器并把时间戳平移到零点。全程不碰编解码器，
- * 因此又快又不掉画质，代价是入点精度受关键帧间隔限制。
+ * 直接搬运已编码分组并将入点平移到零点。需要解码参考帧的切点交给合成路径。
  */
 export async function exportLosslessTrim(options: {
   input: Input;
@@ -481,6 +553,9 @@ export async function exportLosslessTrim(options: {
   const audioSource = keepAudio ? new EncodedAudioPacketSource(audioCodec) : null;
   if (audioSource) output.addAudioTrack(audioSource);
 
+  const videoSink = new EncodedPacketSink(videoTrack);
+  const startPacket = await readLosslessStart(videoSink, start, signal);
+  const actualStart = startPacket.timestamp;
   await output.start();
 
   const throwIfAborted = () => {
@@ -488,11 +563,6 @@ export async function exportLosslessTrim(options: {
   };
 
   try {
-    const videoSink = new EncodedPacketSink(videoTrack);
-    // 入点吸附到前一个关键帧，否则解码器拿不到参考帧，画面会花
-    const startPacket = (await videoSink.getKeyPacket(start)) ?? (await videoSink.getFirstKeyPacket());
-    if (!startPacket) throw new Error('视频轨没有可用的关键帧');
-    const actualStart = startPacket.timestamp;
     const span = Math.max(end - actualStart, Number.EPSILON);
 
     const videoDecoderConfig = await videoTrack.getDecoderConfig();
@@ -552,7 +622,7 @@ export async function exportLosslessTrim(options: {
 export type CompositeAudioMode = 'encode' | 'copy' | 'pcm' | 'none';
 
 /**
- * 无 AudioEncoder 时用于混流输出的编码。
+ * 直接按混流样本数写入时使用的编码。
  *
  * mediabunny 对 PCM 走自带的软件编码器（`initPcmEncoder`），完全不碰
  * WebCodecs 的 `AudioEncoder`；MP4 也能容纳 pcm-s16（ISO/IEC 23003-5）。
@@ -617,7 +687,14 @@ export async function resolveCompositeAudioMode(
     if (canCopy) return { mode: 'copy' };
     throw new Error('当前设备无法解码素材音频，无法保留混音音轨');
   }
-  if (canEncodeAac) return { mode: 'encode' };
+  if (canEncodeAac) {
+    // macOS WebView 的 AAC 编码会增加首尾样本。PCM 按混音样本数写入，保持时间轴长度。
+    const isMacDesktop = isTauriEnv() && typeof navigator !== 'undefined'
+      && /Macintosh|Mac OS X/.test(navigator.userAgent);
+    return isMacDesktop
+      ? { mode: 'pcm', reason: '保持混音与视频时间轴对齐' }
+      : { mode: 'encode' };
+  }
 
   // 直通不满足条件也不必放弃音频：PCM 编码走 mediabunny 自带的软件实现，
   // 不需要 AudioEncoder，混流与音量包络照常生效
@@ -832,7 +909,15 @@ export async function exportLosslessConcat(options: {
   onProgress?: (progress: number) => void;
   signal?: AbortSignal;
 }): Promise<LosslessTrimResult> {
-  const { segments, onProgress, signal } = options;
+  const { onProgress, signal } = options;
+  const segments: ConcatSegment[] = [];
+  for (const segment of options.segments) {
+    if (!(segment.end > segment.start)) throw new Error('导出区间无效：出点必须大于入点');
+    const previous = segments.at(-1);
+    // 仅在同一素材的切点前后完全连续时合并读取区间。时间轴上的片段保持独立。
+    if (previous?.input === segment.input && previous.end === segment.start) previous.end = segment.end;
+    else segments.push({ ...segment });
+  }
   if (segments.length === 0) throw new Error('没有可导出的片段');
   if (segments.length === 1) {
     return exportLosslessTrim({ ...segments[0], onProgress, signal });
@@ -842,7 +927,9 @@ export async function exportLosslessConcat(options: {
   const tracks = await Promise.all(segments.map(async (segment) => {
     const track = await segment.input.getPrimaryVideoTrack();
     if (!track) throw new Error(`片段「${segment.label}」没有视频轨`);
-    return { segment, track, codec: await track.getCodec() };
+    const sink = new EncodedPacketSink(track);
+    const startPacket = await readLosslessStart(sink, segment.start, signal);
+    return { segment, track, sink, startPacket, codec: await track.getCodec() };
   }));
 
   const [first, ...rest] = tracks;
@@ -904,21 +991,13 @@ export async function exportLosslessConcat(options: {
     let timelineCursor = 0;
     let firstPacket = true;
     let firstAudioPacket = true;
-    let actualStart = 0;
-
     for (const [index, entry] of tracks.entries()) {
       if (signal?.aborted) throw new VideoExportCanceledError();
 
-      const sink = new EncodedPacketSink(entry.track);
-      const startPacket = (await sink.getKeyPacket(entry.segment.start))
-        ?? (await sink.getFirstKeyPacket());
-      if (!startPacket) throw new Error(`片段「${entry.segment.label}」没有可用的关键帧`);
-      if (index === 0) actualStart = startPacket.timestamp;
-
       const decoderConfig = await entry.track.getDecoderConfig();
-      const segmentBase = startPacket.timestamp;
+      const segmentBase = entry.startPacket.timestamp;
 
-      for await (const packet of sink.packets(startPacket)) {
+      for await (const packet of entry.sink.packets(entry.startPacket)) {
         if (signal?.aborted) throw new VideoExportCanceledError();
         if (packet.timestamp >= entry.segment.end) break;
         await videoSource.add(
@@ -968,7 +1047,7 @@ export async function exportLosslessConcat(options: {
     if (!buffer) throw new Error('导出未产生有效数据');
     return {
       bytes: new Uint8Array(buffer),
-      actualStart,
+      actualStart: first.startPacket.timestamp,
       audioKept: !!audioSource,
       audioDropReason: audioSource ? undefined : '素材没有音轨',
     };

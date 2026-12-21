@@ -11,6 +11,7 @@ commands.allow = [
   "cancel_comfyui_dependencies",
   "get_comfyui_launch_settings",
   "save_comfyui_launch_settings",
+  "configure_comfyui_shared_models",
   "start_comfyui_managed",
   "stop_comfyui_managed",
   "get_comfyui_runtime_snapshot",
@@ -23,3 +24,8 @@ commands.allow = [
   "list_comfyui_model_dedupe_recoveries",
   "recover_comfyui_model_dedupe",
 ]
+
+[[permission]]
+identifier = "allow-comfyui-main-stop"
+description = "Allows the main window to request stopping the current app-owned ComfyUI run."
+commands.allow = ["stop_comfyui_managed"]

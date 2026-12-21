@@ -23,7 +23,6 @@ import {
 import { carryGlowState, injectGlow, updateGlow, updateGlowMask, type GlowOptions } from './engine/glow/glow';
 import { attachCursorLight, detachCursorLight } from './engine/cursor/light';
 import { RIM_DEFAULTS, injectRim, removeRim, updateRim, type RimHandles, type RimOptions } from './engine/rim';
-import { subscribeGlowConfig } from './engine/glow/config';
 import { addReflectionTarget, removeReflectionTarget } from './engine/reflection/paint';
 import { isMetalFxSupported } from './engine/renderer/core';
 import { scheduleReflectionPaint } from './engine/reflection/reflectionScheduler';
@@ -41,7 +40,7 @@ const GLOW_HOST_STYLE: CSSProperties = { position: 'absolute', inset: 0, pointer
 // Rim sits above the metal and the glow, below the content.
 const RIM_HOST_STYLE: CSSProperties = { position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 4 };
 
-// Maps each live instance to its SVG glow handles and a theme ref.
+// Maps each live instance to its Canvas glow handles and a theme ref.
 // Keyed by instance (not component) because the same component can be
 // remounted with a new instance after shape changes.
 const glowHandlesMap = new Map<MetalFxInstance, { handles: ReturnType<typeof injectGlow>; themeRef: { current: 'dark' | 'light' } }>();
@@ -108,6 +107,7 @@ export const MetalFx = forwardRef<HTMLDivElement, MetalFxProps>(function MetalFx
     strength = 1,
     glowGain = 1,
     paused = false,
+    motionRate = 1,
     borderRadius,
     normalizeHostStyles = true,
     reflectionTargets,
@@ -177,6 +177,11 @@ export const MetalFx = forwardRef<HTMLDivElement, MetalFxProps>(function MetalFx
   };
 
   useEffect(() => { if (supported) setSharedPreset(preset, resolvedTheme); }, [preset, resolvedTheme, supported]);
+  const motionRateRef = useRef(motionRate);
+  motionRateRef.current = motionRate;
+  useEffect(() => {
+    if (instanceRef.current) instanceRef.current.motionRate = motionRate;
+  }, [motionRate]);
   useEffect(() => {
     const inst = instanceRef.current;
     if (inst) updateInstance(inst, { mask: mask ?? null });
@@ -238,6 +243,7 @@ export const MetalFx = forwardRef<HTMLDivElement, MetalFxProps>(function MetalFx
       cornerRadius: initial.cornerRadius,
       kind: shape,
       paused,
+      motionRate: motionRateRef.current,
       shaderScale,
       ringCssPx,
       scale,
@@ -358,13 +364,6 @@ export const MetalFx = forwardRef<HTMLDivElement, MetalFxProps>(function MetalFx
     };
     watchDpr();
 
-    // Glow markup params (stroke widths, blurs, blob lengths) are baked into
-    // the SVG, so a live config change to one of them means a rebuild. Runtime
-    // params are read per-frame and need nothing here.
-    const unsubGlow = subscribeGlowConfig((markupChanged) => {
-      if (markupChanged && instanceRef.current) rebuildGlow(measure());
-    });
-
     // Skip GL compositing for off-screen instances — the loop checks inst.visible
     // before copyShaderToInstance, so hidden instances cost nothing per frame.
     // rootMargin: 64px starts rendering slightly before the element scrolls into view.
@@ -391,7 +390,6 @@ export const MetalFx = forwardRef<HTMLDivElement, MetalFxProps>(function MetalFx
       ro.disconnect();
       dprMql?.removeEventListener('change', onDpr);
       io?.disconnect();
-      unsubGlow();
       if (resizeRaf !== 0) cancelAnimationFrame(resizeRaf);
       const inst = instanceRef.current;
       if (inst) {

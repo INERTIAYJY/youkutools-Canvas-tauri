@@ -81,6 +81,8 @@ export const IMAGE_SINGLE_FIELDS = [
 
 export const PROTOCOL_VARIABLES: readonly ProtocolVariableSpec[] = [
   { name: 'parameters', supplied: MEDIA },
+  { name: 'sandContent', supplied: VIDEO },
+  { name: 'gatewayVideoBody', supplied: VIDEO },
   { name: 'model', supplied: ALL, fields: ['model', 'modelid', 'modelname', 'modelcode'] },
   {
     name: 'prompt', supplied: ALL,
@@ -260,6 +262,13 @@ export const PROTOCOL_VARIABLES: readonly ProtocolVariableSpec[] = [
   { name: 'disableAudio', supplied: VIDEO },
 ];
 
+export const REFERENCE_MEDIA_PROTOCOL_GUIDANCE = [
+  '参考素材的传法以当前厂商、网关和模型的 API 文档为准。给空白自定义接口新建协议时，若有多种可用传法，优先用文档明确支持的 Multipart 文件直传，设置 submit.bodyEncoding 为 multipart，按文档填写路径和 $file 对应的表单字段。不能随生成请求传文件时，优先使用 AI Canvas 已接入的厂商专用上传或文档明确支持的 Data URL。',
+  '修改已有协议时保留当前素材传法。用户明确要求切换时，按文档确认新传法及对应字段。',
+  '如果接口只接受公网 URL，使用文档声明的 URL 字段，并说明本地素材需要配置可达的托管服务。文档未确认的传法不要猜测。',
+  '首尾帧的单个 URL 字段分别用 {{firstImage}} 和 {{lastImage}}。{{inlineReferences}} 是已内联的 Data URL 数组，只用于文档明确接收该数组的字段。视频协议引用该变量不会自动把本地参考图转成 Data URL。',
+] as const;
+
 /**
  * 设置页中变量标签的悬浮说明。说明描述运行时真正注入的值，避免用户按接口字段名猜语义。
  * 新增协议变量时，定向测试会要求同步补充这里的说明。
@@ -297,6 +306,8 @@ const PROTOCOL_VARIABLE_DESCRIPTIONS: Readonly<Record<string, string>> = {
   musicBpm: '音乐速度（每分钟节拍数）',
   imageWithRoles: '带角色的参考图数组，元素包含 url 和 role',
   seedanceContent: '火山 Seedance 原生 content 数组，包含提示词及带类型和角色的参考素材',
+  sandContent: 'Sand AI 的文本及有序媒体，由 MAGI-2 适配器按连接协议生成',
+  gatewayVideoBody: '由内置视频渠道适配器生成的请求体',
   firstImage: '视频首帧图片 URL',
   lastImage: '视频尾帧图片 URL',
   referenceImageUrls: '普通参考图 URL 数组（不含首尾帧）',

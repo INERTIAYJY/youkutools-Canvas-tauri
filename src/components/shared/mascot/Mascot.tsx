@@ -68,9 +68,12 @@ import {
   isGazeLocked,
   requestClip,
   sampleClipVector,
+  startClip,
+  stopClip,
   type MascotClipId,
 } from './mascotClips';
 import {
+  ACESFilmicToneMapping,
   Scene,
   PerspectiveCamera,
   WebGLRenderer,
@@ -93,7 +96,6 @@ import {
   type BufferGeometry,
   PlaneGeometry,
   MeshBasicMaterial,
-  ShapeGeometry,
   Shape,
   Vector2,
   Raycaster,
@@ -109,15 +111,21 @@ import {
 /* ── 可调参数 ── */
 const SPHERE_RADIUS = 1;
 const EYE_MAX_ANGLE = 0.42; // 眼睛跟随鼠标的最大偏转（弧度）
-/** 眼睛在球面上的基准高度，表情里的 offsetY 叠加在它之上。 */
+/** 眼睛在球面上的基准位置，表情里的 offsetX / offsetY 叠加在它之上。 */
+const EYE_BASE_X = 0.225;
 const EYE_BASE_Y = 0.04;
+const EYE_SURFACE_LIFT = 0.045;
 const HEAD_MAX_ANGLE = 0.16; // 身体比眼神慢半拍跟随，保留转头的重量感
 const FOLLOW_LERP = 0.12; // 跟随平滑系数（沿用旧手感，换算成帧率无关的速率后使用）
 const FOLLOW_RATE = rateFromLerp(FOLLOW_LERP);
+const LIGHT_APPROACH_RATE = rateFromLerp(0.1);
+const COLOR_APPROACH_RATE = rateFromLerp(0.14);
+const BLUSH_APPROACH_RATE = rateFromLerp(0.12);
 const BLINK_MIN = 2.2; // 两次眨眼最小间隔（秒）
 const BLINK_MAX = 5.5; // 两次眨眼最大间隔（秒）
-const GAZE_SPRING = createSpringConfig(3, 1);
+const GAZE_SPRING = createSpringConfig(3.2, 0.92);
 const PERFORMANCE_SPRING = createSpringConfig(3.4, 0.78);
+const POKE_SPRING = createSpringConfig(4.2, 0.42);
 // 限帧：Tauri 透明窗口下 rAF 不受垂直同步限制（实测 ~1700Hz），必须自行限频，
 // 否则渲染循环以每秒上千次全速跑满主线程
 const IDLE_FPS = 30;
@@ -127,13 +135,15 @@ const STATUS_TRANSITION_ACTIVE_MS = 320;
 const THINKING_POINTER_PRIORITY_MS = 900;
 const THINKING_GAZE_MIN_INTERVAL = 0.8;
 const THINKING_GAZE_MAX_INTERVAL = 1.4;
-const FUR_SHELL_COUNT = 48;
-const FUR_LENGTH = 0.22;
-const FUR_NOISE_SIZE = 128;
-const FUR_NOISE_SCALE = 1.5;
-const FUR_DRAG_BEND = 0.72;
-const FUR_DRAG_SPRING = 90;
-const FUR_DRAG_DAMPING = 11;
+const FUR_SHELL_COUNT_LARGE = 44;
+const FUR_SHELL_COUNT_COMPACT = 26;
+const FUR_COMPACT_MAX_PX = 132;
+const FUR_LENGTH = 0.2;
+const FUR_NOISE_SIZE = 256;
+const FUR_NOISE_SCALE = 3.2;
+const FUR_DRAG_BEND = 0.78;
+const FUR_DRAG_SPRING = 92;
+const FUR_DRAG_DAMPING = 10.5;
 const FUR_DRAG_REST_THRESHOLD = 0.002;
 
 const THINKING_GAZE_POINTS = [
@@ -189,11 +199,26 @@ const STATUS_COLORS: Record<Exclude<MascotStatus, 'idle'>, number> = {
   error: 0xd98282,
 };
 
+/** 表情片段的克制边光与微发光联动，仅在业务状态为 idle 时叠加，避免盖过任务状态色。 */
+const CLIP_ACCENTS: Partial<Record<MascotClipId, {
+  color: number;
+  emissiveScale: number;
+  rimBoost: number;
+}>> = {
+  angry: { color: 0xf06b6b, emissiveScale: 0.95, rimBoost: 0.22 },
+  excited: { color: 0x6ed4b2, emissiveScale: 0.8, rimBoost: 0.18 },
+  surprised: { color: 0x76b8ff, emissiveScale: 0.72, rimBoost: 0.18 },
+  remind: { color: 0x8e9aff, emissiveScale: 0.85, rimBoost: 0.2 },
+  sleep: { color: 0x6f7ea8, emissiveScale: 0, rimBoost: -0.06 },
+  sleepy: { color: 0x7887b0, emissiveScale: 0, rimBoost: -0.04 },
+};
+
 const DEFAULT_RIM_COLOR = 0xa8b3ff;
 
 const MASCOT_PALETTE: Record<MascotTheme, {
   body: number;
   eyes: number;
+  blush: number;
   emissive: number;
   roughness: number;
   metalness: number;
@@ -201,6 +226,7 @@ const MASCOT_PALETTE: Record<MascotTheme, {
   clearcoatRoughness: number;
   opacity: number;
   rimLightIntensity: number;
+  furRimStrength: number;
   hoverEmissiveIntensity: number;
   hoverKeyLightIntensity: number;
   shadow: number;
@@ -209,38 +235,42 @@ const MASCOT_PALETTE: Record<MascotTheme, {
   statusRimBoost: number;
 }> = {
   dark: {
-    body: 0xe9eaee,
+    body: 0xedeff5,
     eyes: 0x1a1a1f,
+    blush: 0xff7fa2,
     emissive: 0x8a93ff,
-    roughness: 0.62,
+    roughness: 0.6,
     metalness: 0,
-    clearcoat: 0,
-    clearcoatRoughness: 0.5,
+    clearcoat: 0.04,
+    clearcoatRoughness: 0.48,
     opacity: 1,
-    rimLightIntensity: 0,
-    hoverEmissiveIntensity: 0.32,
-    hoverKeyLightIntensity: 1.9,
-    shadow: 0x000000,
-    shadowOpacity: 0.08,
-    statusEmissiveIntensity: 0.12,
-    statusRimBoost: 0.16,
+    rimLightIntensity: 0.45,
+    furRimStrength: 0.24,
+    hoverEmissiveIntensity: 0.28,
+    hoverKeyLightIntensity: 1.85,
+    shadow: 0x05060b,
+    shadowOpacity: 0.26,
+    statusEmissiveIntensity: 0.14,
+    statusRimBoost: 0.22,
   },
   light: {
-    body: 0x858c98,
-    eyes: 0xf7f9fc,
-    emissive: 0xaab4c6,
-    roughness: 0.55,
-    metalness: 0.12,
+    body: 0x7e889b,
+    eyes: 0xf9fbff,
+    blush: 0xff7496,
+    emissive: 0xa4b2cb,
+    roughness: 0.56,
+    metalness: 0.04,
     clearcoat: 0.08,
-    clearcoatRoughness: 0.62,
+    clearcoatRoughness: 0.58,
     opacity: 1,
-    rimLightIntensity: 0.35,
-    hoverEmissiveIntensity: 0.06,
-    hoverKeyLightIntensity: 1.6,
-    shadow: 0x596271,
-    shadowOpacity: 0.12,
-    statusEmissiveIntensity: 0.09,
-    statusRimBoost: 0.1,
+    rimLightIntensity: 0.62,
+    furRimStrength: 0.34,
+    hoverEmissiveIntensity: 0.14,
+    hoverKeyLightIntensity: 1.68,
+    shadow: 0x455064,
+    shadowOpacity: 0.22,
+    statusEmissiveIntensity: 0.12,
+    statusRimBoost: 0.18,
   },
 };
 
@@ -258,8 +288,8 @@ function createFurNoiseTexture() {
     for (let x = 0; x < FUR_NOISE_SIZE; x += 1) {
       const offset = (y * FUR_NOISE_SIZE + x) * 4;
       const strandSeed = randomAt(x, y, 0x51f15e);
-      const strandLength = strandSeed > 0.52
-        ? 0.72 + Math.pow(randomAt(x, y, 0x7f4a7c), 0.65) * 0.28
+      const strandLength = strandSeed > 0.42
+        ? 0.58 + Math.pow(randomAt(x, y, 0x7f4a7c), 0.58) * 0.42
         : 0;
       const colorVariation = randomAt(x, y, 0x9e3779);
       data[offset] = Math.round(strandLength * 255);
@@ -287,6 +317,8 @@ function createFurNoiseTexture() {
 const FUR_VERTEX_SHADER = `
 uniform float uFurLength;
 uniform vec2 uDragForce;
+uniform float uTime;
+uniform float uMotionScale;
 
 varying vec2 vFurUv;
 varying vec3 vFurNormal;
@@ -301,11 +333,14 @@ void main() {
   #endif
 
   vFurLayer = clamp((shellScale - 1.0) / uFurLength, 0.0, 1.0);
-  vec3 furDirection = normalize(normal + vec3(0.08, -0.2, 0.0));
+  vec3 furDirection = normalize(normal + vec3(0.06, -0.16, 0.0));
   float strandHeight = length(position) * uFurLength * vFurLayer;
+  float breezePhase = uTime * 1.45 + position.y * 4.2 + position.x * 3.1;
+  vec3 breeze = vec3(sin(breezePhase), cos(breezePhase * 0.85) * 0.6, 0.0)
+    * (0.011 * uMotionScale * vFurLayer * vFurLayer);
   vec3 dragDirection = vec3(-uDragForce.x, uDragForce.y, 0.0);
   vec3 dragBend = dragDirection * strandHeight * vFurLayer * ${FUR_DRAG_BEND.toFixed(2)};
-  shellPosition = vec4(position + furDirection * strandHeight + dragBend, 1.0);
+  shellPosition = vec4(position + furDirection * strandHeight + dragBend + breeze, 1.0);
   vFurUv = uv;
   vFurNormal = normalize(normalMatrix * normal);
   gl_Position = projectionMatrix * modelViewMatrix * shellPosition;
@@ -316,6 +351,8 @@ const FUR_FRAGMENT_SHADER = `
 uniform sampler2D uFurNoise;
 uniform vec3 uFurColor;
 uniform vec3 uGlowColor;
+uniform vec3 uRimColor;
+uniform float uRimStrength;
 uniform float uNoiseScale;
 uniform float uSmoothness;
 uniform float uOpacity;
@@ -337,11 +374,14 @@ void main() {
   vec3 normal = normalize(vFurNormal);
   vec3 lightDirection = normalize(vec3(-0.48, 0.72, 1.0));
   float diffuse = max(dot(normal, lightDirection), 0.0);
-  float rim = pow(1.0 - abs(normal.z), 2.2);
-  float variation = mix(0.94, 1.02, noiseSample.g);
-  float rootShade = mix(0.72, 1.0, strandPosition * strandPosition);
-  vec3 color = uFurColor * (0.72 + 0.25 * diffuse + 0.08 * rim) * variation * rootShade;
-  color += uGlowColor * uGlow * (0.18 + 0.34 * rim);
+  float skyFill = 0.5 + 0.5 * normal.y;
+  float rim = pow(1.0 - clamp(abs(normal.z), 0.0, 1.0), 2.1);
+  float velvetTip = rim * (0.35 + 0.65 * vFurLayer);
+  float variation = mix(0.94, 1.03, noiseSample.g);
+  float rootShade = mix(0.68, 1.04, smoothstep(0.0, 0.88, strandPosition));
+  vec3 color = uFurColor * (0.64 + 0.28 * diffuse + 0.12 * skyFill) * variation * rootShade;
+  color += uRimColor * velvetTip * uRimStrength;
+  color += uGlowColor * uGlow * (0.2 + 0.42 * rim);
 
   gl_FragColor = vec4(color, alpha);
   #include <tonemapping_fragment>
@@ -349,10 +389,52 @@ void main() {
 }
 `;
 
+const SOFT_RADIAL_VERTEX_SHADER = `
+varying vec2 vUv;
+void main() {
+  vUv = uv;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}
+`;
+
+const SHADOW_FRAGMENT_SHADER = `
+uniform vec3 uColor;
+uniform float uOpacity;
+varying vec2 vUv;
+void main() {
+  vec2 p = vUv * 2.0 - 1.0;
+  float r2 = dot(p, p);
+  float alpha = exp(-r2 * 3.4) * smoothstep(1.0, 0.16, sqrt(r2)) * uOpacity;
+  if (alpha < 0.004) discard;
+  gl_FragColor = vec4(uColor, alpha);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}
+`;
+
+const BLUSH_FRAGMENT_SHADER = `
+uniform vec3 uColor;
+uniform float uOpacity;
+varying vec2 vUv;
+void main() {
+  vec2 p = vUv * 2.0 - 1.0;
+  float r2 = dot(p, p);
+  float alpha = exp(-r2 * 4.4) * smoothstep(1.0, 0.12, sqrt(r2)) * uOpacity;
+  if (alpha < 0.004) discard;
+  gl_FragColor = vec4(uColor, alpha);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}
+`;
+
 /** 通过 ref 暴露的命令式接口，用来触发一次性动画片段。 */
 export interface MascotHandle {
-  /** 请求播放片段。返回是否真的播放 —— 优先级不够时会被当前片段挡下。 */
-  playClip: (id: MascotClipId) => boolean;
+  /** 请求播放片段。返回是否真的播放 —— 优先级不够时会被当前片段挡下；预览可传 force 强制切换。 */
+  playClip: (id: MascotClipId, options?: { force?: boolean }) => boolean;
+  /** 清除当前正在播放的片段，平滑回落到业务状态表情。 */
+  clearClip: () => void;
+  /** 触发一次轻量果冻弹跳反馈（点击/戳一戳）。 */
+  poke: () => void;
   /** 片场帽子与头部共用变换及深度缓冲，不使用浮在面前的 DOM 贴图。 */
   setDirectorHat: (visible: boolean) => void;
 }
@@ -382,7 +464,12 @@ export default function Mascot({
 }: MascotProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   // 句柄本身保持稳定，playClip 在场景建好后填进去，避免父组件拿到半成品
-  const handle = useRef<MascotHandle>({ playClip: () => false, setDirectorHat: () => {} });
+  const handle = useRef<MascotHandle>({
+    playClip: () => false,
+    clearClip: () => {},
+    poke: () => {},
+    setDirectorHat: () => {},
+  });
   // 把最新 loading 放进 ref，供常驻渲染循环读取（避免重建场景）
   const loadingRef = useRef(loading);
   const statusRef = useRef(status);
@@ -434,6 +521,8 @@ export default function Mascot({
     camera.position.set(0, 0, 5.35);
 
     const renderer = new WebGLRenderer({ antialias: true, alpha: true });
+    renderer.toneMapping = ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.04;
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(width, height);
     container.appendChild(renderer.domElement);
@@ -536,10 +625,15 @@ export default function Mascot({
       updateHatPalette();
       return hat;
     };
+    let staticDirty = true;
+    const markStaticDirty = () => {
+      staticDirty = true;
+    };
     const mascotApi = handle.current;
     mascotApi.setDirectorHat = (visible) => {
       if (!visible && !directorHat) return;
       const hat = directorHat ?? ensureDirectorHat();
+      markStaticDirty();
       gsap.killTweensOf([hat.position, hat.rotation]);
       if (visible) {
         hat.visible = true;
@@ -577,17 +671,21 @@ export default function Mascot({
     sphere.renderOrder = 1;
     head.add(sphere);
 
-    /* ── 短绒：参考 shells 技术，以实例缩放把多层球面合并为一次绘制 ── */
+    /* ── 短绒：参考 shells 技术，按容器尺寸自适应壳层数，降低 100px 挂件填充开销 ── */
     const furNoise = createFurNoiseTexture();
-    const furGeometry = new SphereGeometry(SPHERE_RADIUS, 48, 32);
+    const furGeometry = new SphereGeometry(SPHERE_RADIUS, 36, 24);
     const furUniforms = {
       uFurNoise: { value: furNoise },
       uFurColor: { value: new Color(initialPalette.body) },
       uGlowColor: { value: new Color(initialPalette.emissive) },
+      uRimColor: { value: new Color(DEFAULT_RIM_COLOR) },
+      uRimStrength: { value: initialPalette.furRimStrength },
       uFurLength: { value: FUR_LENGTH },
       uDragForce: { value: new Vector2(0, 0) },
+      uTime: { value: 0 },
+      uMotionScale: { value: 1 },
       uNoiseScale: { value: FUR_NOISE_SCALE },
-      uSmoothness: { value: 0.9 },
+      uSmoothness: { value: 0.96 },
       uOpacity: { value: 1 },
       uGlow: { value: 0 },
     };
@@ -598,16 +696,26 @@ export default function Mascot({
       transparent: true,
       depthWrite: false,
     });
-    const fur = new InstancedMesh(furGeometry, furMat, FUR_SHELL_COUNT);
+    const fur = new InstancedMesh(furGeometry, furMat, FUR_SHELL_COUNT_LARGE);
     const furMatrix = new Matrix4();
-    for (let index = 0; index < FUR_SHELL_COUNT; index += 1) {
-      const layer = (index + 1) / FUR_SHELL_COUNT;
-      const scale = 1 + FUR_LENGTH * layer;
-      furMatrix.makeScale(scale, scale, scale);
-      fur.setMatrixAt(index, furMatrix);
-    }
-    fur.instanceMatrix.needsUpdate = true;
-    fur.computeBoundingSphere();
+    let appliedFurShellCount = 0;
+    const applyFurShellDensity = (w: number, h: number) => {
+      const targetCount = Math.max(w, h) <= FUR_COMPACT_MAX_PX
+        ? FUR_SHELL_COUNT_COMPACT
+        : FUR_SHELL_COUNT_LARGE;
+      if (targetCount === appliedFurShellCount) return;
+      appliedFurShellCount = targetCount;
+      fur.count = targetCount;
+      for (let index = 0; index < targetCount; index += 1) {
+        const layer = (index + 1) / targetCount;
+        const scale = 1 + FUR_LENGTH * layer;
+        furMatrix.makeScale(scale, scale, scale);
+        fur.setMatrixAt(index, furMatrix);
+      }
+      fur.instanceMatrix.needsUpdate = true;
+      fur.computeBoundingSphere();
+    };
+    applyFurShellDensity(width, height);
     fur.renderOrder = 2;
     head.add(fur);
 
@@ -625,23 +733,47 @@ export default function Mascot({
     ribbonOccluder.visible = false;
     head.add(ribbonOccluder);
 
-    const shadowShape = new Shape();
-    shadowShape.absellipse(0, 0, 0.58, 0.11, 0, Math.PI * 2, false, 0);
-    const shadowGeo = new ShapeGeometry(shadowShape, 32);
-    const shadowMat = new MeshBasicMaterial({
-      color: initialPalette.shadow,
+    const shadowGeo = new PlaneGeometry(1.75, 0.42);
+    const shadowUniforms = {
+      uColor: { value: new Color(initialPalette.shadow) },
+      uOpacity: { value: initialPalette.shadowOpacity },
+    };
+    const shadowMat = new ShaderMaterial({
+      uniforms: shadowUniforms,
+      vertexShader: SOFT_RADIAL_VERTEX_SHADER,
+      fragmentShader: SHADOW_FRAGMENT_SHADER,
       transparent: true,
-      opacity: initialPalette.shadowOpacity,
       depthWrite: false,
     });
     const groundShadow = new Mesh(shadowGeo, shadowMat);
-    groundShadow.position.set(0, -1.08, -0.4);
+    groundShadow.position.set(0, -1.12, -0.35);
     groundShadow.renderOrder = -1;
     scene.add(groundShadow);
 
     /* ── 眼睛组：绕球心转动 → 眼睛在球面上滑动 = 看向鼠标 ── */
     const eyeGroup = new Group();
     head.add(eyeGroup);
+
+    // 情绪腮红：柔和径向晕染，仅在开心、兴奋、提醒或轻抚悬浮时浮现。
+    const blushGeo = new PlaneGeometry(0.32, 0.2);
+    const blushUniforms = {
+      uColor: { value: new Color(initialPalette.blush) },
+      uOpacity: { value: 0 },
+    };
+    const blushMat = new ShaderMaterial({
+      uniforms: blushUniforms,
+      vertexShader: SOFT_RADIAL_VERTEX_SHADER,
+      fragmentShader: BLUSH_FRAGMENT_SHADER,
+      transparent: true,
+      depthWrite: false,
+    });
+    for (const sign of [-1, 1]) {
+      const cheek = new Mesh(blushGeo, blushMat);
+      cheek.position.set(sign * 0.34, EYE_BASE_Y - 0.19, SPHERE_RADIUS * 1.008);
+      cheek.rotation.y = sign * 0.32;
+      cheek.renderOrder = 3.5;
+      eyeGroup.add(cheek);
+    }
 
     // 眼睛是 SDF 平面：形状由 uniform 决定，因此每只眼要独立一份材质，
     // 才能做出 < ○ > 这种左右不同形的表情。两眼共用同一个 Color 实例，
@@ -661,7 +793,13 @@ export default function Mascot({
         depthWrite: false,
       });
       const eye = new Mesh(eyeGeo, eyeMat);
-      eye.position.set(sign * 0.22, EYE_BASE_Y, SPHERE_RADIUS * 1.01);
+      const baseEyeX = sign * EYE_BASE_X;
+      eye.position.set(
+        baseEyeX,
+        EYE_BASE_Y,
+        Math.sqrt(SPHERE_RADIUS * SPHERE_RADIUS - baseEyeX * baseEyeX) + EYE_SURFACE_LIFT,
+      );
+      eye.rotation.y = Math.asin(baseEyeX / SPHERE_RADIUS) * 0.92;
       eye.renderOrder = 4;
       eyeGroup.add(eye);
       eyes.push(eye);
@@ -740,7 +878,7 @@ export default function Mascot({
     );
     // 复用的读取缓冲，避免每帧给两个眼睛各分配一个对象
     const scratchEye: EyeExpression = {
-      open: 1, curve: 0, slant: 0, width: 1, height: 1, rotationZ: 0, offsetY: 0,
+      open: 1, curve: 0, slant: 0, width: 1, height: 1, rotationZ: 0, offsetX: 0, offsetY: 0,
     };
     const scratchBody: BodyPose = { squashY: 1, lift: 0, tilt: 0 };
     const performancePose: MascotPerformancePose = {
@@ -753,11 +891,49 @@ export default function Mascot({
     };
     const gazeSprings = { x: createSpringState(), y: createSpringState() };
     const headSprings = { yaw: createSpringState(), pitch: createSpringState(), roll: createSpringState() };
+    const pokeSquashSpring = createSpringState(0);
+    const pokeTiltSpring = createSpringState(0);
     let expressionAnimating = false;
     let gazeAnimating = false;
+    let pokeAnimating = false;
+    let pokeDirection = 1;
+    const triggerPoke = () => {
+      if (reduceMotionRef.current) return;
+      pokeSquashSpring.velocity -= 2.35;
+      pokeDirection = -pokeDirection;
+      pokeTiltSpring.velocity += pokeDirection * 1.35;
+      pokeAnimating = true;
+      lastPointerMoveAt = performance.now();
+    };
+    const handleCanvasClick = (e: MouseEvent) => {
+      if (reduceMotionRef.current) return;
+      const rect = renderer.domElement.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      localPointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      localPointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(localPointer, camera);
+      if (raycaster.intersectObject(sphere, false).length > 0) {
+        triggerPoke();
+      }
+    };
+    renderer.domElement.addEventListener('click', handleCanvasClick);
     // 把命令对象捕获进局部变量，避免 cleanup 中直接读 handle.current 触发 eslint 警告
     const api = handle.current;
-    api.playClip = (id) => requestClip(clipState, id);
+    api.playClip = (id, options) => {
+      if (options?.force) {
+        startClip(clipState, id);
+        markStaticDirty();
+        return true;
+      }
+      const played = requestClip(clipState, id);
+      if (played) markStaticDirty();
+      return played;
+    };
+    api.clearClip = () => {
+      stopClip(clipState);
+      markStaticDirty();
+    };
+    api.poke = triggerPoke;
 
     /* ── 眨眼调度 ── */
     let blink = 1; // 1 = 睁开, 0 = 闭合
@@ -801,6 +977,11 @@ export default function Mascot({
     let loadTween: gsap.core.Tween | null = null;
     let prevLoadTarget = 0;
     let hoverScale = 1;
+    let hoverLift = 0;
+    let prevHeadX = 0;
+    let prevHeadY = 0;
+    let prevHeadYaw = 0;
+    const inertialForce = new Vector2(0, 0);
     // 头部偏航的「跟随鼠标」分量：过渡自转在 loadAmount 算出后再叠加，避免被自身 lerp 吃掉
     const targetEmissiveColor = new Color(initialPalette.emissive);
     const targetRimColor = new Color(DEFAULT_RIM_COLOR);
@@ -812,6 +993,7 @@ export default function Mascot({
     let lastTime = performance.now();
     let lastRenderedAt = lastTime;
     let t = 0;
+    let prevMotionEnabled = !reduceMotionRef.current;
 
     const render = (now: number) => {
       raf = requestAnimationFrame(render);
@@ -823,6 +1005,24 @@ export default function Mascot({
       }
       const motionEnabled = !reduceMotionRef.current;
       const visualStatus = statusRef.current;
+      const nextThemeCheck = themeRef.current;
+      if (motionEnabled !== prevMotionEnabled) {
+        prevMotionEnabled = motionEnabled;
+        staticDirty = true;
+      }
+      const hasFiniteClip = clipState.clipId !== null && Number.isFinite(MASCOT_CLIPS[clipState.clipId].duration);
+      if (!motionEnabled) {
+        const needsStaticRender = staticDirty
+          || visualStatus !== previousVisualStatus
+          || nextThemeCheck !== appliedTheme
+          || hasFiniteClip
+          || loadObj.val > 0.002;
+        if (!needsStaticRender) {
+          lastRenderedAt = now;
+          lastTime = now;
+          return;
+        }
+      }
       const isHovering = motionEnabled && finePointerQuery.matches && hovering;
       const reportedDragForce = getDragForceRef.current?.();
       const dragMotionActive = motionEnabled && Boolean(
@@ -834,6 +1034,7 @@ export default function Mascot({
         loadingRef.current
         || isHovering
         || dragMotionActive
+        || pokeAnimating
         || blinkStart >= 0
         || expressionAnimating
         || gazeAnimating
@@ -857,11 +1058,19 @@ export default function Mascot({
       if (!motionEnabled) {
         dragForce.set(0, 0);
         dragForceVelocity.set(0, 0);
+        inertialForce.set(0, 0);
+        resetSpring(pokeSquashSpring, 0);
+        resetSpring(pokeTiltSpring, 0);
+        pokeAnimating = false;
         // 减弱动态中途开启时，正在进行的蹦跳/摇头要立即收掉，否则位移和旋转会卡住不回正
         reactionKind = null;
       } else {
-        const targetX = reportedDragForce?.active ? reportedDragForce.x : 0;
-        const targetY = reportedDragForce?.active ? reportedDragForce.y : 0;
+        const pokeSquashRest = stepSpring(pokeSquashSpring, 0, POKE_SPRING, deltaSeconds);
+        const pokeTiltRest = stepSpring(pokeTiltSpring, 0, POKE_SPRING, deltaSeconds);
+        pokeAnimating = !(pokeSquashRest && pokeTiltRest);
+
+        const targetX = (reportedDragForce?.active ? reportedDragForce.x : 0) + inertialForce.x;
+        const targetY = (reportedDragForce?.active ? reportedDragForce.y : 0) + inertialForce.y;
         dragForceVelocity.x += (
           (targetX - dragForce.x) * FUR_DRAG_SPRING
           - dragForceVelocity.x * FUR_DRAG_DAMPING
@@ -874,6 +1083,7 @@ export default function Mascot({
         dragForce.y += dragForceVelocity.y * deltaSeconds;
 
         if (!reportedDragForce?.active
+          && inertialForce.lengthSq() <= FUR_DRAG_REST_THRESHOLD * FUR_DRAG_REST_THRESHOLD
           && dragForce.lengthSq() <= FUR_DRAG_REST_THRESHOLD * FUR_DRAG_REST_THRESHOLD
           && dragForceVelocity.lengthSq()
             <= FUR_DRAG_REST_THRESHOLD * FUR_DRAG_REST_THRESHOLD) {
@@ -882,6 +1092,8 @@ export default function Mascot({
         }
       }
       furUniforms.uDragForce.value.copy(dragForce);
+      furUniforms.uTime.value = t;
+      furUniforms.uMotionScale.value = motionEnabled ? 1 : 0;
 
       if (visualStatus !== previousVisualStatus) {
         wanderLookTarget.set(0, 0);
@@ -901,9 +1113,10 @@ export default function Mascot({
 
       // 思考态与待机态都会在光标静止后自主张望，待机态等得更久、看得更远、节奏更慢。
       const isThinking = visualStatus === 'thinking';
-      // 睡眠 / 打盹 / 放松期间角色不关注外界：视线回正，既不跟随鼠标也不自主张望
+      // 睡眠 / 打盹 / 放松期间角色不关注外界：视线回正，既不跟随鼠标也不自主张望；
+      // 反应类片段仍可跟随活跃光标，但暂停随机张望，避免斜着眼朝墙角生气或惊讶。
       const gazeLocked = isGazeLocked(clipState);
-      const canWander = motionEnabled && (visualStatus === 'idle' || isThinking) && !gazeLocked;
+      const canWander = motionEnabled && (visualStatus === 'idle' || isThinking) && clipState.clipId === null;
       const wanderDelay = isThinking ? THINKING_POINTER_PRIORITY_MS : IDLE_GAZE_DELAY_MS;
       const wanderActive = canWander && now - lastPointerMoveAt >= wanderDelay;
       if (wanderActive && !wanderEngaged) nextWanderAt = t; // 刚接管视线就换个新落点
@@ -938,10 +1151,12 @@ export default function Mascot({
         sphereMat.clearcoatRoughness = palette.clearcoatRoughness;
         sphereMat.needsUpdate = true;
         furUniforms.uFurColor.value.setHex(palette.body);
+        furUniforms.uRimStrength.value = palette.furRimStrength;
         eyeColor.setHex(palette.eyes); // 两只眼共用这一个 Color 实例
-        shadowMat.color.setHex(palette.shadow);
+        blushUniforms.uColor.value.setHex(palette.blush);
+        shadowUniforms.uColor.value.setHex(palette.shadow);
         // 每帧会在主题基准上叠加离地高度带来的阴影淡化。
-        shadowMat.opacity = palette.shadowOpacity;
+        shadowUniforms.uOpacity.value = palette.shadowOpacity;
         rimLight.intensity = palette.rimLightIntensity;
       }
 
@@ -1031,57 +1246,97 @@ export default function Mascot({
       }
       for (let index = 0; index < eyes.length; index += 1) {
         const eye = eyes[index];
+        const sign = index === 0 ? -1 : 1;
         readEyeExpression(expressionCurrent, index, scratchEye);
         const eyeBlink = blinkEye < 0 || blinkEye === index ? blink : 1;
         scratchEye.open *= eyeBlink * (motionEnabled ? performancePose.eyeOpen : 1);
         applyEyeShape(eyeUniformsList[index], scratchEye);
+        const eyeX = sign * EYE_BASE_X + scratchEye.offsetX;
+        eye.position.set(
+          eyeX,
+          EYE_BASE_Y + scratchEye.offsetY,
+          Math.sqrt(Math.max(SPHERE_RADIUS * SPHERE_RADIUS - eyeX * eyeX, 0.25)) + EYE_SURFACE_LIFT,
+        );
+        eye.rotation.y = Math.asin(MathUtils.clamp(eyeX / SPHERE_RADIUS, -0.5, 0.5)) * 0.92;
         eye.rotation.z = scratchEye.rotationZ;
-        eye.position.y = EYE_BASE_Y + scratchEye.offsetY;
       }
       readBodyPose(expressionCurrent, scratchBody);
 
-      // 写入身体姿态：表情自带的侧倾与起伏，叠在待机歪头、呼吸和状态反应之上
-      head.rotation.z = motionEnabled ? headSprings.roll.value + scratchBody.tilt + performanceSprings.tilt.value : 0;
+      const pokeTilt = motionEnabled ? MathUtils.clamp(pokeTiltSpring.value, -0.18, 0.18) : 0;
+      const pokeSquashOffset = motionEnabled ? MathUtils.clamp(pokeSquashSpring.value, -0.18, 0.14) : 0;
+      const pokeAnchorLift = Math.min(pokeSquashOffset, 0) * 0.55;
+
+      // 写入身体姿态：表情自带的侧倾与起伏，叠在待机歪头、呼吸、轻抚抬升和状态反应之上
+      head.rotation.z = motionEnabled
+        ? headSprings.roll.value + scratchBody.tilt + performanceSprings.tilt.value + pokeTilt
+        : 0;
       head.rotation.x = headSprings.pitch.value + performanceSprings.pitch.value;
       head.position.x = performanceSprings.x.value;
       head.position.y = motionEnabled
-        ? performanceSprings.lift.value + (reactionPose?.lift ?? 0) + scratchBody.lift
+        ? performanceSprings.lift.value + (reactionPose?.lift ?? 0) + scratchBody.lift + hoverLift + pokeAnchorLift
         : 0;
 
-      // 状态色只进入低强度自发光和侧缘光，悬浮反馈仍保持更高优先级。
+      // 状态色与反应片段色只进入低强度自发光和侧缘光，悬浮反馈仍保持更高优先级。
       const activePalette = MASCOT_PALETTE[appliedTheme];
       const wantLoad = loadingRef.current;
       const hasStatusColor = visualStatus !== 'idle';
-      const statusColor = visualStatus === 'idle'
-        ? activePalette.emissive
-        : STATUS_COLORS[visualStatus];
-      targetEmissiveColor.setHex(statusColor);
-      targetRimColor.setHex(hasStatusColor ? statusColor : DEFAULT_RIM_COLOR);
-      sphereMat.emissive.lerp(targetEmissiveColor, 0.14);
-      rimLight.color.lerp(targetRimColor, 0.14);
+      const clipAccent = !hasStatusColor && clipState.clipId ? CLIP_ACCENTS[clipState.clipId] : undefined;
+      const accentHex = hasStatusColor
+        ? STATUS_COLORS[visualStatus]
+        : clipAccent ? clipAccent.color : activePalette.emissive;
+      const rimHex = hasStatusColor
+        ? STATUS_COLORS[visualStatus]
+        : clipAccent ? clipAccent.color : DEFAULT_RIM_COLOR;
+      targetEmissiveColor.setHex(accentHex);
+      targetRimColor.setHex(rimHex);
+      const colorStep = motionEnabled ? 1 - Math.exp(-COLOR_APPROACH_RATE * deltaSeconds) : 1;
+      sphereMat.emissive.lerp(targetEmissiveColor, colorStep);
+      rimLight.color.lerp(targetRimColor, colorStep);
+      furUniforms.uRimColor.value.copy(rimLight.color);
       const targetEmissive = isHovering
         ? activePalette.hoverEmissiveIntensity
-        : hasStatusColor ? activePalette.statusEmissiveIntensity : 0;
-      sphereMat.emissiveIntensity = MathUtils.lerp(
-        sphereMat.emissiveIntensity,
-        targetEmissive,
-        0.1,
-      );
+        : hasStatusColor
+          ? activePalette.statusEmissiveIntensity
+          : clipAccent ? activePalette.statusEmissiveIntensity * clipAccent.emissiveScale : 0;
+      sphereMat.emissiveIntensity = motionEnabled
+        ? exponentialApproach(sphereMat.emissiveIntensity, targetEmissive, LIGHT_APPROACH_RATE, deltaSeconds)
+        : targetEmissive;
       furUniforms.uGlowColor.value.copy(sphereMat.emissive);
       furUniforms.uGlow.value = sphereMat.emissiveIntensity;
-      rimLight.intensity = MathUtils.lerp(
-        rimLight.intensity,
-        activePalette.rimLightIntensity + (hasStatusColor ? activePalette.statusRimBoost : 0),
-        0.1,
+      const rimBoost = hasStatusColor
+        ? activePalette.statusRimBoost
+        : clipAccent ? clipAccent.rimBoost : 0;
+      const targetFurRim = Math.max(
+        activePalette.furRimStrength + rimBoost * 0.5 + (isHovering ? 0.1 : 0),
+        0.08,
       );
-      keyLight.intensity = MathUtils.lerp(
-        keyLight.intensity,
-        isHovering ? activePalette.hoverKeyLightIntensity : 1.4,
-        0.1,
-      );
+      furUniforms.uRimStrength.value = motionEnabled
+        ? exponentialApproach(furUniforms.uRimStrength.value, targetFurRim, LIGHT_APPROACH_RATE, deltaSeconds)
+        : targetFurRim;
+      const targetBlush = visualStatus === 'success' || clipState.clipId === 'excited'
+        ? 0.46
+        : clipState.clipId === 'remind' || clipState.clipId === 'wake'
+          ? 0.28
+          : isHovering && visualStatus !== 'error' && clipState.clipId !== 'angry'
+            ? 0.24
+            : 0;
+      blushUniforms.uOpacity.value = motionEnabled
+        ? exponentialApproach(blushUniforms.uOpacity.value, targetBlush, BLUSH_APPROACH_RATE, deltaSeconds)
+        : targetBlush;
+      const targetRimIntensity = Math.max(activePalette.rimLightIntensity + rimBoost, 0.12);
+      rimLight.intensity = motionEnabled
+        ? exponentialApproach(rimLight.intensity, targetRimIntensity, LIGHT_APPROACH_RATE, deltaSeconds)
+        : targetRimIntensity;
+      const targetKeyIntensity = isHovering ? activePalette.hoverKeyLightIntensity : 1.4;
+      keyLight.intensity = motionEnabled
+        ? exponentialApproach(keyLight.intensity, targetKeyIntensity, LIGHT_APPROACH_RATE, deltaSeconds)
+        : targetKeyIntensity;
       hoverScale = motionEnabled
-        ? exponentialApproach(hoverScale, isHovering ? 1.015 : 1, FOLLOW_RATE, deltaSeconds)
+        ? exponentialApproach(hoverScale, isHovering ? 1.04 : 1, FOLLOW_RATE, deltaSeconds)
         : 1;
+      hoverLift = motionEnabled
+        ? exponentialApproach(hoverLift, isHovering ? 0.032 : 0, FOLLOW_RATE, deltaSeconds)
+        : 0;
 
       /* ── LOADING 形态：彩带环绕，球体与绒毛保持原样 ── */
       if (wantLoad && !orbitRibbons && !creatingRibbons) {
@@ -1113,15 +1368,35 @@ export default function Mascot({
 
       // 头部：跟随偏航 + 摇头。生成时球体不再自转，让彩带成为唯一的运动焦点
       head.rotation.y = headSprings.yaw.value + performanceSprings.yaw.value + (reactionPose?.yaw ?? 0);
-      // 三层挤压叠乘：呼吸、状态反应（蹦跳落地）、表情自带的胖瘦
+      // 把自身位移动量与摇头角速度耦合进绒毛惯性受力，留出微小死区以免待机呼吸拉高空闲帧率
+      if (motionEnabled && deltaSeconds > 0.001) {
+        const invDt = 1 / deltaSeconds;
+        const deadzone = (v: number, threshold: number) => (
+          Math.abs(v) <= threshold ? 0 : v - Math.sign(v) * threshold
+        );
+        const velX = deadzone(MathUtils.clamp((head.position.x - prevHeadX) * invDt, -3.5, 3.5), 0.12);
+        const velY = deadzone(MathUtils.clamp((head.position.y - prevHeadY) * invDt, -3.5, 3.5), 0.12);
+        const velYaw = deadzone(MathUtils.clamp((head.rotation.y - prevHeadYaw) * invDt, -4.5, 4.5), 0.18);
+        inertialForce.set(
+          MathUtils.clamp(velX * 0.45 + velYaw * 0.36, -0.9, 0.9),
+          MathUtils.clamp(velY * 0.52, -0.9, 0.9),
+        );
+      } else {
+        inertialForce.set(0, 0);
+      }
+      prevHeadX = head.position.x;
+      prevHeadY = head.position.y;
+      prevHeadYaw = head.rotation.y;
+
+      // 四层挤压叠乘：呼吸、状态反应（蹦跳落地）、表情自带的胖瘦、戳一戳果冻弹跳
       const squashY = motionEnabled
-        ? performanceSprings.squashY.value * (reactionPose?.squashY ?? 1) * scratchBody.squashY
+        ? performanceSprings.squashY.value * (reactionPose?.squashY ?? 1) * scratchBody.squashY * (1 + pokeSquashOffset)
         : 1;
       const squashWidth = getSquashWidth(squashY);
       head.scale.set(hoverScale * squashWidth, hoverScale * squashY, hoverScale * squashWidth);
       const shadowLift = Math.max(head.position.y, 0);
-      groundShadow.scale.setScalar(1 - Math.min(shadowLift * 0.5, 0.18));
-      shadowMat.opacity = activePalette.shadowOpacity * (1 - Math.min(shadowLift * 1.4, 0.45));
+      groundShadow.scale.setScalar(1 - Math.min(shadowLift * 0.55, 0.22));
+      shadowUniforms.uOpacity.value = activePalette.shadowOpacity * (1 - Math.min(shadowLift * 1.4, 0.48));
 
       // 彩带绕到球体背面的部分由深度测试自动遮挡，不需要像 2D 那样手动分前后段
       if (orbitRibbons) {
@@ -1133,6 +1408,7 @@ export default function Mascot({
       }
 
       renderer.render(scene, camera);
+      if (!motionEnabled) staticDirty = false;
     };
     raf = requestAnimationFrame(render);
 
@@ -1142,7 +1418,9 @@ export default function Mascot({
       const h = container.clientHeight || 1;
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
+      applyFurShellDensity(w, h);
       renderer.setSize(w, h);
+      markStaticDirty();
     });
     resizeObserver.observe(container);
 
@@ -1153,6 +1431,7 @@ export default function Mascot({
       window.removeEventListener('pointermove', handlePointerMove);
       document.removeEventListener('pointerleave', handleWindowLeave);
       window.removeEventListener('blur', handleWindowLeave);
+      renderer.domElement.removeEventListener('click', handleCanvasClick);
       sphere.geometry.dispose();
       sphereMat.dispose();
       furGeometry.dispose();
@@ -1161,10 +1440,14 @@ export default function Mascot({
       furNoise.dispose();
       shadowGeo.dispose();
       shadowMat.dispose();
+      blushGeo.dispose();
+      blushMat.dispose();
       eyeGeo.dispose();
       for (const material of eyeMaterials) material.dispose();
       // 场景销毁后不能再接受播放请求，否则会写进已经失效的状态
       api.playClip = () => false;
+      api.clearClip = () => {};
+      api.poke = () => {};
       api.setDirectorHat = () => {};
       if (directorHat) gsap.killTweensOf([directorHat.position, directorHat.rotation]);
       const hatMaterials = new Set(hatMeshes.flatMap((mesh) => Array.isArray(mesh.material) ? mesh.material : [mesh.material]));

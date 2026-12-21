@@ -35,11 +35,14 @@ commands.allow = [
   "collect_blender_job_result",
   "agent_source_link",
   "agent_package_import_archive",
-  "agent_source_probe",
   "agent_source_remove",
   "agent_source_read_text",
   "pack_project_archive",
   "unpack_project_archive",
+  "novelwriter_sync_publish_bindings",
+  "novelwriter_sync_list",
+  "novelwriter_sync_unpack",
+  "novelwriter_sync_respond",
   "read_skill_archive",
   "save_skill_files",
   "register_skill_folder",
@@ -48,6 +51,7 @@ commands.allow = [
   "remove_skill_source_files",
   "prepare_project_thumbnail",
   "write_project_thumbnail",
+  "prepare_project_agent_workspace",
   "copy_file_streamed",
   "copy_asset_folder",
   "copy_asset_file_to_folder",
@@ -62,7 +66,6 @@ commands.allow = [
   "copy_files_to_clipboard",
   "read_canvas_clipboard",
   "read_asset_folder_clipboard",
-  "dreamina_login",
   "dreamina_login_start",
   "dreamina_login_runtime",
   "dreamina_logout",
@@ -119,7 +122,6 @@ commands.allow = [
   "export_sprite_frames",
   "preview_sprite_sheet",
   "download_onnx_model",
-  "get_onnx_gpu_status",
   "mcp_bridge_start",
   "mcp_bridge_stop",
   "mcp_bridge_status",
@@ -176,3 +178,8 @@ commands.allow = [
 identifier = "allow-main-webview-recovery"
 description = "Allows the main window to consume its one-shot WebContent recovery status."
 commands.allow = ["consume_webview_recovery"]
+
+[[permission]]
+identifier = "allow-native-video-depth"
+description = "Allows the main window to run local video depth inference."
+commands.allow = ["onnx_video_depth"]

@@ -4,9 +4,16 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Edge, Node } from '@xyflow/react';
 import { createCanvasNoteData, type BaseNodeData, type NodeType } from '../../src/types';
+import { DEFAULT_COMFY_H3_MEMORY_SETTINGS } from '../../src/types/comfyLaunch';
 
 const fileMocks = vi.hoisted(() => ({
   copyFileToProjectData: vi.fn(),
+  saveDataUrlToProjectData: vi.fn(),
+  saveBinaryToProjectData: vi.fn(),
+  readBinaryFile: vi.fn(),
+  readFileToDataUrl: vi.fn(async () => null),
+  fileUriToPath: vi.fn((uri: string) => uri.slice(7)),
+  buildNodeFileName: vi.fn(() => 'clipboard.mp4'),
   moveToUndoTrash: vi.fn(async () => undefined),
 }));
 
@@ -30,6 +37,8 @@ vi.mock('../../src/services/pollManager', () => ({
 
 import { useAppStore } from '../../src/store/useAppStore';
 import { createNodeDuplicateDrag } from '../../src/store/store.nodes';
+import * as core from '../../src/services/fs/core';
+import { canReuseProjectFile, type ProjectFileStaging } from '../../src/services/fs/projectFileStaging';
 
 function node(id: string): Node<BaseNodeData> {
   return {
@@ -90,6 +99,7 @@ beforeEach(() => {
   useAppStore.setState(useAppStore.getInitialState(), true);
   useAppStore.setState({ projectLoadStatus: 'ready', projects: ['a', 'b', 'project-a', 'project-b']
     .map((id) => ({ id, name: id, createdAt: 1, updatedAt: 1 })) });
+  fileMocks.saveDataUrlToProjectData.mockReset();
   fileMocks.copyFileToProjectData.mockReset();
   fileMocks.copyFileToProjectData.mockImplementation(async (_source: string, projectId: string) => ({
     filePath: `/data/${projectId}/copied.png`,
@@ -99,6 +109,217 @@ beforeEach(() => {
 });
 
 describe('canvas clipboard', () => {
+  it.each(['ai-image', 'ai-video', 'ai-audio', 'ai-text', 'ai-markdown'] as const)(
+    '原生作品跨画布粘贴 %s 复用原件与归属，不跨画布接回未复制的旧边', async (type) => {
+      const owner = vi.spyOn(core, 'getNativeProjectOwner').mockReturnValue('owner');
+      const name = (process.env.IMP_NONCE || 'original') + '-' + type;
+      const storageRootRef = 'r2-22222222-2222-4222-8222-222222222222';
+      const path = '/project/roots/' + storageRootRef + '/' + name;
+      const source = node('source');
+      source.type = type;
+      source.data = { label: name, type, filePath: path, fileName: name, assetId: 'existing', relativePath: name, storageRootRef };
+      fileMocks.copyFileToProjectData.mockResolvedValue({ filePath: path, assetUrl: 'asset://' + path, fileName: name, reused: true });
+      try {
+        useAppStore.setState({ currentProjectId: 'a', nodes: [source], selectedNodeIds: ['source'], edges: [] });
+        useAppStore.getState().copySelectedNodes();
+        useAppStore.setState({ currentProjectId: 'b', nodes: [], selectedNodeIds: [] });
+        await useAppStore.getState().pasteNodes({ x: 30, y: 30 });
+        expect(fileMocks.copyFileToProjectData).toHaveBeenCalledWith(path, 'b',
+          expect.objectContaining({ reuseExistingProjectFile: true, deduplicateByContent: true }));
+        const [pasted] = useAppStore.getState().nodes;
+        expect(pasted.data).toMatchObject({ filePath: path, assetId: 'existing', relativePath: name, storageRootRef });
+        expect(useAppStore.getState().edges).toHaveLength(0);
+        if (process.env.IMP_NONCE) process.stdout.write(`pasted ${pasted.data.fileName}\n`);
+        if (type === 'ai-markdown') {
+          const id = await useAppStore.getState().duplicateNode(pasted.id);
+          expect(useAppStore.getState().nodes.find((n) => n.id === id)?.data).toMatchObject({
+            filePath: path, assetId: 'existing', relativePath: name,
+          });
+        }
+      } finally { owner.mockRestore(); }
+    },
+  );
+
+  it('原生外部剪贴板复用的文件在切换画布后也不会被回收', async () => {
+    const owner = vi.spyOn(core, 'getNativeProjectOwner').mockReturnValue('owner');
+    vi.stubGlobal('FileReader', class {
+      result = 'data:video/mp4;base64,YQ==';
+      onload?: () => void;
+      readAsDataURL() { this.onload?.(); }
+    });
+    vi.stubGlobal('navigator', { clipboard: { read: async () => [{
+      types: ['video/mp4'], getType: async () => new Blob(['a'], { type: 'video/mp4' }),
+    }] } });
+    try {
+      useAppStore.setState({ currentProjectId: 'a', projectWorkspaceView: 'canvas', nodes: [] });
+      fileMocks.moveToUndoTrash.mockClear();
+      fileMocks.saveDataUrlToProjectData.mockImplementation(async () => {
+        useAppStore.setState({ currentProjectId: 'b', nodes: [] });
+        return { assetUrl: 'asset:///data/a/clip.mp4', filePath: '/data/a/clip.mp4', reused: true };
+      });
+      await useAppStore.getState().pasteExternalContent({ x: 20, y: 30 });
+      expect(fileMocks.saveDataUrlToProjectData).toHaveBeenCalledWith(expect.any(String), 'a', 'clipboard.mp4',
+        expect.objectContaining({ deduplicateByContent: true, reuseExistingProjectFile: true, staging: expect.anything() }));
+      expect(fileMocks.moveToUndoTrash).not.toHaveBeenCalled();
+      expect(useAppStore.getState().nodes).toHaveLength(0);
+    } finally { owner.mockRestore(); vi.unstubAllGlobals(); }
+  });
+
+  it('同批多文件共享一次暂存，节点发布后才释放本次新建的文件', async () => {
+    const owner = vi.spyOn(core, 'getNativeProjectOwner').mockReturnValue('owner');
+    const path = '/data/target/new.png';
+    const stages: ProjectFileStaging[] = [];
+    fileMocks.copyFileToProjectData.mockImplementation(async (_source, _id, options) => {
+      if (options.staging) {
+        stages.push(options.staging);
+        if (stages.length === 1) await options.staging.write(path, async () => undefined);
+        expect(canReuseProjectFile(path)).toBe(false);
+        expect(canReuseProjectFile(path, options.staging)).toBe(true);
+      }
+      return { filePath: path, assetUrl: 'asset://' + path, fileName: 'new.png', reused: stages.length > 1 };
+    });
+    try {
+      useAppStore.setState({ currentProjectId: 'a', nodes: [mediaNode('one', 'a'), mediaNode('two', 'a')], selectedNodeIds: ['one', 'two'] });
+      useAppStore.getState().copySelectedNodes();
+      useAppStore.setState({ currentProjectId: 'b', nodes: [] });
+      await useAppStore.getState().pasteNodes({ x: 0, y: 0 });
+      expect(stages).toHaveLength(2);
+      expect(stages[0]).toBe(stages[1]);
+      expect(canReuseProjectFile(path)).toBe(true);
+      expect(useAppStore.getState().nodes.map((n) => n.data.filePath)).toEqual([path, path]);
+    } finally { owner.mockRestore(); }
+  });
+
+  it.each(['txt', 'md'])('原生剪贴板 %s 文件按原始字节查重并复用，保留 BOM 和换行', async (ext) => {
+    const owner = vi.spyOn(core, 'getNativeProjectOwner').mockReturnValue('owner');
+    const output = (process.env.IMP_NONCE ?? '正文') + '\r\n第二行';
+    const bytes = new TextEncoder().encode('\uFEFF' + output);
+    const file = new File([bytes], '原文.' + ext);
+    const filePath = '/data/a/已有.' + ext;
+    try {
+      useAppStore.setState({ currentProjectId: 'a', projectWorkspaceView: 'canvas', nodes: [] });
+      fileMocks.saveBinaryToProjectData.mockResolvedValueOnce({ filePath, reused: true });
+      fileMocks.readBinaryFile.mockResolvedValueOnce(bytes);
+      await useAppStore.getState().pasteExternalFromDataTransfer({ files: [file], items: [], types: [] }, { x: 0, y: 0 });
+      expect(useAppStore.getState().nodes.map((n) => n.data)).toEqual([expect.objectContaining({
+        output, type: ext === 'md' ? 'ai-markdown' : 'ai-text', fileName: '已有.' + ext, filePath,
+      })]);
+      expect(fileMocks.saveBinaryToProjectData).toHaveBeenCalledWith(bytes, 'a', file.name,
+        expect.objectContaining({ deduplicateByContent: true, staging: expect.anything() }));
+    } finally { owner.mockRestore(); }
+  });
+
+  it('原生粘贴文件 URI 直接复用受管子根内的文档和图片', async () => {
+    const owner = vi.spyOn(core, 'getNativeProjectOwner').mockReturnValue('owner');
+    const root = '/data/a/roots/r2-22222222-2222-4222-8222-222222222222/';
+    const files = [root + '原文.md', root + '原图.png'];
+    vi.stubGlobal('Image', class {
+      onerror?: () => void;
+      set src(_src: string) { this.onerror?.(); }
+    });
+    vi.stubGlobal('navigator', { clipboard: { read: async () => [{
+      types: ['text/uri-list'], getType: async () => new Blob([files.map((file) => 'file://' + file).join('\r\n')]),
+    }] } });
+    try {
+      useAppStore.setState({ currentProjectId: 'a', projectWorkspaceView: 'canvas', nodes: [] });
+      fileMocks.copyFileToProjectData.mockImplementation(async (filePath) => ({
+        filePath, assetUrl: 'asset://' + filePath, fileName: filePath.split('/').at(-1), reused: true,
+      }));
+      fileMocks.readBinaryFile.mockResolvedValue(new TextEncoder().encode('正文'));
+      await useAppStore.getState().pasteExternalContent({ x: 0, y: 0 });
+      expect(useAppStore.getState().nodes.map((n) => n.data.filePath)).toEqual(files);
+      expect(fileMocks.saveDataUrlToProjectData).not.toHaveBeenCalled();
+    } finally { owner.mockRestore(); vi.unstubAllGlobals(); }
+  });
+
+  it('原生粘贴多个宿主路径时逐个传输，不把所有音视频绑定到第一项', async () => {
+    const owner = vi.spyOn(core, 'getNativeProjectOwner').mockReturnValue('owner');
+    const files = [{ name: 'first.mp3', path: '/data/a/first.mp3' }, { name: 'last.mp4', path: '/data/a/last.mp4' }];
+    try {
+      useAppStore.setState({ currentProjectId: 'a', projectWorkspaceView: 'canvas', nodes: [] });
+      fileMocks.copyFileToProjectData.mockImplementation(async (filePath) => ({
+        filePath, assetUrl: 'asset://' + filePath, fileName: filePath.split('/').at(-1), reused: true,
+      }));
+      const dt = { files, items: files.map(() => ({ kind: 'file' })), types: [],
+        getAsFileSystemHandle: async () => ({}) };
+      await useAppStore.getState().pasteExternalFromDataTransfer(dt, { x: 0, y: 0 });
+      await vi.waitFor(() => expect(useAppStore.getState().nodes.map((n) => n.data.filePath))
+        .toEqual(files.map((file) => file.path)));
+      expect(fileMocks.copyFileToProjectData.mock.calls.map(([, , options]) => options.reuseExistingProjectFile))
+        .toEqual([true, true]);
+    } finally { owner.mockRestore(); }
+  });
+
+  it('取消本次粘贴只允许回收独占新文件，绝不回收目标作品内已复用的另一文件', async () => {
+    const owner = vi.spyOn(core, 'getNativeProjectOwner').mockReturnValue('owner');
+    const guard = vi.spyOn(await import('../../src/services/fs/nativeNodeTrash'), 'createNativeNodeTrashGuard')
+      .mockResolvedValue({ references: new Set(), chatImagePaths: new Map(), isCurrent: async () => true });
+    const path = '/data/a/just-created.png';
+    fileMocks.moveToUndoTrash.mockClear();
+    fileMocks.copyFileToProjectData.mockImplementationOnce(async (_source, _id, options) => {
+      await options.staging?.write(path, async () => undefined);
+      return { filePath: path, assetUrl: 'asset://' + path, fileName: 'just-created.png' };
+    }).mockImplementationOnce(async () => {
+      useAppStore.setState({ currentProjectId: 'b', nodes: [] });
+      return { filePath: '/data/a/existing.png', assetUrl: 'asset:///data/a/existing.png', fileName: 'existing.png', reused: true };
+    });
+    try {
+      useAppStore.setState({ currentProjectId: 'a', nodes: [mediaNode('one', 'a'), mediaNode('two', 'a')], selectedNodeIds: ['one', 'two'] });
+      useAppStore.getState().copySelectedNodes();
+      await useAppStore.getState().pasteNodes({ x: 0, y: 0 });
+      expect(fileMocks.moveToUndoTrash).toHaveBeenCalledExactlyOnceWith(path, 'a', expect.any(Function));
+      expect(canReuseProjectFile(path)).toBe(true);
+      expect(useAppStore.getState().nodes).toHaveLength(0);
+    } finally { owner.mockRestore(); guard.mockRestore(); }
+  });
+  it('系统剪贴板写盘期间切集，不把原分集路径或历史写入新分集', async () => {
+    const keep = node('episode-b-node');
+    useAppStore.setState({ currentProjectId: 'a', projectWorkspaceView: 'canvas', nodes: [] });
+    let beginWrite!: () => void;
+    let finishWrite!: (result: { assetUrl: string; filePath: string }) => void;
+    const writing = new Promise<void>((resolve) => { beginWrite = resolve; });
+    fileMocks.saveDataUrlToProjectData.mockImplementation(() => {
+      beginWrite();
+      return new Promise((resolve) => { finishWrite = resolve; });
+    });
+    vi.stubGlobal('FileReader', class {
+      result = 'data:video/mp4;base64,bG9jYWw=';
+      onload?: () => void;
+      readAsDataURL() { this.onload?.(); }
+    });
+    vi.stubGlobal('navigator', { clipboard: { read: async () => [{
+      types: ['video/mp4'], getType: async () => new Blob(['local video'], { type: 'video/mp4' }),
+    }] } });
+    try {
+      const pending = useAppStore.getState().pasteExternalContent({ x: 20, y: 30 });
+      await writing;
+      useAppStore.setState({ currentProjectId: 'b', nodes: [keep], history: [], historyIndex: -1 });
+      finishWrite({ assetUrl: 'asset:///data/a/clipboard.mp4', filePath: '/data/a/clipboard.mp4' });
+      await pending;
+      expect(useAppStore.getState().nodes).toEqual([keep]);
+      expect(useAppStore.getState().history).toEqual([]);
+      expect(fileMocks.saveDataUrlToProjectData).toHaveBeenCalledTimes(1);
+      expect(fileMocks.saveDataUrlToProjectData).toHaveBeenCalledWith(expect.any(String), 'a', 'clipboard.mp4',
+        expect.objectContaining({ deduplicateByContent: false, assertCurrent: expect.any(Function) }));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('系统剪贴板在原画布仍可批量插入源节点', async () => {
+    useAppStore.setState({ currentProjectId: 'a', projectWorkspaceView: 'canvas', nodes: [] });
+    vi.stubGlobal('navigator', { clipboard: { read: async () => [{
+      types: ['text/plain'], getType: async () => ({ text: async () => '原画布正文' }),
+    }] } });
+    try {
+      await useAppStore.getState().pasteExternalContent({ x: 20, y: 30 });
+      const [pasted] = useAppStore.getState().nodes;
+      expect(pasted?.data.output).toBe('原画布正文');
+      expect(pasted?.data.role).toBe('source');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
   it('外部粘贴解析期间切到剧本页，不向隐藏画布提交；切回后可正常粘贴', async () => {
     useAppStore.setState({ currentProjectId: 'a', projectWorkspaceView: 'canvas', nodes: [] });
     const transfer = { files: [], items: [], types: ['text/plain'], getData: () => '待粘贴的正文' };
@@ -191,6 +412,19 @@ describe('canvas clipboard', () => {
     expect(pastedEdges).toHaveLength(1);
   });
 
+  it.each(['a', 'b'])('旧剪贴板仅在同一项目中从现有上游恢复入边（目标：%s）', async (targetProject) => {
+    const target = node('target');
+    const incoming = { id: 'incoming', source: 'upstream', target: target.id };
+    useAppStore.setState({
+      currentProjectId: targetProject, nodes: [node('upstream'), target], edges: [incoming],
+      clipboard: { nodes: [target], groups: [], projectId: 'a' },
+    });
+    await useAppStore.getState().pasteNodes({ x: 0, y: 0 });
+    const { nodes, edges } = useAppStore.getState();
+    const pasted = nodes.find((item) => item.id !== 'upstream' && item.id !== target.id)!;
+    expect(edges.slice(1)).toEqual(targetProject === 'a' ? [expect.objectContaining({ source: 'upstream', target: pasted.id })] : []);
+  });
+
   it('copies director outputs but creates an independent runtime instance', () => {
     const source = directorNode('director-source', 'blender', 'error');
     useAppStore.setState({
@@ -220,6 +454,153 @@ describe('canvas clipboard', () => {
     expect(pasted?.data.error).toBeUndefined();
     expect(pasted?.data.directorCaptureUrls).not.toBe(source.data.directorCaptureUrls);
     expect(useAppStore.getState().directorDeskRuntimeRequest).toBeNull();
+  });
+});
+
+describe('创建副本', () => {
+  const generationStates: { name: string; task: Partial<BaseNodeData> }[] = [
+    { name: '正在生成', task: { status: 'loading', mediaTaskStage: 'querying', generationStartedAt: 100 } },
+    { name: '已生成', task: { status: 'success' } },
+    { name: '生成失败', task: { status: 'error' } },
+    { name: '查询已暂停', task: { status: 'idle', mediaTaskState: 'paused', videoTaskState: 'paused', generationStartedAt: 100 } },
+  ];
+
+  it.each(generationStates)('原视频$name时，副本保留生成配置并清空结果及任务状态', async ({ task }) => {
+    const configuration = {
+      prompt: '让 @{reference:首帧} 中的镜头缓慢推进',
+      provider: 'comfyui',
+      model: 'video-model',
+      workflowId: 'video-workflow',
+      workflowInputs: { '1/prompt': '镜头缓慢推进' },
+      seedanceDuration: 5,
+      comfyH3MemoryPreset: 'safe12',
+    } satisfies Partial<BaseNodeData>;
+    const source: Node<BaseNodeData> = {
+      ...node('generator'),
+      type: 'ai-video',
+      data: {
+        ...node('generator').data, type: 'ai-video',
+        ...configuration, ...task,
+        videoUrl: 'asset:///data/a/previous.mp4',
+        output: 'https://example.test/previous.mp4',
+        filePath: '/data/a/previous.mp4',
+        relativePath: 'previous.mp4',
+        storageRootRef: 'old-result-root',
+        outputHistory: [{ id: 'previous-result' }],
+        comfyH3MemoryApplied: {
+          workflowId: configuration.workflowId, preset: 'safe12',
+          settings: { ...DEFAULT_COMFY_H3_MEMORY_SETTINGS, preset: 'safe12' }, applied: ['attention'],
+        },
+        runninghubStage: '旧任务进度',
+        workflowApiStage: '旧工作流进度',
+        error: '旧任务提示',
+      },
+    };
+    const before = structuredClone(source);
+    useAppStore.setState({ currentProjectId: 'a', nodes: [source], selectedNodeIds: [source.id], showToast: vi.fn() });
+
+    await useAppStore.getState().duplicateSelectedNodes();
+
+    const { nodes } = useAppStore.getState();
+    expect(nodes).toHaveLength(2);
+    expect(nodes.find((item) => item.id === source.id)).toEqual(before);
+    const duplicate = nodes.find((item) => item.id !== source.id);
+    expect(duplicate?.data).toMatchObject({ ...configuration, status: 'idle' });
+    expect(duplicate?.data.workflowInputs).not.toBe(source.data.workflowInputs);
+    for (const field of ['output', 'videoUrl', 'filePath', 'relativePath', 'storageRootRef', 'outputHistory', 'generationStartedAt',
+      'mediaTaskState', 'mediaTaskStage', 'videoTaskState', 'comfyH3MemoryApplied', 'runninghubStage', 'workflowApiStage', 'error']) {
+      expect(duplicate?.data[field], field).toBeUndefined();
+    }
+    expect(fileMocks.copyFileToProjectData).not.toHaveBeenCalled();
+  });
+
+  it('图片副本保留下一次扩图使用的垫图，清空上一轮结果', async () => {
+    const source = mediaNode('generator', 'a');
+    const outpaintInput = { url: 'asset:///data/a/padding.png', assetId: 'padding',
+      relativePath: 'padding.png', width: 1440, height: 2560 };
+    source.data.outpaintInput = outpaintInput;
+    useAppStore.setState({ currentProjectId: 'a', nodes: [source], selectedNodeIds: [source.id], showToast: vi.fn() });
+
+    await useAppStore.getState().duplicateSelectedNodes();
+
+    const duplicate = useAppStore.getState().nodes.find((item) => item.id !== source.id);
+    expect(duplicate?.data).toMatchObject({ status: 'idle', outpaintInput });
+    expect(duplicate?.data.outpaintInput).not.toBe(outpaintInput);
+    expect(duplicate?.data.imageUrl).toBeUndefined();
+    expect(duplicate?.data.filePath).toBeUndefined();
+    expect(source.data.imageUrl).toBe('asset:///data/a/original.png');
+  });
+
+  it('复制组内生成节点的配置和源素材文件，并沿用组和连线映射', async () => {
+    const groupId = 'group';
+    const group = { ...node(groupId), type: 'group',
+      data: { label: '素材组', type: 'comment' as const, groupId } };
+    const generator = { ...node('generator'), parentId: groupId,
+      data: { ...node('generator').data, prompt: '描述参考图', output: '原结果' } };
+    const asset = mediaNode('asset', 'a');
+    asset.parentId = groupId;
+    asset.data.role = 'source';
+    const reference = node('reference');
+    const incoming: Edge = { id: 'incoming', source: reference.id, target: generator.id };
+    const internal: Edge = { id: 'internal', source: asset.id, target: generator.id };
+    const initialNodes = [group, asset, generator, reference];
+    useAppStore.setState({
+      currentProjectId: 'a', nodes: initialNodes, selectedNodeIds: [groupId], showToast: vi.fn(),
+      groups: [{ id: groupId, name: '素材组', nodeIds: [asset.id, generator.id], color: '#6366f1', createdAt: 1 }],
+      edges: [incoming, internal],
+    });
+
+    await useAppStore.getState().duplicateSelectedNodes();
+
+    const { nodes, groups, edges } = useAppStore.getState();
+    const duplicates = nodes.filter((item) => !initialNodes.some(({ id }) => id === item.id));
+    expect(duplicates).toHaveLength(3);
+    const groupCopy = duplicates.find((item) => item.type === 'group');
+    const assetCopy = duplicates.find((item) => item.data.label === 'asset');
+    const generatorCopy = duplicates.find((item) => item.data.label === 'generator');
+    expect(assetCopy).toMatchObject({ parentId: groupCopy?.id,
+      data: { role: 'source', status: 'success', filePath: '/data/a/copied.png', imageUrl: 'asset:///data/a/copied.png' } });
+    expect(generatorCopy).toMatchObject({ parentId: groupCopy?.id, data: { status: 'idle', prompt: '描述参考图' } });
+    expect(generatorCopy?.data.output).toBeUndefined();
+    expect(groups.find((item) => item.id === groupCopy?.id)?.nodeIds).toEqual([assetCopy?.id, generatorCopy?.id]);
+    expect(edges).toEqual(expect.arrayContaining([incoming, internal,
+      expect.objectContaining({ source: reference.id, target: generatorCopy?.id }),
+      expect.objectContaining({ source: assetCopy?.id, target: generatorCopy?.id })]));
+  });
+
+  it('普通复制粘贴仍复制已生成的图片文件', async () => {
+    const source = mediaNode('generator', 'a');
+    useAppStore.setState({ currentProjectId: 'a', nodes: [source], selectedNodeIds: [source.id], showToast: vi.fn() });
+
+    expect(useAppStore.getState().copySelectedNodes()).toBe(true);
+    await useAppStore.getState().pasteNodes({ x: 30, y: 30 });
+
+    const pasted = useAppStore.getState().nodes.find((item) => item.id !== source.id);
+    expect(pasted?.data).toMatchObject({
+      status: 'success', filePath: '/data/a/copied.png', imageUrl: 'asset:///data/a/copied.png',
+    });
+  });
+
+  it('只复制组内一个节点时同步原组成员，撤销和重做一起还原', async () => {
+    const group = { ...node('group'), type: 'group', data: { ...node('group').data, groupId: 'group' } };
+    const child = { ...node('child'), parentId: group.id };
+    useAppStore.setState({
+      currentProjectId: 'a', nodes: [group, child], selectedNodeIds: [child.id],
+      groups: [{ id: group.id, name: '分组', nodeIds: [child.id], color: '#6366f1', createdAt: 1 }],
+    });
+
+    await useAppStore.getState().duplicateSelectedNodes();
+
+    const duplicate = useAppStore.getState().nodes.find((item) => item.id !== group.id && item.id !== child.id)!;
+    expect(duplicate.parentId).toBe(group.id);
+    expect(useAppStore.getState().groups[0].nodeIds).toEqual([child.id, duplicate.id]);
+    expect(await useAppStore.getState().undo()).toBe(true);
+    expect(useAppStore.getState().groups[0].nodeIds).toEqual([child.id]);
+    expect(await useAppStore.getState().redo()).toBe(true);
+    expect(useAppStore.getState().groups[0].nodeIds).toEqual([child.id, duplicate.id]);
+    useAppStore.getState().deleteNode(child.id);
+    await vi.waitFor(() => expect(useAppStore.getState().nodes.map(({ id }) => id)).toEqual([group.id, duplicate.id]));
+    expect(useAppStore.getState().groups[0].nodeIds).toEqual([duplicate.id]);
   });
 });
 
@@ -496,6 +877,63 @@ describe('modifier-drag duplication', () => {
 });
 
 describe('cross-project paste (跨项目粘贴)', () => {
+  it('重建复制时的内部连线，忽略目标项目同 ID 的连线与源项目外部节点', async () => {
+    const from = node('from'), to = node('to'), outside = node('outside');
+    useAppStore.setState({
+      currentProjectId: 'a', nodes: [from, to, outside], selectedNodeIds: [from.id, to.id],
+      edges: [
+        { id: 'internal', source: from.id, target: to.id, sourceHandle: 'out', targetHandle: 'prompt' },
+        { id: 'external', source: outside.id, target: to.id },
+      ],
+    });
+    useAppStore.getState().copySelectedNodes();
+    const collision = { id: 'collision', source: to.id, target: from.id };
+    useAppStore.setState({ currentProjectId: 'b', nodes: [from, to, outside], edges: [collision] });
+
+    await useAppStore.getState().pasteNodes({ x: 0, y: 0 });
+
+    const { nodes, edges } = useAppStore.getState();
+    expect(nodes).toHaveLength(5);
+    const [newFrom, newTo] = nodes.slice(3);
+    expect(edges).toEqual([collision, expect.objectContaining({
+      source: newFrom.id, target: newTo.id, sourceHandle: 'out', targetHandle: 'prompt',
+    })]);
+    expect(edges[1].id).not.toBe('internal');
+  });
+
+  it.each([true, false])('分镜快照使用复制时显示的文件，同选源节点时复用新节点的文件（%s）', async (withSources) => {
+    const image = mediaNode('image', 'a');
+    const video: Node<BaseNodeData> = { ...node('video'), type: 'source-video', data: {
+      type: 'source-video', label: '成片', filePath: '/a/clip.mp4', videoUrl: 'asset://localhost/a/clip.mp4',
+      shotlistProductionSource: { nodeId: 'sheet', rowId: 'r', kind: 'video' },
+    } };
+    const sheet: Node<BaseNodeData> = { ...node('sheet'), type: 'ai-shotlist', data: {
+      type: 'ai-shotlist', label: '分镜', shotlistRows: [{ id: 'r', shotNo: '1',
+        frame: { kind: 'image', nodeId: 'image', filePath: '/a/stale.png' },
+        video: { kind: 'video', nodeId: 'video', assetId: 'old', relativePath: 'stale.mp4' } }],
+    } };
+    const nodes = [sheet, image, video];
+    fileMocks.copyFileToProjectData.mockImplementation(async (path: string) => {
+      const filePath = '/b/' + path.split('/').at(-1);
+      return { filePath, assetUrl: `asset://localhost${filePath}` };
+    });
+    useAppStore.setState({ currentProjectId: 'a', nodes, selectedNodeIds: withSources ? nodes.map((n) => n.id) : ['sheet'] });
+    useAppStore.getState().copySelectedNodes();
+    useAppStore.setState({ currentProjectId: 'b', nodes: [node('image')], edges: [] });
+    await useAppStore.getState().pasteNodes({ x: 0, y: 0 });
+    const inserted = useAppStore.getState().nodes;
+    const copied = inserted.find((n) => n.type === 'ai-shotlist')!;
+    const row = copied.data.shotlistRows![0];
+    expect(fileMocks.copyFileToProjectData).toHaveBeenCalledTimes(2);
+    expect(row.frame).toMatchObject({ filePath: '/b/original.png', url: 'asset://localhost/b/original.png' });
+    expect(row.video).toMatchObject({ filePath: '/b/clip.mp4', url: 'asset://localhost/b/clip.mp4' });
+    expect(row.frame?.nodeId).not.toBe('image');
+    expect(row.video?.assetId).toBeUndefined();
+    expect(row.video?.relativePath).toBeUndefined();
+    expect(inserted.find((n) => n.id === row.frame?.nodeId)?.data.filePath).toBe(withSources ? row.frame?.filePath : undefined);
+    expect(inserted.find((n) => n.id === row.video?.nodeId)?.data.shotlistProductionSource?.nodeId).toBe(withSources ? copied.id : undefined);
+    expect(sheet.data.shotlistRows![0].frame!.filePath).toBe('/a/stale.png');
+  });
   it('把媒体文件复制到目标项目，副本不再引用源项目', async () => {
     useAppStore.setState({
       currentProjectId: 'project-a',

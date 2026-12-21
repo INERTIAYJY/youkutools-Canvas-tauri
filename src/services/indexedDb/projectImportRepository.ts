@@ -1,16 +1,19 @@
 /** 整部剧导入提交：CAS、恢复点、写入代际、协作基线和可选历史同一事务。 */
 import type { ProjectSaveData } from '../storageService';
 import type { ProjectExchangeRevision, ProjectExchangeRevisionHeader, ProjectExchangeState } from '../../types/projectExchange';
-import { verifyProjectExchangeRevision, verifyProjectExchangeHeader, PROJECT_EXCHANGE_LIMITS } from '../projectExchangeFormat';
+import { verifyProjectExchangeRevision, verifyProjectExchangeHeader, PROJECT_EXCHANGE_LIMITS } from '../projectTransfer/projectExchangeFormat';
 import { configValuesEqual } from '../configPatch';
 import { parseProjectExchangeState } from './projectExchangeRepository';
-import { safeExchangePath, type ArchiveAssetDigest } from '../projectExchangeDomain';
+import { safeExchangePath, type ArchiveAssetDigest } from '../projectTransfer/projectExchangeDomain';
 import { toProjectSummaryRecord } from './projectSummary';
 import { openDB, STORE_PROJECTS, STORE_PROJECT_SUMMARIES, STORE_METADATA, STORE_PROJECT_EXCHANGE_STATES,
   STORE_PROJECT_EXCHANGE_SNAPSHOTS, STORE_CHAT_CONVERSATIONS, STORE_CHAT_MESSAGES, STORE_PROJECT_MEMORIES } from './schema';
 import { withLegacyProjectWrite } from './legacyProjectWriteGuard';
 import { sha256BytesHex } from '../mediaDataUrl';
 import { projectTransferWriteTransaction } from './projectTransferTransaction';
+import { PROJECT_ARCHIVE_ASSETS_DIRECTORY } from '../../utils/projectArchivePaths';
+
+const RECOVERY_PREFIX = 'project-import-recovery:';
 
 export interface ProjectImportHistoryRow { store: 'chatConversations' | 'chatMessages' | 'projectMemories'; value: { id: string; projectId: string; [key: string]: unknown } }
 export interface ProjectImportRecovery {
@@ -132,7 +135,7 @@ export async function commitProjectImport(input: ProjectImportCommit): Promise<v
           const currentState = stateRequest.result ? parseProjectExchangeState(stateRequest.result) : null;
           if (!configValuesEqual(currentState, expectedState)) throw new Error('协作基线已变化，请重新对比');
           if (input.expectedRecords.length) {
-            const recovery: ProjectImportRecovery = { id: `project-import-recovery:${input.operationId}`, ownerId, operationId: input.operationId,
+            const recovery: ProjectImportRecovery = { id: RECOVERY_PREFIX + input.operationId, ownerId, operationId: input.operationId,
               createdAt: Date.now(), records: input.recoveryRecords ?? input.expectedRecords, identities: input.recoveryIdentities, assets: input.recoveryAssets,
               state: expectedState, afterEpoch: epoch, label: input.label };
             metadata.put(recovery);
@@ -192,13 +195,50 @@ export async function commitProjectImport(input: ProjectImportCommit): Promise<v
     if (input.signal?.aborted) abort();
   });
 }
+export async function visitProjectImportRecoveries(visit: (recovery: ProjectImportRecovery) => void, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  const db = await openDB();
+  signal?.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_METADATA, 'readonly');
+    const range = IDBKeyRange.bound(RECOVERY_PREFIX, RECOVERY_PREFIX + '\uffff');
+    const request = tx.objectStore(STORE_METADATA).openCursor(range);
+    request.onsuccess = () => {
+      try {
+        signal?.throwIfAborted();
+        const cursor = request.result;
+        if (!cursor) return;
+        visit(cursor.value);
+        cursor.continue();
+      } catch (error) {
+        reject(error);
+        tx.abort();
+      }
+    };
+    tx.oncomplete = () => signal?.aborted ? reject(signal.reason) : resolve();
+    tx.onabort = tx.onerror = () => reject(tx.error ?? new Error('读取项目恢复点失败'));
+  });
+}
+
 export async function listProjectImportRecoveries(ownerId: string): Promise<ProjectImportRecovery[]> {
-  const db = await openDB(); return new Promise((resolve, reject) => {
-    const tx = db.transaction(STORE_METADATA, 'readonly'), rows: ProjectImportRecovery[] = [];
-    const request = tx.objectStore(STORE_METADATA).openCursor();
-    request.onsuccess = () => { const cursor = request.result; if (!cursor) return;
-      if (String(cursor.key).startsWith('project-import-recovery:') && cursor.value.ownerId === ownerId) rows.push(cursor.value); cursor.continue(); };
-    tx.oncomplete = () => resolve(rows.sort((a, b) => b.createdAt - a.createdAt)); tx.onabort = tx.onerror = () => reject(tx.error);
+  const rows: ProjectImportRecovery[] = [];
+  await visitProjectImportRecoveries((row) => {
+    if (row.ownerId === ownerId) rows.push(row);
+  });
+  return rows.sort((a, b) => b.createdAt - a.createdAt);
+}
+
+export async function getProjectImportRecovery(ownerId: string, recoveryId: string): Promise<ProjectImportRecovery | null> {
+  if (!recoveryId.startsWith(RECOVERY_PREFIX)) return null;
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_METADATA, 'readonly');
+    const request = tx.objectStore(STORE_METADATA).get(recoveryId);
+    tx.oncomplete = () => {
+      const row = request.result as ProjectImportRecovery | undefined;
+      resolve(row?.id === recoveryId && row.ownerId === ownerId ? row : null);
+    };
+    tx.onabort = tx.onerror = () => reject(tx.error ?? new Error('读取项目恢复点失败'));
   });
 }
 
@@ -219,7 +259,7 @@ export interface LegacyProjectImportPrepared {
   media: {
     mode: 'publish' | 'already-ready';
     targetFolder: string;
-    /** 源路径相对 journal.stagingFolder；目的路径相对 imports/原operation。 */
+    /** 源路径相对 journal.stagingFolder；目的路径相对本次发布目录，完整相对路径保存在 required。 */
     assets: Array<ArchiveAssetDigest & { destinationPath: string }>;
     /** 最终项目目录内全部保留文件及恢复点文件，恢复时不能只验证新增文件。 */
     required: ArchiveAssetDigest[];
@@ -279,7 +319,8 @@ function assertPreparedPortable(input: unknown, field = '', depth = 0, state = {
 
 /** 只冻结第一次分配的业务、历史和媒体材料；不保存回调/AbortSignal，不重新分配身份。 */
 export async function savePreparedProjectImportOperation(operationId: string,
-  input: { commit: ProjectImportCommit; media: LegacyProjectImportPrepared['media'] }): Promise<void> {
+  input: { commit: ProjectImportCommit; media: LegacyProjectImportPrepared['media'] },
+  staging?: { stagingProjectId: string; stagingFolder: string }): Promise<void> {
   const { assertCurrent: _assertCurrent, signal: _signal, expectedRecords, ...body } = input.commit;
   assertPreparedPortable(body); assertPreparedPortable(input.media);
   const commit = structuredClone(body), media = structuredClone(input.media);
@@ -305,7 +346,7 @@ export async function savePreparedProjectImportOperation(operationId: string,
   const matches = (path: string, asset: { bytes: number; sha256: string }) => {
     const value = required.get(path); return !!value && value.bytes === asset.bytes && value.sha256 === asset.sha256;
   };
-  if (media.assets.some((asset) => !matches(`imports/${operationId}/${asset.destinationPath}`, asset))
+  if (media.assets.some((asset) => !matches(`${PROJECT_ARCHIVE_ASSETS_DIRECTORY}/${operationId}/${asset.destinationPath}`, asset))
     || commit.recoveryAssets?.some((asset) => !matches(asset.path, asset))) throw new Error('原导入最终媒体清单不完整');
   if (commit.state) {
     const head = commit.revisions.find((revision) => revision.revisionId === commit.state!.headRevisionId);
@@ -319,6 +360,10 @@ export async function savePreparedProjectImportOperation(operationId: string,
   }
   const commitDigest = await preparedDigest({ commit, sourceRecordDigests });
   const prepared: LegacyProjectImportPrepared = { version: 1, commit, sourceRecordDigests, commitDigest, media };
+  if (staging) {
+    if (!sourceRecordDigests.length || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,159}$/.test(operationId) || !staging.stagingProjectId) throw new Error('更新操作身份无效');
+    safeExchangePath(staging.stagingFolder);
+  }
   const db = await openDB();
   await new Promise<void>((resolve, reject) => {
     const tx = projectTransferWriteTransaction(db, STORE_METADATA); let failure: unknown;
@@ -327,6 +372,15 @@ export async function savePreparedProjectImportOperation(operationId: string,
       request.onsuccess = () => {
         try {
           const operation = request.result as LegacyProjectImportOperation | undefined;
+          if (staging && !operation) {
+            const now = Date.now();
+            store.add({ id: `project-import-operation:${operationId}`, operationId, ownerId: commit.records[0].id,
+              ...staging, phase: 'prepared', sequence: 1, createdAt: now, updatedAt: now, prepared } satisfies LegacyProjectImportOperation);
+            return;
+          }
+          if (staging && (operation?.stagingProjectId !== staging.stagingProjectId || operation?.stagingFolder !== staging.stagingFolder)) {
+            throw new Error('原导入操作的暂存来源已变化');
+          }
           if (!operation || operation.ownerId !== commit.records[0].id) throw new Error('原导入操作不存在或目标已变化');
           if (operation.prepared) {
             if (!configValuesEqual(operation.prepared, prepared)) throw new Error('原导入操作已冻结其他材料');
@@ -362,6 +416,48 @@ export async function readProjectImportOperation(operationId: string): Promise<L
     const tx = db.transaction(STORE_METADATA, 'readonly'), request = tx.objectStore(STORE_METADATA).get(`project-import-operation:${operationId}`);
     tx.oncomplete = () => resolve(request.result ?? null);
     tx.onerror = tx.onabort = () => reject(tx.error ?? new Error('导入操作记录不可读'));
+  });
+}
+
+export function isFrozenLegacyProjectUpdate(row: LegacyProjectImportOperation | null): row is LegacyProjectImportOperation & { prepared: LegacyProjectImportPrepared } {
+  const prepared = row?.prepared, commit = prepared?.commit, media = prepared?.media;
+  return !!row && typeof row.operationId === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,159}$/.test(row.operationId)
+    && row.id === `project-import-operation:${row.operationId}` && typeof row.ownerId === 'string' && !!row.ownerId
+    && prepared?.version === 1 && commit?.operationId === row.operationId && typeof prepared.commitDigest === 'string'
+    && Array.isArray(commit.records) && commit.records[0]?.id === row.ownerId && !commit.records[0].parentId
+    && commit.records.every((record, i) => typeof record?.id === 'string' && !!record.id && (i === 0 || record.parentId === row.ownerId))
+    && Array.isArray(commit.revisions) && Array.isArray(commit.ancestors) && Array.isArray(commit.history)
+    && media?.mode === 'publish' && media.verified === true && typeof media.targetFolder === 'string' && !!media.targetFolder
+    && Array.isArray(media.assets) && Array.isArray(media.required)
+    && Array.isArray(prepared.sourceRecordDigests)
+    && prepared.sourceRecordDigests.every((record) => typeof record?.id === 'string' && !!record.id && /^[a-f0-9]{64}$/.test(record.sha256))
+    && prepared.sourceRecordDigests.some((record) => record.id === row.ownerId);
+}
+
+export interface PendingLegacyProjectUpdate {
+  projectId: string; operationId: string; projectName: string; updatedAt: number;
+  phase: 'prepared' | 'media_publishing' | 'media_ready' | 'db_committed' | 'projected';
+}
+export async function listPendingLegacyProjectUpdates(signal?: AbortSignal): Promise<PendingLegacyProjectUpdate[]> {
+  signal?.throwIfAborted();
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STORE_METADATA, 'readonly'), rows: PendingLegacyProjectUpdate[] = [];
+    const prefix = 'project-import-operation:';
+    const request = tx.objectStore(STORE_METADATA).openCursor(IDBKeyRange.bound(prefix, prefix + '\uffff'));
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (!cursor || signal?.aborted) return;
+      const row = cursor.value as LegacyProjectImportOperation;
+      if (isFrozenLegacyProjectUpdate(row) && (row.phase === 'prepared' || row.phase === 'media_publishing'
+        || row.phase === 'media_ready' || row.phase === 'db_committed' || row.phase === 'projected')) {
+        rows.push({ projectId: row.ownerId, projectName: row.prepared.commit.records[0].name, operationId: row.operationId,
+          phase: row.phase, updatedAt: row.updatedAt ?? row.createdAt });
+      }
+      cursor.continue();
+    };
+    tx.oncomplete = () => signal?.aborted ? reject(signal.reason) : resolve(rows);
+    tx.onerror = tx.onabort = () => reject(tx.error ?? new Error('读取待处理导入失败'));
   });
 }
 

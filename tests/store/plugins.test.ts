@@ -1,6 +1,7 @@
 /**
  * plugins — 回归测试：插件由用户安装。
  */
+import { createHash } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AppState } from '../../src/store/useAppStore';
 import type { InstalledPlugin } from '../../src/types/plugin';
@@ -53,6 +54,28 @@ const SOURCE_DIGEST_A = 'a'.repeat(64);
 const SOURCE_DIGEST_B = 'b'.repeat(64);
 const REVISION_DIGEST_A = 'c'.repeat(64);
 const REVISION_DIGEST_B = 'd'.repeat(64);
+const deliveredSourceDigest = SOURCE_DIGEST_B;
+const deliveredUiDigest = createHash('sha256').update('ui source').digest('hex');
+const deliveredManifest = JSON.stringify({
+  apiVersion: 2,
+  id: 'example.desktop-delivery',
+  runtime: 'javascript',
+  name: '桌面插件',
+  version: '0.1.0',
+  category: 'workflow',
+  entry: 'main.js',
+  permissions: ['ui.custom', 'node.read', 'node.write'],
+  ui: { entry: 'ui.js', integrity: deliveredUiDigest, exports: { exampleAction: 'ExampleAction' } },
+  contributes: { nodeTools: [{
+    id: 'example-action',
+    title: '示例工具',
+    dialog: { fields: [], ui: 'exampleAction' },
+    placements: ['node-context-menu'],
+    nodeTypes: ['ai-text'],
+    inputFields: ['output'],
+    output: { mode: 'update-current', fields: ['output'] },
+  }] },
+});
 
 function createDeferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -120,6 +143,104 @@ beforeEach(() => {
 });
 
 describe('插件由用户安装', () => {
+  it('installs the delivered revision once, then reuses or re-enables it', async () => {
+    const { slice, getState } = createSlice();
+    mockNativeSuccess(deliveredSourceDigest);
+    const install = () => slice.installDeliveredPluginBundle(deliveredManifest, 'source', {
+      expectedSourceDigest: deliveredSourceDigest, uiSource: 'ui source',
+    });
+    await expect(install()).resolves.toEqual({ changed: true, revisionDigest: REVISION_DIGEST_A });
+    await expect(install()).resolves.toEqual({ changed: false, revisionDigest: REVISION_DIGEST_A });
+    expect(nativeMocks.invoke.mock.calls.filter(([command]) => command === 'stage_plugin_revision')).toHaveLength(1);
+    await slice.setPluginEnabled('example.desktop-delivery', false);
+    await expect(install()).resolves.toEqual({ changed: true, revisionDigest: REVISION_DIGEST_A });
+    expect(getState().installedPlugins[0].enabled).toBe(true);
+  });
+
+  it('keeps a different installed version intact', async () => {
+    const existing = createInstalledPluginFixture('example.desktop-delivery');
+    const { slice, getState } = createSlice([existing]);
+    await expect(slice.installDeliveredPluginBundle(deliveredManifest, 'source', {
+      expectedSourceDigest: deliveredSourceDigest, uiSource: 'ui source',
+    }))
+      .rejects.toThrow('已安装其他版本');
+    expect(getState().installedPlugins).toEqual([existing]);
+    expect(nativeMocks.invoke).not.toHaveBeenCalled();
+  });
+
+  it('checks the delivered UI before re-enabling an identical disabled revision', async () => {
+    const { slice, getState } = createSlice();
+    mockNativeSuccess(deliveredSourceDigest);
+    await slice.installDeliveredPluginBundle(deliveredManifest, 'source', {
+      expectedSourceDigest: deliveredSourceDigest, uiSource: 'ui source',
+    });
+    await slice.setPluginEnabled('example.desktop-delivery', false);
+    nativeMocks.invoke.mockClear();
+    await expect(slice.installDeliveredPluginBundle(deliveredManifest, 'source', {
+      expectedSourceDigest: deliveredSourceDigest, uiSource: 'different UI',
+    })).rejects.toThrow('界面文件与清单不一致');
+    expect(getState().installedPlugins[0].enabled).toBe(false);
+    expect(nativeMocks.invoke).not.toHaveBeenCalled();
+  });
+
+  it('replaces an older build of the same plugin version through the native activation flow', async () => {
+    const existing = createInstalledPluginFixture('example.desktop-delivery');
+    existing.manifest.version = '0.1.0';
+    const { slice, getState } = createSlice([existing]);
+    mockNativeSuccess(deliveredSourceDigest, REVISION_DIGEST_B);
+    await expect(slice.installDeliveredPluginBundle(deliveredManifest, 'source', {
+      expectedSourceDigest: deliveredSourceDigest, uiSource: 'ui source',
+    }))
+      .resolves.toEqual({ changed: true, revisionDigest: REVISION_DIGEST_B });
+    expect(getState().installedPlugins).toMatchObject([{
+      installedAt: existing.installedAt, sourceDigest: deliveredSourceDigest, enabled: true,
+    }]);
+    expect(nativeMocks.invoke).toHaveBeenCalledWith('activate_plugin_revision', {
+      pluginId: existing.id, sourceDigest: deliveredSourceDigest, revisionDigest: REVISION_DIGEST_B, enabled: true,
+    });
+  });
+
+  it('rolls back native staging when the sender withdraws a delivery during approval', async () => {
+    const { slice, getState } = createSlice();
+    const stageEntered = createDeferred<void>();
+    const approval = createDeferred<void>();
+    const withdrawn = new Error('投递已撤回');
+    let current = true;
+    nativeMocks.invoke.mockImplementation(async (command: string) => {
+      if (command !== 'stage_plugin_revision') return null;
+      stageEntered.resolve();
+      await approval.promise;
+      return { pluginId: 'example.desktop-delivery', sourceDigest: deliveredSourceDigest, revisionDigest: REVISION_DIGEST_B };
+    });
+
+    const install = slice.installDeliveredPluginBundle(deliveredManifest, 'source', {
+      expectedSourceDigest: deliveredSourceDigest,
+      uiSource: 'ui source',
+      async assertDeliveryCurrent() { if (!current) throw withdrawn; },
+    });
+    const rejected = expect(install).rejects.toBe(withdrawn);
+    await stageEntered.promise;
+    current = false;
+    approval.resolve();
+
+    await rejected;
+    expect(dbMocks.savePluginToDb).not.toHaveBeenCalled();
+    expect(nativeMocks.invoke.mock.calls.map(([command]) => command)).toEqual([
+      'stage_plugin_revision', 'remove_plugin_registration',
+    ]);
+    expect(getState().installedPlugins).toEqual([]);
+  });
+
+  it('refuses a delivery when its reviewed revision changed before the installation transaction', async () => {
+    const existing = createInstalledPluginFixture('example.desktop-delivery');
+    const { slice, getState } = createSlice([existing]);
+    await expect(slice.installDeliveredPluginBundle(deliveredManifest, 'source', {
+      expectedSourceDigest: deliveredSourceDigest, uiSource: 'ui source', reviewedRevision: REVISION_DIGEST_B,
+    })).rejects.toThrow('在确认后发生变化');
+    expect(getState().installedPlugins).toEqual([existing]);
+    expect(nativeMocks.invoke).not.toHaveBeenCalled();
+  });
+
   it('installs protocol-only packages and revokes calls before disable, uninstall, repair and reload', async () => {
     const manifestText = JSON.stringify({ apiVersion: 2, id: 'example.responses', name: 'Responses', version: '1.0.0', category: 'utility',
       runtime: 'javascript', entry: 'main.js', permissions: [], requiredCapabilities: ['model.protocolPresets'], contributes: { nodeTools: [],

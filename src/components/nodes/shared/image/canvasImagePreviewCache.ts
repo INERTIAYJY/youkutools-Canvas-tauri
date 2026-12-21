@@ -6,7 +6,7 @@ import { prepareProjectThumbnail } from '../../../../services/fs/thumbnailCache'
 import { assertEditorSourceBudget } from './imageResourceBudget';
 import { getPerformanceModeBudget, subscribePerformanceMode } from '../../../../services/performanceModeRuntime';
 import { isTauriAssetUrl } from '../../../../utils/mediaUrl';
-import { readNativeComfyImageBlob, shouldLoadNativeComfyImage } from '../../../../services/comfyImageSource';
+import { readNativeComfyImageBlob, shouldLoadNativeComfyImage } from '../../../../services/comfyWorkflow/comfyImageSource';
 
 const MAX_ENCODED_BYTES = 32 * 1024 * 1024;
 const INTERACTION_POLL_MS = 80;
@@ -32,6 +32,10 @@ interface Client {
 interface Preview {
   src: string;
   rgbaBytes: number;
+}
+
+function previewFromBlob(blob: Blob, width: number, height: number): Preview {
+  return { src: URL.createObjectURL(blob), rgbaBytes: width * height * 4 };
 }
 
 interface Entry {
@@ -205,12 +209,17 @@ async function derive(entry: Entry): Promise<Preview | null> {
     // 解码/编码无法中止：先结束等待，串行槽仍等 finally 回收资源，不能另开原图解码。
     for (const client of [...entry.clients]) client.release();
   }, DERIVATION_TIMEOUT_MS);
+  const localProjectImage = !!entry.projectId && isTauriAssetUrl(entry.source);
+  // Mac 桌面和性能模式已有预览档位上限。冷缓存也只接收原生小图，避免 WebView 再读整张生成图。
+  const nativeFirst = localProjectImage && getPerformanceModeBudget().imagePreviewMaxEdge > 0;
   try {
-    const disk = await prepareProjectThumbnail(entry.projectId, entry.source, entry.maxEdge, signal);
+    const disk = nativeFirst
+      ? await prepareProjectThumbnail(entry.projectId, entry.source, entry.maxEdge, signal, true)
+      : await prepareProjectThumbnail(entry.projectId, entry.source, entry.maxEdge, signal);
     signal.throwIfAborted();
     if (disk?.cached) {
       const { blob, width, height } = disk.cached;
-      return { src: URL.createObjectURL(blob), rgbaBytes: width * height * 4 };
+      return previewFromBlob(blob, width, height);
     }
     stage = 'read-source';
     const nativeComfyImage = shouldLoadNativeComfyImage(entry.source);
@@ -250,8 +259,16 @@ async function derive(entry: Entry): Promise<Preview | null> {
     if (!previewBlob) throw new Error('Preview encoding failed');
     // 先展示内存预览，写盘由文件服务的有界串行队列处理。
     void disk?.persist(previewBlob);
-    return { src: URL.createObjectURL(previewBlob), rgbaBytes: width * height * 4 };
+    return previewFromBlob(previewBlob, width, height);
   } catch (error) {
+    if (!signal.aborted && localProjectImage && !nativeFirst && error instanceof RangeError
+      && (stage === 'read-source' || stage === 'dimensions')) {
+      const native = await prepareProjectThumbnail(entry.projectId, entry.source, entry.maxEdge, signal, true).catch(() => null);
+      if (!signal.aborted && native?.cached) {
+        const { blob, width, height } = native.cached;
+        return previewFromBlob(blob, width, height);
+      }
+    }
     if (!signal.aborted) {
       // 只记录固定阶段和错误分类，避免异常属性带出图片地址或本地路径。
       warn(error instanceof TypeError ? 'TypeError'

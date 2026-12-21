@@ -8,16 +8,22 @@
  */
 import type {
   ModelExecutionProfile,
+  ModelExecutionProtocol,
   NormalizedModelExecutionProtocol,
 } from '../../types/aiTypes';
-import { corsSafeFetch, logAiResponse, type AiResponseLogContext } from './httpTransport';
+import { GRSAI_H3_PROTOCOL } from './h3ModelCapabilities';
+import { corsSafeFetch, logAiRequest, logAiResponse, type AiResponseLogContext } from './httpTransport';
 import { redactModelProtocolMultipartPreview } from './modelProtocolBody';
-import { readModelProtocolFirstScalar, readModelProtocolUrls } from './modelProtocolResponse';
+import { readModelProtocolFirstScalar, readModelProtocolPathValues, readModelProtocolUrls } from './modelProtocolResponse';
+import { GOOGLE_NANO_BANANA_3_LAYER_MODE } from './providers/googleModelManifest';
 import {
   ensureSuccessfulRawResponse,
+  ModelProtocolHttpError,
   fetchSameOriginResultUrls,
   normalizeBase64Result,
   readJsonResponse,
+  readSandTaskResponse,
+  readMagiGatewayTaskResponse,
   readBinaryModelProtocolResult,
   redactModelProtocolError,
   throwIfDefinitiveModelResponseFailure,
@@ -26,7 +32,10 @@ import {
   getModelProtocolPreset,
 } from './modelProtocolPresets';
 import { pollResolvedModelProtocol, resolvePoll } from './modelProtocolPoll';
-import { buildModelProtocolRequest } from './modelProtocolRequest';
+import {
+  applyQueryAuthentication, assertModelProtocolApiKey, buildModelProtocolRequest, buildRequestInit,
+  buildSameOriginUrl, renderRequestBody,
+} from './modelProtocolRequest';
 import {
   FOR_EACH_KEY,
   FOR_EACH_VARIABLE_ROOTS,
@@ -35,8 +44,12 @@ import {
   isRecord,
 } from './modelProtocolShared';
 import { parseModelExecutionProtocol } from './modelProtocolValidation';
-import { isSafeNativeProtocolTaskId } from '../nativeProtocolContext';
+import { isSafeNativeProtocolTaskId } from './nativeMedia/nativeProtocolContext';
+import { sandTaskRequest, validateSandTask } from './providers/sandVideoContract';
+import { waitForSandRequest } from './providers/sandRateLimit';
+import { magiGatewayTaskRequest, validateMagiGatewayTask } from './providers/magiVideoGateways';
 import type {
+  BuiltModelProtocolRequest,
   ExecuteModelProtocolOptions,
   ExecuteModelProtocolResult,
   SubmitModelProtocolOptions,
@@ -127,42 +140,121 @@ export function resolveModelExecutionProfile(
 }
 
 /** 规范化完整协议的稳定比较键；无可解析协议时返回 undefined。 */
-export function comparableProtocol(profile: ModelExecutionProfile | undefined): string | undefined {
+export function comparableProtocol(profile: ModelExecutionProfile | undefined, options?: { ignorePollSchedule?: boolean }): string | undefined {
   try {
     if (profile?.preset === 'plugin') return JSON.stringify({ preset: 'plugin', pluginId: profile.plugin?.pluginId, presetId: profile.plugin?.presetId });
     const protocol = resolveModelExecutionProfile(profile);
-    return protocol ? JSON.stringify(protocol, (_key, value: unknown) => (
+    if (!protocol) return undefined;
+    const comparable = options?.ignorePollSchedule && protocol.poll ? {
+      ...protocol,
+      poll: { ...protocol.poll, intervalMs: undefined, maxAttempts: undefined, maxDurationMs: undefined, retry: undefined },
+    } : protocol;
+    return JSON.stringify(comparable, (_key, value: unknown) => (
       value && typeof value === 'object' && !Array.isArray(value)
         ? Object.fromEntries(Object.entries(value).sort(([left], [right]) => left.localeCompare(right))) : value
-    )) : undefined;
+    ));
   } catch {
     return undefined;
   }
 }
 
-export async function submitModelProtocol(
-  options: SubmitModelProtocolOptions,
-): Promise<SubmittedModelProtocol> {
+/** 允许调整轮询节奏，手写的同路径协议不继承 GRSAI 参数或状态语义。 */
+export function usesGrsaiH3Protocol(protocol?: ModelExecutionProtocol): boolean {
+  if (protocol?.submit?.path !== GRSAI_H3_PROTOCOL.submit.path) return false;
+  const key = comparableProtocol({ preset: 'custom', protocol }, { ignorePollSchedule: true });
+  return !!key && key === comparableProtocol({ preset: 'custom', protocol: GRSAI_H3_PROTOCOL }, { ignorePollSchedule: true });
+}
+
+/** 文件已经准备好时，只渲染表单字段；上传时再把对应的文件流放进去。 */
+export function prepareRelayonVideoSubmission(options: SubmitModelProtocolOptions) {
+  if (!options.relayonUpload) throw new Error('万象视频上传缺少已准备的文件');
+  const protocol = parseModelExecutionProtocol(options.protocol);
+  const { submit, auth } = protocol;
+  const ccc = options.relayonUpload.transport === 'ccc-h3';
+  if (submit.method !== 'POST' || (!ccc && submit.bodyEncoding !== 'multipart')) throw new Error('万象视频上传需要文件表单');
+  assertModelProtocolApiKey(auth, options.apiKey);
+  const renderedBody = renderRequestBody(submit, options.variables);
+  if (!isRecord(renderedBody)) throw new Error('万象视频上传缺少表单字段');
+  const originalUrl = buildSameOriginUrl(options.baseUrl, submit, options.variables);
+  if (ccc && (originalUrl !== 'https://cccapi.cn/v1/videos/generations'
+    || protocol.mode !== 'async' || protocol.response.taskIdPath !== 'request_id'
+    || auth?.type !== 'bearer' || (auth.prefix ?? 'Bearer ') !== 'Bearer ')) {
+    throw new Error('CCC H3 本地参考只支持官方视频分组协议');
+  }
+  const url = ccc ? 'https://cccapi.cn/v1/videos/references/generations' : originalUrl;
+  const init = buildRequestInit(submit, auth, options.apiKey, options.variables, undefined, options.signal, options.idempotencyKey);
+  const built = { protocol, url: applyQueryAuthentication(url, auth, options.apiKey), init, renderedBody };
+  return { renderedBody, submit: () => submitBuiltModelProtocol(options, built) };
+}
+
+type CccOperationalSubmit = SubmitModelProtocolOptions & { cccOperationId?: string };
+
+export async function submitModelProtocol(options: CccOperationalSubmit): Promise<SubmittedModelProtocol> {
+  if (options.relayonUpload) return prepareRelayonVideoSubmission(options).submit();
   const built = buildModelProtocolRequest(options);
+  if (options.cccOperationId !== undefined) {
+    if (built.url !== 'https://cccapi.cn/v1/metaso/videos/generations' || built.init.method !== 'POST'
+      || !options.sensitive || !/^[A-Za-z0-9_-]{1,160}$/.test(options.cccOperationId)) {
+      throw new Error('CCC 秘塔原生视频请求目标不匹配；本次未提交');
+    }
+    const headers = new Headers(built.init.headers);
+    headers.set('X-CCC-Operation-Key', options.cccOperationId);
+    built.init.headers = headers;
+  }
+  return submitBuiltModelProtocol(options, built);
+}
+
+async function submitBuiltModelProtocol(options: CccOperationalSubmit, built: BuiltModelProtocolRequest): Promise<SubmittedModelProtocol> {
   const protocol = built.protocol;
+  const cccMetasoV2 = built.url === 'https://cccapi.cn/v1/metaso/videos/generations'
+    && built.init.method === 'POST' && options.sensitive
+    && typeof options.cccOperationId === 'string'
+    && new Headers(built.init.headers).get('X-CCC-Operation-Key') === options.cccOperationId;
+  const sand = sandTaskRequest(built.url, built.init.method);
+  const gateway = protocol.poll?.magiGateway === true ? magiGatewayTaskRequest(built.url, built.init.method)?.gateway : undefined;
+  if (protocol.poll?.magiGateway === true && (!gateway || protocol.mode !== 'async'
+    || protocol.response.taskIdPath !== gateway.idPath || options.relayonUpload)) {
+    throw new Error('MAGI-2 需要匹配的异步 JSON 任务协议');
+  }
+  if (sand) {
+    if (protocol.mode !== 'async' || protocol.response.taskIdPath !== 'id' || options.relayonUpload) throw new Error('Sand AI 需要异步 JSON 任务协议');
+    await waitForSandRequest(sand.site.origin, 'create', options.signal);
+  }
   const context: Record<string, unknown> = { ...options.variables };
   if (options.beforeSubmit) {
     await options.beforeSubmit();
     options.signal?.throwIfAborted();
   }
-  const traceId = import.meta.env.DEV && !options.sensitive
+  const traceId = import.meta.env.DEV && !options.sensitive && !sand && !gateway
     ? globalThis.crypto?.randomUUID?.() ?? `ai-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}` : undefined;
   const debug: AiResponseLogContext = { url: built.url, method: built.init.method,
     source: 'Model Protocol', traceId, apiKey: options.apiKey, sensitive: options.sensitive };
   // 只在真实提交点展示渲染后的值，不在预览/预检时冒充已发出的请求。
   const requestDebug = traceId ? { traceId, stage: 'submit' as const, apiKey: options.apiKey,
     bodyEncoding: protocol.submit.bodyEncoding ?? 'json',
-    body: protocol.submit.bodyEncoding === 'multipart' && built.renderedBody !== undefined
+    body: !options.relayonUpload && protocol.submit.bodyEncoding === 'multipart' && built.renderedBody !== undefined
       ? redactModelProtocolMultipartPreview(built.renderedBody) : built.renderedBody } : undefined;
-  const response = await (options.sensitive
-    ? corsSafeFetch(built.url, built.init, { sensitive: true })
-    : requestDebug ? corsSafeFetch(built.url, built.init, { debug: requestDebug })
-      : corsSafeFetch(built.url, built.init));
+  let response: Response;
+  if (options.relayonUpload && built.renderedBody !== undefined) {
+    if (requestDebug) logAiRequest(built.url, built.init, 'Model Protocol', requestDebug);
+    response = await options.relayonUpload.submit(built.url, built.init, built.renderedBody, options.signal);
+  } else if (sand || gateway || cccMetasoV2) {
+    response = await corsSafeFetch(built.url, { ...built.init, redirect: 'error', credentials: 'omit',
+      signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(120_000)]) : AbortSignal.timeout(120_000) },
+    { sensitive: true, ...(gateway ? { magiGateway: true } : {}) });
+  } else {
+    response = await (options.sensitive ? corsSafeFetch(built.url, built.init, { sensitive: true })
+      : requestDebug ? corsSafeFetch(built.url, built.init, { debug: requestDebug })
+        : corsSafeFetch(built.url, built.init));
+  }
+  if (cccMetasoV2 && !response.ok) {
+    await response.body?.cancel().catch(() => undefined);
+    const refused = [400, 401, 403, 404, 413, 422].includes(response.status);
+    throw new ModelProtocolHttpError(response.status, refused
+      ? 'CCC 秘塔原生视频没有受理本次任务（HTTP ' + response.status + '）；请检查通道、报价格位或接口版本。'
+      : 'CCC 秘塔原生视频未返回可确认的任务回执（HTTP ' + response.status + '）；不要重新提交，请先核对原任务。',
+    undefined, refused);
+  }
   const responseConfig = protocol.response;
 
   if (protocol.mode === 'sync') {
@@ -200,10 +292,23 @@ export async function submitModelProtocol(
         options.sensitive,
       );
     }
-    const base64Urls = resultConfig.base64Path
-      ? readModelProtocolUrls(payload, resultConfig.base64Path).map((value) =>
-          normalizeBase64Result(value, resultConfig.mimeType!, resultConfig.base64Transform))
-      : [];
+    const isGoogleLayers = options.variables.model === GOOGLE_NANO_BANANA_3_LAYER_MODE
+      && built.url === 'https://generativelanguage.googleapis.com/v1beta/models/gemini-nano-banana-3:generateContent'
+      && resultConfig.base64Path === 'candidates.0.content.parts.*.inlineData.data';
+    const base64Urls = isGoogleLayers
+      ? readModelProtocolPathValues(payload, 'candidates.0.content.parts.*').flatMap((part) => {
+          if (!isRecord(part) || part.thought === true || !isRecord(part.inlineData)) return [];
+          const { data, mimeType } = part.inlineData;
+          if (typeof data !== 'string' || !data.trim() || /^data:/i.test(data)
+            || (mimeType !== 'image/png' && mimeType !== 'image/jpeg')) {
+            throw new Error('Google 分层结果缺少有效的 PNG 或 JPEG 文件');
+          }
+          return [normalizeBase64Result(data, mimeType)];
+        })
+      : resultConfig.base64Path
+        ? readModelProtocolUrls(payload, resultConfig.base64Path).map((value) =>
+            normalizeBase64Result(value, resultConfig.mimeType!, resultConfig.base64Transform))
+        : [];
     const textValue = resultConfig.textPath
       ? readModelProtocolFirstScalar(payload, resultConfig.textPath)
       : undefined;
@@ -219,9 +324,20 @@ export async function submitModelProtocol(
     };
   }
 
-  let payload: unknown = await readJsonResponse(response, '模型请求失败', responseConfig.errorPath, options.apiKey, debug);
+  let payload: unknown = sand ? await readSandTaskResponse(response, 'create', sand.createStatus)
+    : gateway ? await readMagiGatewayTaskResponse(response, gateway.name, gateway.createStatuses)
+    : await readJsonResponse(response, '模型任务提交失败', responseConfig.errorPath, options.apiKey, debug);
   try {
+    if (sand) validateSandTask(payload, undefined, options.apiKey);
+    if (gateway) validateMagiGatewayTask(gateway, payload, undefined, options.apiKey);
     options.validateResponse?.(payload);
+    if (usesGrsaiH3Protocol(protocol)) {
+      const status = readModelProtocolFirstScalar(payload, 'status');
+      if (status === 'failed' || status === 'violation') {
+        const message = readModelProtocolFirstScalar(payload, 'error');
+        throw new ModelProtocolHttpError(response.status, typeof message === 'string' && message || 'GRSAI H3 提交失败', undefined, true);
+      }
+    }
     if (options.normalizeSubmitResponse) payload = options.normalizeSubmitResponse(payload);
   } catch (error) {
     throw redactModelProtocolError(error, options.apiKey);
@@ -263,6 +379,7 @@ export async function executeModelProtocol(
       options.baseUrl,
       undefined,
       options.sensitive,
+      submitted.taskId,
     ),
     taskId: submitted.taskId,
   };

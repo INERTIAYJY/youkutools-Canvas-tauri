@@ -8,6 +8,9 @@
  * 通过只读 UI 快照跟随主窗口外观，不接收完整配置或凭据。
  */
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { flushSync } from 'react-dom';
+import { sweepTheme } from '../../services/appearance/themeSweep';
+import GlassCounter from '../shared/GlassCounter';
 import type { AppConfig, AppearanceUiSnapshot } from '../../types';
 import { loadConfigWithoutSecrets } from '../../services/fileService';
 import { setLocale, useT } from '../../i18n';
@@ -33,6 +36,9 @@ export default function StyleGuideWindow() {
   const systemMode = useSyncExternalStore(installSystemAppearanceListener, getSystemMode, getServerMode);
   const [appearance, setAppearance] = useState<AppearanceUiSnapshot>(() => createAppearanceUiSnapshot(getBuiltinAppearanceTheme('standard-dark')));
   const [previewMode, setPreviewMode] = useState<GuidePreviewMode>('follow');
+  const [glassPreview, setGlassPreview] = useState<boolean | null>(null);
+  const liquidGlassEnabled = glassPreview ?? appearance.ui.liquidGlassEnabled;
+  const [keepColors, setKeepColors] = useState(false);
   const [activeId, setActiveId] = useState<string>(SECTION_IDS[0] ?? '');
   const [search, setSearch] = useState('');
   const mainRef = useRef<HTMLElement>(null);
@@ -98,7 +104,8 @@ export default function StyleGuideWindow() {
     const resolved = resolveAppearanceTheme(current);
     if (previewMode === 'follow') return { ...resolved, mode: current.mode === 'system' ? systemMode : current.mode };
     const base = getBuiltinAppearanceTheme(`standard-${previewMode}`);
-    // 明暗预览只调整本窗口的基础层次，继续展示当前自定义主题色和状态色。
+    if (!keepColors) return base;
+    // 仅在显式开启混合预览时复用当前配色，不写入主窗口配置。
     return {
       ...base,
       ui: {
@@ -119,10 +126,14 @@ export default function StyleGuideWindow() {
         glassBlur: resolved.ui.glassBlur,
       },
     };
-  }, [appearance, previewMode, systemMode]);
+  }, [appearance, keepColors, previewMode, systemMode]);
   const theme: GuideTheme = preview.mode === 'system' ? systemMode : preview.mode;
 
-  useEffect(() => applyAppearanceTheme(preview), [preview]);
+  // 仅在本窗口覆盖材质，切换明暗预览时保留，重开窗口重新跟随主应用。
+  useEffect(() => applyAppearanceTheme({
+    ...preview,
+    ui: { ...preview.ui, liquidGlassEnabled },
+  }), [preview, liquidGlassEnabled]);
 
   const scrollToSection = useCallback((id: string) => {
     const container = mainRef.current;
@@ -172,31 +183,66 @@ export default function StyleGuideWindow() {
   }, []);
 
   return (
-    <div className="fixed inset-0 flex flex-col overflow-hidden rounded-[10px] border border-canvas-border bg-canvas-bg text-canvas-text">
+    <div className="sg-window fixed inset-0 flex flex-col overflow-hidden rounded-[10px] border border-canvas-border bg-canvas-bg text-canvas-text">
       {/* 自绘标题栏（无系统边框窗口） */}
       <header
         data-tauri-drag-region
-        className="flex min-h-11 shrink-0 items-center gap-2 px-3 py-1.5 select-none"
+        className="flex min-h-11 shrink-0 items-center gap-2 border-b border-canvas-border px-3 py-1.5 select-none"
       >
         <h1 className="m-0 min-w-0 truncate text-sm font-semibold text-canvas-text sm:text-[15px]">样式预览 · UI Kit</h1>
-        <span className="hidden text-[11px] text-canvas-text-muted lg:inline">
+        <span className="hidden text-[11px] text-canvas-text-muted xl:inline">
           公用控件与类名模板 · 点击代码块可复制
         </span>
 
-        <div className="ml-auto flex shrink-0 items-center gap-1">
+        <div className="ml-auto flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            role="switch"
+            aria-label={t('液体玻璃效果')}
+            aria-checked={liquidGlassEnabled}
+            data-tooltip={t('仅在当前窗口预览，重新打开后跟随应用外观。')}
+            onClick={() => setGlassPreview(!liquidGlassEnabled)}
+            className="inline-flex items-center gap-1.5 rounded-md px-1.5 py-1 text-xs text-canvas-text-secondary hover:text-canvas-text"
+          >
+            {t('液体玻璃效果')}
+            <span className={liquidGlassEnabled ? 'ui-switch is-on' : 'ui-switch'} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={keepColors}
+            disabled={previewMode === 'follow'}
+            onClick={() => setKeepColors(value => !value)}
+            className="inline-flex items-center gap-1.5 rounded-md px-1.5 py-1 text-xs text-canvas-text-secondary hover:enabled:text-canvas-text disabled:opacity-60"
+          >
+            {t('沿用当前配色')}
+            <span className={`ui-switch ${keepColors ? 'is-on' : ''}`} aria-hidden="true" />
+          </button>
           <div className="ui-segmented" role="group" aria-label={t('预览主题')}>
             {([
-              { mode: 'follow', label: '跟随外观', hint: '实时同步外观设置的全部界面颜色' },
-              { mode: 'dark', label: '暗色', hint: '暗色预览，仅在本窗口生效，保留自定义主题色' },
-              { mode: 'light', label: '浅色', hint: '浅色预览，仅在本窗口生效，保留自定义主题色' },
-            ] as const).map(({ mode, label, hint }) => (
+              { mode: 'follow', label: '跟随外观' },
+              { mode: 'dark', label: '标准深色' },
+              { mode: 'light', label: '标准浅色' },
+            ] as const).map(({ mode, label }) => (
               <button
                 key={mode}
                 type="button"
                 className={`ui-segmented__item ${previewMode === mode ? 'is-active' : ''}`}
-                onClick={() => setPreviewMode(mode)}
+                onClick={(event) => {
+                  const select = () => {
+                    setPreviewMode(mode);
+                    if (mode === 'follow') setKeepColors(false);
+                  };
+                  const current = normalizeAppearanceTheme(appearance).mode;
+                  const nextTheme: GuideTheme = mode !== 'follow' ? mode : current === 'system' ? systemMode : current;
+                  // 扫光在视图过渡内同步提交预览，等一个任务让外观 effect 写入新主题。
+                  const swept = sweepTheme(event.currentTarget, nextTheme, () => {
+                    flushSync(select);
+                    return new Promise((resolve) => setTimeout(resolve, 0));
+                  });
+                  if (!swept) select();
+                }}
                 aria-pressed={previewMode === mode}
-                data-tooltip={t(hint)}
               >
                 {t(label)}
               </button>
@@ -204,7 +250,7 @@ export default function StyleGuideWindow() {
           </div>
           <button
             type="button"
-            className="ui-icon-btn"
+            className="ui-icon-btn ui-icon-btn--ghost"
             onClick={minimizeWin}
             aria-label={t('最小化')}
             data-tooltip={t('最小化')}
@@ -215,7 +261,7 @@ export default function StyleGuideWindow() {
           </button>
           <button
             type="button"
-            className="ui-icon-btn ui-icon-btn--danger"
+            className="ui-close-btn"
             onClick={closeWin}
             aria-label={t('关闭')}
             data-tooltip={t('关闭')}
@@ -233,6 +279,11 @@ export default function StyleGuideWindow() {
           <div className="shrink-0 border-b border-canvas-border p-2">
             <label htmlFor="sg-directory-search" className="sr-only">搜索组件目录</label>
             <div className="ui-input-group">
+              <span className="ui-input-affix pr-0" aria-hidden="true">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <circle cx="11" cy="11" r="8" /><line x1="21" y1="21" x2="16.65" y2="16.65" />
+                </svg>
+              </span>
               <input
                 ref={searchRef}
                 id="sg-directory-search"
@@ -257,7 +308,7 @@ export default function StyleGuideWindow() {
               />
               {search ? <button
                 type="button"
-                className="ui-icon-btn ui-icon-btn--ghost ui-icon-btn--sm self-center"
+                className="ui-icon-btn ui-icon-btn--ghost ui-icon-btn--sm mr-1 self-center"
                 aria-label="清空目录搜索"
                 onClick={() => { setSearch(''); searchRef.current?.focus(); }}
               >
@@ -265,9 +316,9 @@ export default function StyleGuideWindow() {
               </button> : null}
             </div>
             <p className="m-0 mt-2 text-[11px] text-canvas-text-secondary" role="status" aria-live="polite">
-              {query ? `${resultCount} / ${SECTION_IDS.length} 个分区` : `${STYLE_GUIDE_GROUPS.length} 类 · ${SECTION_IDS.length} 个分区`}
+              {query ? <><GlassCounter value={resultCount} /> / {SECTION_IDS.length} 个分区</> : `${STYLE_GUIDE_GROUPS.length} 类 · ${SECTION_IDS.length} 个分区`}
             </p>
-            <p id="sg-directory-hint" className="m-0 mt-1 text-[10px] leading-relaxed text-canvas-text-muted">
+            <p id="sg-directory-hint" className="m-0 mt-1 text-[11px] leading-relaxed text-canvas-text-muted">
               仅筛选目录，全部样例保持展示。Enter 跳转首项，Esc 清空。
             </p>
           </div>
@@ -276,7 +327,7 @@ export default function StyleGuideWindow() {
               <div key={group.id} className="mb-3 last:mb-0">
                 <h2 className="m-0 mb-1 flex items-center justify-between gap-2 px-2 py-1 text-[11px] font-medium text-canvas-text-muted" title={group.description}>
                   <span>{group.title}</span>
-                  <span className="tabular-nums">{group.sections.length}</span>
+                  <span className="tabular-nums"><GlassCounter value={group.sections.length} /></span>
                 </h2>
                 {group.sections.map((section) => (
                   <button
@@ -286,7 +337,7 @@ export default function StyleGuideWindow() {
                     aria-current={activeId === section.id ? 'location' : undefined}
                     className={`w-full rounded-md px-2 py-1.5 text-left text-xs leading-relaxed transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-brand ${
                       activeId === section.id
-                        ? 'bg-[var(--brand-alpha-15)] text-brand-light'
+                        ? 'bg-[var(--brand-alpha-15)] font-medium text-brand-light'
                         : 'text-canvas-text-secondary hover:bg-canvas-hover hover:text-canvas-text'
                     }`}
                   >

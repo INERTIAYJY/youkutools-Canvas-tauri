@@ -6,6 +6,7 @@ import { LIBAPI_MODEL_MANIFEST } from '../../src/services/ai/providers/libapiMod
 import { RELAYON_MODEL_MANIFEST, getRelayonVideoRecoveryProfiles } from '../../src/services/ai/providers/relayonModelManifest';
 import { SEEDANCE_COMMON_RATIOS } from '../../src/services/ai/seedanceModelCapabilities';
 import { AIGCSI_MODEL_MANIFEST } from '../../src/services/ai/providers/aigcsiModelManifest';
+import { CCC_VIDEO_MODEL_IDS } from '../../src/services/ai/providers/cccVideoModelManifest';
 import { SORA2U_MODEL_MANIFEST } from '../../src/services/ai/providers/sora2uModelManifest';
 import { RUNNINGHUB_MODEL_MANIFEST } from '../../src/services/ai/providers/runninghubModelManifest';
 import { getProviderDefinition } from '../../src/services/ai/providerCatalogService';
@@ -52,9 +53,14 @@ function withoutDimensionPresets(value: ReturnType<typeof getGrsaiImageCapabilit
 // 普通2.6独立尺寸同样只还原已确认的像素差异，原摘要继续锁住其余字段和旧协议。
 // 新合同另由逐字段用例验证，不用重新生成摘要掩盖未声明的变化。
 function relayonBeforeDocumentCorrection() {
-  // 后续新增的2.5视频C2/C3及两款2.6格式变体没有历史合同，不进入原三十款摘要。
+  // 后续新增型号没有历史合同，不进入原三十款摘要。
   return RELAYON_MODEL_MANIFEST.filter((entry) => !['sd-2.5-c2', 'sd-2.5-c3',
-    'image-2.6-flare-01', 'image-2.6-sunburst-01'].includes(entry.id)).map((entry) => {
+    'image-2.6-flare-01', 'image-2.6-sunburst-01',
+    'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-5.6-sol', 'gpt-5.6-terra',
+    'gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-3.1-pro',
+    'claude-sonnet-5-5', 'claude-fable-5-1', 'claude-haiku-5-5',
+    'image-2-02', 'image-2.5-flare-02', 'image-2.5-sunburst-02',
+    'image-2.6-02', 'image-2.6-flare-02', 'image-2.6-sunburst-02'].includes(entry.id)).map((entry) => {
     if (entry.id === 'image-2.6-01') {
       const model = structuredClone(entry);
       const pixels = getImageSizePresets('relayon-image-2.5');
@@ -112,14 +118,47 @@ function sora2uBeforeInlineImageTransport() {
   });
 }
 
+// 只还原本次确认的长度字段，旧快照继续检测模型、请求协议和其他能力的漂移。
+function libapiBeforeLengthUpdate() {
+  const seedance25 = [4, 5, 6, 8, 10, 12, 15, 20, 25, 29, 30];
+  const oldDurations: Partial<Record<string, number[]>> = {
+    'seedance-2-5': seedance25,
+    'seedance-2-5-promo': seedance25,
+    'seedance-2-0-promo': [4, 5, 6, 7, 8, 9, 10, 12, 15],
+    'gk-imagine-1-5-7tu-special': [3, 5, 6, 8, 10, 12, 15],
+  };
+  return LIBAPI_MODEL_MANIFEST.slice(0, 67).map((entry) => {
+    const model = structuredClone(entry);
+    if (model.imageCapability) delete model.imageCapability.promptMaxCharacters;
+    if (model.videoCapability) {
+      delete model.videoCapability.promptMaxCharacters;
+      const durations = oldDurations[model.id];
+      if (durations) model.videoCapability.durations = durations;
+    }
+    return model;
+  });
+}
+
+const TOAPIS_LEGACY_TEXT_MODELS = new Set(TOAPIS_MODEL_MANIFEST.filter(({ category }) => category === 'text').slice(0, 9).map(({ id }) => id));
+const TOAPIS_ADDED_MEDIA_MODELS = new Set([
+  'gpt-image-2.6-flare', 'gpt-image-2.6-sunburst', 'doubao-seedream-5-5',
+  'seedance-2-5-flash', 'MiniMax-H3-Highspeed', 'MiniMax-H3-Lite', 'gemini-omni-1.2-flash-preview',
+  'minimax-h3-image', 'grok-image-2.0', 'kling-image-4.0', 'kling-image-4.0-long',
+  'gemini-nano-banana-3', 'gemini-nano-banana-3-official',
+  'kling-4.0', 'kling-4.0-flash', 'magi-2', 'happywan', 'happywan-prime',
+]);
+
 const PUBLIC_CONTRACTS = {
-  toapis: TOAPIS_MODEL_MANIFEST,
-  libapi: LIBAPI_MODEL_MANIFEST,
+  toapis: TOAPIS_MODEL_MANIFEST.filter((entry) => entry.category === 'text'
+    ? TOAPIS_LEGACY_TEXT_MODELS.has(entry.id) : !TOAPIS_ADDED_MEDIA_MODELS.has(entry.id)),
+  libapi: libapiBeforeLengthUpdate(),
   relayon: relayonBeforeDocumentCorrection(),
-  aigcsi: AIGCSI_MODEL_MANIFEST,
+  // 新增目录候选另有显式请求合同测试，原 21 个条目的摘要不变。
+  aigcsi: AIGCSI_MODEL_MANIFEST.slice(0, 21),
   sora2u: sora2uBeforeInlineImageTransport(),
-  runninghub: RUNNINGHUB_MODEL_MANIFEST,
-  ccc: getProviderDefinition('cccapi')!.models!,
+  runninghub: RUNNINGHUB_MODEL_MANIFEST.slice(0, 347),
+  // 新增视频分组由 cccVideoModels.test.ts 逐项校验，原目录继续锁定旧合同。
+  ccc: getProviderDefinition('cccapi')!.models!.filter(({ id }) => !CCC_VIDEO_MODEL_IDS.some((videoId) => videoId === id)),
   grsaiVideo: [undefined, '480p', '768p', '1080p'].map((resolution) => ({
     resolution, capability: getGrsaiVideoCapability('minimax-h3', resolution),
   })),

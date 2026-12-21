@@ -24,7 +24,16 @@
   color: var(--theme-text-secondary);
   font-size: 12px;
   cursor: var(--cursor-pointer, pointer);
-  transition: color var(--transition-base), background var(--transition-base), border-color var(--transition-base);
+  transition:
+    color var(--transition-base),
+    background var(--transition-base),
+    border-color var(--transition-base),
+    transform var(--transition-base);
+}
+@media (prefers-reduced-motion: no-preference) {
+  :where(html:not([data-liquid-glass='on'], [data-appearance-motion='reduced']), html:not([data-appearance-motion='reduced']) .canvas-drawing-root .react-flow__node) .model-selector-trigger:not(.prompt-btn):active:not(:disabled):not([data-glass-ready]) {
+    transform: scale(0.99);
+  }
 }
 .model-selector-trigger:not(.prompt-btn):hover {
   color: var(--theme-text);
@@ -87,11 +96,17 @@
   max-width: 100%;
 }
 .model-selector--pill > .model-selector-trigger.prompt-btn {
+  justify-content: flex-start;
   width: auto;
   min-width: 0;
   max-width: 100%;
   gap: 6px;
-  padding: 0 4px;
+  padding: 0 4px 0 6px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  :where(html:not([data-liquid-glass='on'], [data-appearance-motion='reduced']), html:not([data-appearance-motion='reduced']) .canvas-drawing-root .react-flow__node) .model-selector--pill > .model-selector-trigger.prompt-btn:active:not(:disabled):not([data-glass-ready]) {
+    transform: scale(0.97);
+  }
 }
 .model-selector--pill:has(> .model-selector-clear:hover) > .model-selector-trigger {
   color: var(--theme-text);
@@ -151,10 +166,6 @@
   font-weight: 700;
   flex-shrink: 0;
 }
-.text-model-icon-badge {
-  background: var(--theme-border);
-  color: var(--theme-text-secondary);
-}
 .text-model-icon-mini {
   width: 24px;
   height: 24px;
@@ -171,19 +182,14 @@
 /* Vendor badges carry their own brand hue; tint and glyph are both derived from
    --badge-hue so the light theme can darken the glyph without losing the identity.
    厂商徽标各带品牌色，底色与字形都由 --badge-hue 推导，浅色主题下可只压暗字形而保留辨识度。 */
-.text-model-icon-badge[data-badge],
 .text-model-icon-mini[data-badge] {
   background: color-mix(in srgb, var(--badge-hue) 18%, transparent);
   color: var(--badge-hue);
 }
-[data-theme='light'] .text-model-icon-badge[data-badge],
 [data-theme='light'] .text-model-icon-mini[data-badge] {
   background: color-mix(in srgb, var(--badge-hue) 22%, transparent);
   color: color-mix(in srgb, var(--badge-hue) 62%, var(--theme-text));
 }
-.text-model-icon-badge[data-badge="OA"] { --badge-hue: #818cf8; }
-.text-model-icon-badge[data-badge="M"]  { --badge-hue: #a855f7; }
-.text-model-icon-badge[data-badge="AM"] { --badge-hue: #4ade80; }
 .text-model-icon-mini[data-badge="OA"]  { --badge-hue: #818cf8; }
 .text-model-icon-mini[data-badge="M"]   { --badge-hue: #a855f7; }
 .text-model-icon-mini[data-badge="AM"]  { --badge-hue: #4ade80; }
@@ -211,42 +217,12 @@
   display: block;
 }
 
-/* Workflow icon badge */
-.text-model-icon-wf {
-  width: 20px;
-  height: 20px;
-  border-radius: 4px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  background: var(--brand-alpha-15);
-  color: var(--brand-pale);
-}
-
-/* Workflow section empty state */
-.model-wf-empty {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 10px 8px;
-  color: var(--theme-text-muted);
-  font-size: 12px;
-}
-
 /* Workflow item dots */
 .wf-dot {
   width: 8px;
   height: 8px;
   border-radius: 50%;
   background: var(--brand-light);
-  margin: 5px;
-}
-.wf-none-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--theme-text-muted);
   margin: 5px;
 }
 
@@ -257,24 +233,6 @@
   left: 0;
   margin-bottom: 4px;
   transform-origin: bottom left;
-}
-/* 向上空间不足时 → 向下弹出 */
-.model-dropdown.drop-down {
-  bottom: auto;
-  top: 100%;
-  margin-bottom: 0;
-  margin-top: 4px;
-  transform-origin: top left;
-}
-
-/* 右边界溢出时 → 右对齐 */
-.model-dropdown.drop-align-right {
-  left: auto;
-  right: 0;
-  transform-origin: bottom right;
-}
-.model-dropdown.drop-down.drop-align-right {
-  transform-origin: top right;
 }
 
 /* ============================================

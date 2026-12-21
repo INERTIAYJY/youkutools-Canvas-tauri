@@ -1,6 +1,6 @@
 [package]
 name = "ai-canvas-tauri"
-version = "0.11.17"
+version = "0.11.28"
 edition = "2021"
 
 [lib]
@@ -30,9 +30,10 @@ required-features = ["tauri-channel-tests"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "=2.11.2", features = ["macos-private-api", "protocol-asset", "devtools", "unstable"] }
-tauri-plugin-fs = { version = "2", features = ["watch"] }
-tauri-plugin-dialog = "2"
+same-file = "1.0.6"
+tauri = { version = "=2.12.7", features = ["macos-private-api", "protocol-asset", "devtools", "unstable"] }
+tauri-plugin-fs = { version = "=2.7.1", features = ["watch"] }
+tauri-plugin-dialog = "=2.8.4"
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-shell = "2"
 tauri-plugin-drag = "2"
@@ -65,7 +66,7 @@ file-id = "=0.2.3"
 tar = "0.4"
 # Skill ZIP 导入复用锁文件中的版本，仅启用常用的 Deflate 解压。
 zip = { version = "=2.4.2", default-features = false, features = ["deflate-flate2"] }
-sevenz-rust = { version = "=0.6.1", default-features = false }
+sevenz-rust2 = { version = "=0.27.0", default-features = false }
 image = "0.25"
 # 参考 PNG 只做无损重编码，不启用命令行、并行或 Zopfli 功能。
 oxipng = { version = "=10.2.1", default-features = false }
@@ -80,7 +81,7 @@ symphonia = { version = "0.5", features = ["mp3", "aac", "isomp4"] }
 [target.'cfg(not(all(target_os = "macos", target_arch = "x86_64")))'.dependencies]
 ort = { version = "2.0.0-rc.12", features = ["download-binaries", "directml"], optional = true }
 
-# Mac：仅为主画布普通滚轮分流启用原生绑定，复用锁文件中的版本。
+# Mac：主画布原生交互复用锁文件中的绑定版本。
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "=0.6.4"
 block2 = "=0.6.2"
@@ -94,10 +95,27 @@ gtk = "=0.18.2"
 
 # Windows: DXGI 适配器枚举（GPU 探测用）+ 剪贴板 CF_HDROP 文件写入
 [target.'cfg(windows)'.dependencies]
-webview2-com = "=0.38.2"
-windows-core = "=0.61.2"
+webview2-com = "=0.39.1"
+wry = { version = "=0.57.3", default-features = false }
+windows-core = "=0.62.2"
 windows = { version = "0.58", features = [
+  "Foundation_Collections",
+  "Foundation_Numerics",
+  "Globalization",
+  "Graphics_Imaging",
+  "Graphics_DirectX",
+  "Media_Ocr",
+  "Storage_Streams",
+  "System",
+  "UI_Composition_Desktop",
+  "UI_ViewManagement",
   "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D_Fxc",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Gdi",
+  "Win32_UI_WindowsAndMessaging",
   "Win32_Graphics_Dwm",
   "Win32_System_DataExchange",
   "Win32_System_JobObjects",
@@ -107,11 +125,15 @@ windows = { version = "0.58", features = [
   "Win32_Storage_FileSystem",
   "Win32_Security",
   "Win32_Security_Authorization",
+  "Win32_Security_Cryptography",
   "Win32_UI_Shell",
   "Win32_System_Com",
+  "Win32_System_WinRT",
+  "Win32_System_WinRT_Composition",
   "Win32_Foundation",
 ] }
 
 # 保留锁定版本，以本地小补丁补齐 Channel 的 WebView 归属与 ACL 校验。
 [patch.crates-io]
 tauri = { path = "vendor/tauri" }
+wry = { path = "vendor/wry" }

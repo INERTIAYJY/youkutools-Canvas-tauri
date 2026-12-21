@@ -1,5 +1,5 @@
 /** ToAPIs 目录合同。仅绑定已核对的渠道协议，不按同名官方模型推断能力。
- * 资料入口：https://docs.toapis.com/docs/cn/api-reference/models（2026-10-18）。
+ * 资料入口：https://docs.toapis.com/docs/zh/api-reference/models（2026-12-01）。
  * 远端 /models 决定当前站点与 Key 的可用型号；此处不包含凭据或站点自动回退。
  */
 import type { ProviderModelSelection } from '../../../types';
@@ -13,6 +13,31 @@ import { getImageCapabilityTemplate, getVideoCapabilityTemplate } from '../model
 export const TOAPIS_TEXT_MODEL_IDS = [
   'gemini-3.8-flash', 'gemini-4-argon', 'qwen3.8-flash', 'deepseek-v4.1-flash',
   'gpt-6.1-sol', 'grok-4.7', 'qwen3.8-27b', 'claude-opus-5-5', 'glm-5.3-flash',
+  // 公开目录中明确支持 OpenAI Chat 的普通文本型号，按实际连接目录求交。
+  'claude-fable-5', 'claude-fable-5-1', 'claude-fable-5-1-official', 'claude-fable-5-2',
+  'claude-fable-5-official', 'claude-haiku-4-5', 'claude-haiku-4-5-official', 'claude-haiku-5-5',
+  'claude-opus-4-5-official', 'claude-opus-4-6', 'claude-opus-4-6-official', 'claude-opus-4-7',
+  'claude-opus-4-7-official', 'claude-opus-4-8', 'claude-opus-4-8-official', 'claude-opus-5',
+  'claude-opus-5-5-official', 'claude-opus-5-official', 'claude-sonnet-4-5-official', 'claude-sonnet-4-6',
+  'claude-sonnet-4-6-official', 'claude-sonnet-5', 'claude-sonnet-5-5', 'claude-sonnet-5-5-official',
+  'claude-sonnet-5-official', 'deepseek-flash', 'deepseek-v4-flash', 'deepseek-v4-pro',
+  'gemini-2.0-flash-lite-official', 'gemini-2.0-flash-official', 'gemini-2.5-flash-official',
+  'gemini-2.5-pro-official', 'gemini-3-flash-official', 'gemini-3-flash-preview-official',
+  'gemini-3-pro-official', 'gemini-3-pro-preview-official', 'gemini-3.1-flash-lite-official',
+  'gemini-3.1-flash-lite-preview-official', 'gemini-3.1-pro', 'gemini-3.1-pro-preview-official',
+  'gemini-3.5-flash-lite-official', 'gemini-3.5-flash-official', 'gemini-3.6-flash',
+  'gemini-3.6-flash-official', 'gemini-3.7-flash', 'gemini-3.7-flash-official', 'gemini-3.8-flash-official',
+  'gemini-4-argon-official', 'gemini-4-carbon', 'gemini-4-carbon-official', 'gemini-4-hydrogen',
+  'gemini-4-hydrogen-official', 'gemini-4-neon', 'glm-5', 'glm-5.1', 'glm-5.2', 'glm-5.3',
+  'gpt-4.1-mini-official', 'gpt-4.1-nano-official', 'gpt-4.1-official', 'gpt-4o-mini-official',
+  'gpt-4o-official', 'gpt-5-mini-official', 'gpt-5-nano-official', 'gpt-5.2-official',
+  'gpt-5.4-mini-official', 'gpt-5.4-nano-official', 'gpt-5.4-official', 'gpt-5.4-pro-official',
+  'gpt-5.5-official', 'gpt-5.5-pro-official', 'gpt-5.6-luna-official', 'gpt-5.6-sol',
+  'gpt-5.6-sol-official', 'gpt-5.6-terra', 'gpt-5.6-terra-official', 'gpt-6-astra', 'gpt-6-astra-official',
+  'gpt-6-luna-official', 'gpt-6-sol', 'gpt-6-sol-official', 'gpt-6.1-sol-official', 'gpt-6.1-terra',
+  'gpt-6.1-terra-official', 'gpt-6.2-astra', 'gpt-6.2-astra-official', 'gpt-6.2-sol',
+  'gpt-6.2-sol-official', 'grok-4.5', 'grok-4.6', 'kimi-k2.5', 'kimi-k2.6', 'kimi-k3', 'kimi-k3.1-pro',
+  'kimi-k3.1-pro-highspeed', 'MiniMax-M2.5', 'qwen3-max', 'qwen3.5-flash', 'qwen3.5-plus',
 ] as const;
 
 const RATIOS = ['1:1', '4:3', '3:4', '16:9', '9:16', '3:2', '2:3'];
@@ -55,7 +80,7 @@ function images(ids: string[], capability: ImageModelCapability, overrides: Mode
     size: '{{aspectRatio}}', image_urls: '{{imageUrls}}', ...overrides });
   return ids.map((id) => ({ id, name: id, provider: 'toapis', category: 'image',
     description: 'ToAPIs 异步图片任务；本地参考图先上传至所选站点',
-    inputModalities: ['text', 'image'],
+    inputModalities: capability.supportsImageReference === false ? ['text'] : ['text', 'image'],
     imageCapability: { supportsImageReference: true, supportsDataUrlReference: false,
       supportsBatch: false, maxBatchCount: 1, defaultRatio: '1:1', ...capability },
     executionProfile: { preset: 'custom', protocol: asyncProtocol('/images/generations', body) },
@@ -65,9 +90,19 @@ function images(ids: string[], capability: ImageModelCapability, overrides: Mode
 // VIP / official 的 size 是合法像素，而普通版 size 是比例。尺寸表只用于前者。
 const GPT_PIXEL_SIZES = getImageSizePresets('toapis-gpt-2.5');
 const K_RESOLUTIONS = { resolutions: ['1K', '2K', '4K'], defaultResolution: '1K' };
+const BANANA_3_CAPABILITY: ImageModelCapability = {
+  resolutions: ['1K', '2K', '4K', '8K'], defaultResolution: '1K',
+  ratios: ['auto', ...BANANA_WIDE_RATIOS], maxImageReferences: 14,
+};
 const METADATA_RESOLUTION: Body = { metadata: { resolution: '{{imageSize}}' } };
 const GPT_QUALITIES = ['low', 'medium', 'high'];
 const GPT_25_QUALITIES = ['auto', 'low', 'medium', 'high', 'xhigh', 'max'];
+const GPT_IMAGE_2_OVERRIDES: ImageModelCapability = {
+  resolutions: ['1k', '2k', '4k'], defaultResolution: '1k', ratios: GPT_RATIOS,
+  maxImageReferences: 14, supportsBatch: true, maxBatchCount: 8,
+};
+const GPT_IMAGE_2_REFERENCE_FIELDS: ModelProtocolVariables = { reference_images: '{{imageUrls}}', image_urls: undefined };
+const SEEDREAM_BATCH_OVERRIDES: ImageModelCapability = { maxImageReferences: 10, supportsBatch: true, maxBatchCount: 8 };
 
 /** 渠道未公布的像素、质量、背景和引用上限不能从同型号基础能力补齐。 */
 function channelImageCapability(
@@ -83,16 +118,33 @@ function channelImageCapability(
 }
 
 const IMAGE_MODELS: ProviderModelSelection[] = [
-  ...images(['gpt-image-2'], channelImageCapability('gpt-image-2', {
-    resolutions: ['1k', '2k', '4k'], defaultResolution: '1k', ratios: GPT_RATIOS,
-    maxImageReferences: 14, supportsBatch: true, maxBatchCount: 8,
-  }), { resolution: '{{imageSize}}', reference_images: '{{imageUrls}}', image_urls: undefined }),
+  // https://docs.toapis.com/docs/en/api-reference/images/minimax-h3-image/generation
+  ...images(['minimax-h3-image'], {
+    ...K_RESOLUTIONS, defaultResolution: '4K', ratios: ['auto', ...RATIOS, '21:9', '1:3', '3:1'], defaultRatio: 'auto',
+    maxImageReferences: 16, supportsBatch: true, maxBatchCount: 10, promptMaxCharacters: 32000,
+  }, { size: undefined, aspect_ratio: '{{aspectRatio}}', resolution: '{{imageSize}}' }),
+  // https://docs.toapis.cn/docs/zh/api-reference/images/grok-image/generation
+  ...images(['grok-image-2.0'], {
+    resolutions: ['1k'], defaultResolution: '1k', ratios: RATIOS,
+    qualities: ['low', 'medium'], defaultQuality: 'low', maxImageReferences: 5, promptMaxCharacters: 1000,
+  }, { size: undefined, n: 1, aspect_ratio: '{{aspectRatio}}', resolution: '{{imageSize}}', quality: '{{imageQuality}}' }),
+  // https://docs.toapis.com/docs/zh/api-reference/images/kling-image-4.0/generation
+  ...images(['kling-image-4.0'], {
+    resolutions: ['2K', '4K', '8K'], defaultResolution: '2K',
+    ratios: ['auto', ...RATIOS, '21:9'], defaultRatio: 'auto',
+    maxImageReferences: 10, supportsBatch: true, maxBatchCount: 9,
+  }, { size: undefined, aspect_ratio: '{{aspectRatio}}', resolution: '{{imageSize}}' }),
+  // https://docs.toapis.com/docs/zh/api-reference/images/kling-image-4.0-long/generation
+  ...images(['kling-image-4.0-long'], {
+    resolutions: ['1K', '2K'], defaultResolution: '1K', defaultRatio: undefined, supportsImageReference: false,
+  }, { size: undefined, image_urls: undefined, n: 1, skill: 'webpage', resolution: '{{imageSize}}' }),
+  ...images(['gpt-image-2'], channelImageCapability('gpt-image-2', GPT_IMAGE_2_OVERRIDES),
+    { resolution: '{{imageSize}}', ...GPT_IMAGE_2_REFERENCE_FIELDS }),
   // https://docs.toapis.com/docs/cn/api-reference/images/gpt-image-2-vip/generation
   ...images(['gpt-image-2-vip'], channelImageCapability('gpt-image-2', {
-    resolutions: ['1k', '2k', '4k'], defaultResolution: '1k', ratios: GPT_RATIOS,
-    maxImageReferences: 14, supportsBatch: true, maxBatchCount: 8,
+    ...GPT_IMAGE_2_OVERRIDES,
     qualities: GPT_QUALITIES, defaultQuality: 'medium',
-  }), { resolution: '{{imageSize}}', quality: '{{imageQuality}}', reference_images: '{{imageUrls}}', image_urls: undefined }),
+  }), { resolution: '{{imageSize}}', quality: '{{imageQuality}}', ...GPT_IMAGE_2_REFERENCE_FIELDS }),
   // https://docs.toapis.com/docs/cn/api-reference/images/gpt-image-2/official
   ...images(['gpt-image-2-official'], channelImageCapability('gpt-image-2', { ratios: GPT_RATIOS,
     maxImageReferences: 16, supportsBatch: true, maxBatchCount: 4,
@@ -109,6 +161,11 @@ const IMAGE_MODELS: ProviderModelSelection[] = [
     ratios: BANANA_RATIOS, dimensionPresets: GPT_PIXEL_SIZES,
     qualities: GPT_25_QUALITIES, defaultQuality: 'high', backgrounds: ['transparent'],
   }), { size: '{{size}}', quality: '{{imageQuality}}', background: '{{imageBackground}}' }),
+  ...images(['gpt-image-2.6-flare', 'gpt-image-2.6-sunburst'], channelImageCapability('gpt-image-2.6', {
+    ...K_RESOLUTIONS, ratios: ['auto', ...BANANA_RATIOS], qualities: ['high'], defaultQuality: 'high',
+    backgrounds: ['transparent'], maxImageReferences: 10,
+  }), { resolution: '{{imageSize}}', quality: 'high', background: '{{imageBackground}}',
+    reference_images: '{{imageUrls}}', image_urls: undefined }),
   // https://docs.toapis.com/docs/cn/api-reference/images/gpt-image-2.6-official/generation
   // 2.6 单独使用文档列出的比例名和分辨率，不沿用 2.5 的像素表或额外输出模式。
   ...images(['gpt-image-2.6-flare-official', 'gpt-image-2.6-sunburst-official'], channelImageCapability('gpt-image-2.6', {
@@ -120,6 +177,10 @@ const IMAGE_MODELS: ProviderModelSelection[] = [
   ...images(['gemini-nano-banana-2.1', 'gemini-nano-banana-2.1-vip', 'gemini-nano-banana-2.1-official'], channelImageCapability('nano-banana-2.1', {
     ratios: BANANA_WIDE_RATIOS, maxImageReferences: 14,
   }), METADATA_RESOLUTION),
+  // https://docs.toapis.cn/docs/zh/api-reference/images/gemini-nano-banana-3/generation
+  ...images(['gemini-nano-banana-3'], BANANA_3_CAPABILITY, { n: 1, ...METADATA_RESOLUTION }),
+  ...images(['gemini-nano-banana-3-official'], { ...BANANA_3_CAPABILITY, defaultResolution: '2K' },
+    { n: 1, quality: '{{imageSize}}' }),
   ...images(['gemini-3.1-flash-image-preview'], channelImageCapability('nano-banana-2', {
     resolutions: ['0.5K', '1K', '2K', '4K'], defaultResolution: '1K', ratios: BANANA_WIDE_RATIOS, maxImageReferences: 6,
   }), METADATA_RESOLUTION),
@@ -140,20 +201,20 @@ const IMAGE_MODELS: ProviderModelSelection[] = [
   ...images(['qwen-image-3.0', 'qwen-image-3.0-pro'], {
     resolutions: ['1K', '2K'], defaultResolution: '1K', ratios: RATIOS, maxImageReferences: 3,
   }, { resolution: '{{imageSize}}' }),
-  ...images(['doubao-seedream-4-0'], channelImageCapability('seedream-4', {
-    maxImageReferences: 10, supportsBatch: true, maxBatchCount: 8,
-  }), METADATA_RESOLUTION),
-  ...images(['doubao-seedream-4-5'], channelImageCapability('seedream-4.5', {
-    maxImageReferences: 10, supportsBatch: true, maxBatchCount: 8,
-  }), METADATA_RESOLUTION),
+  ...images(['doubao-seedream-4-0'], channelImageCapability('seedream-4', SEEDREAM_BATCH_OVERRIDES), METADATA_RESOLUTION),
+  ...images(['doubao-seedream-4-5'], channelImageCapability('seedream-4.5', SEEDREAM_BATCH_OVERRIDES), METADATA_RESOLUTION),
   ...images(['doubao-seedream-5-0'], channelImageCapability('seedream-5-lite', {
     resolutions: ['2K', '3K'], ratios: WIDE_RATIOS,
-    maxImageReferences: 10, supportsBatch: true, maxBatchCount: 8,
+    ...SEEDREAM_BATCH_OVERRIDES,
   }), METADATA_RESOLUTION),
   ...images(['doubao-seedream-5-0-pro'], channelImageCapability('seedream-5-pro', {
     resolutions: ['1K', '2K'], defaultResolution: '1K', ratios: WIDE_RATIOS,
-    maxImageReferences: 10, supportsBatch: true, maxBatchCount: 8,
+    ...SEEDREAM_BATCH_OVERRIDES,
   }), METADATA_RESOLUTION),
+  ...images(['doubao-seedream-5-5'], {
+    resolutions: ['1K', '1.5K', '2K', '3K'], defaultResolution: '2K',
+    ratios: [...RATIOS, '21:9'], maxImageReferences: 10,
+  }, { size: undefined, aspect_ratio: '{{aspectRatio}}', resolution: '{{imageSize}}' }),
   ...images(['flux-kontext-pro', 'flux-kontext-max'], {
     ratios: WIDE_RATIOS, maxImageReferences: 1, hasResolutionField: false,
   }, { n: 1 }),
@@ -171,6 +232,10 @@ const IMAGE_MODELS: ProviderModelSelection[] = [
 /** 保留数组元素与角色，不把第二张普通参考图当成尾帧。 */
 const videoRoles = [{ $forEach: '{{referenceVideoUrls}}', $value: { url: '{{referenceVideoUrls}}', role: 'reference_video' } }];
 const audioRoles = [{ $forEach: '{{referenceAudioUrls}}', $value: { url: '{{referenceAudioUrls}}', role: 'reference_audio' } }];
+const VIDEO_ROLE_REFERENCE_FIELDS: Body = {
+  image_with_roles: '{{imageWithRoles}}', video_with_roles: videoRoles, audio_with_roles: audioRoles,
+};
+const SEEDANCE_VIDEO_REFERENCE_FIELDS: Body = { ...VIDEO_ROLE_REFERENCE_FIELDS, generate_audio: '{{generateAudio}}' };
 const videoList = [{ $forEach: '{{referenceVideoUrls}}', $value: { video_url: '{{referenceVideoUrls}}' } }];
 const firstFrame = [{ $whenPresent: '{{firstImage}}', $value: '{{firstImage}}' }];
 const framePair = [...firstFrame, { $whenPresent: '{{lastImage}}', $value: '{{lastImage}}' }];
@@ -184,6 +249,11 @@ const FRAME_RATIOS: Pick<VideoModelCapability, 'inputModeCapabilities'> = {
     text: { ratios: SEEDANCE_RATIOS.filter((ratio) => ratio !== 'adaptive'), defaultRatio: '16:9' },
     keyframe: { ratios: ['adaptive'], defaultRatio: 'adaptive' },
   },
+};
+const SEEDANCE_20_STANDARD_FAST_OVERRIDES: VideoModelCapability = {
+  ratios: SEEDANCE_RATIOS, ...FRAME_RATIOS, automaticDurationValue: -1,
+  supportsStandaloneAudio: false, allowFrameAndReferenceMix: false,
+  maxVideoReferences: undefined, maxAudioReferences: undefined,
 };
 
 function channelVideoCapability(
@@ -208,24 +278,68 @@ function videos(ids: string[], capability: VideoModelCapability, overrides: Mode
 }
 
 const VIDEO_MODELS: ProviderModelSelection[] = [
-  ...videos(['seedance-2'], channelVideoCapability('seedance-2.0', {
-    ratios: SEEDANCE_RATIOS, ...FRAME_RATIOS, automaticDurationValue: -1,
-    supportsStandaloneAudio: false, allowFrameAndReferenceMix: false,
-    maxVideoReferences: undefined, maxAudioReferences: undefined,
-  }), { image_with_roles: '{{imageWithRoles}}', video_with_roles: videoRoles, audio_with_roles: audioRoles, generate_audio: '{{generateAudio}}' }),
-  ...videos(['seedance-2-fast'], channelVideoCapability('seedance-2.0-fast', {
-    ratios: SEEDANCE_RATIOS, ...FRAME_RATIOS, automaticDurationValue: -1,
-    supportsStandaloneAudio: false, allowFrameAndReferenceMix: false,
-    maxVideoReferences: undefined, maxAudioReferences: undefined,
-  }), { image_with_roles: '{{imageWithRoles}}', video_with_roles: videoRoles, audio_with_roles: audioRoles, generate_audio: '{{generateAudio}}' }),
+  // https://docs.toapis.com/docs/zh/api-reference/videos/kling-4.0/generation
+  // https://docs.toapis.com/docs/zh/api-reference/videos/kling-4.0-flash/generation
+  ...['kling-4.0', 'kling-4.0-flash'].flatMap((id) => {
+    const flash = id.endsWith('-flash');
+    return videos([id], {
+      operations: ['text-to-video', 'image-to-video', 'video-to-video'],
+      resolutions: flash ? ['720p'] : ['720p', '1080p', '4k'], defaultResolution: '720p',
+      ratios: ['auto', '16:9', '9:16', '1:1', '21:9'], defaultRatio: 'auto',
+      minDuration: 3, maxDuration: flash ? 20 : 30, defaultDuration: 5, promptMaxCharacters: 8000,
+      supportsKeyframes: true, allowFrameAndReferenceMix: false,
+      inputModeCapabilities: { keyframe: { ratioFromFirstFrame: true } },
+      maxImageReferences: 10, maxVideoReferences: 5,
+      inputConstraints: { promptMinCharacters: 1, referenceVideo: {
+        durationSeconds: { min: 3, max: flash ? 20 : 30 }, ...(flash ? { totalDurationSeconds: { max: 20 } } : {}),
+      } },
+    }, { image_urls: '{{referenceImageUrls}}', video_urls: '{{referenceVideoUrls}}', image_with_roles: '{{imageWithRoles}}' });
+  }),
+  // https://docs.toapis.com/docs/en/api-reference/videos/magi-2/generation
+  ...videos(['magi-2'], {
+    operations: ['text-to-video', 'image-to-video', 'video-to-video'],
+    resolutions: ['1080p'], defaultResolution: '1080p',
+    ratios: [...VIDEO_RATIOS, '21:9'], defaultRatio: '16:9',
+    minDuration: 4, maxDuration: 30, defaultDuration: 5, promptMaxCharacters: 8000,
+    supportsAudio: true, supportsStandaloneAudio: true, supportsKeyframes: true, allowFrameAndReferenceMix: false,
+    maxImageReferences: 10, maxVideoReferences: 5, maxAudioReferences: 5,
+    inputConstraints: { promptMinCharacters: 1,
+      referenceVideo: { durationSeconds: { min: 2, max: 30 }, totalDurationSeconds: { max: 30 } },
+      referenceAudio: { durationSeconds: { min: 2, max: 30 }, totalDurationSeconds: { max: 30 } },
+    },
+  }, { video_generation_mode: '{{parameters.generationMode}}', image_urls: '{{imageUrls}}', last_frame_url: '{{lastImage}}',
+    video_urls: '{{referenceVideoUrls}}', audio_urls: '{{referenceAudioUrls}}', generate_audio: '{{generateAudio}}' }),
+  // https://docs.toapis.com/docs/en/api-reference/videos/happywan/generation
+  ...videos(['happywan', 'happywan-prime'], {
+    operations: ['text-to-video', 'image-to-video', 'video-to-video'],
+    resolutions: ['480p', '720p', '1080p'], defaultResolution: '720p',
+    ratios: SEEDANCE_RATIOS, defaultRatio: 'adaptive',
+    minDuration: 2, maxDuration: 45, defaultDuration: 5, automaticDurationValue: -1,
+    supportsAudio: true, supportsStandaloneAudio: true, supportsKeyframes: true, allowFrameAndReferenceMix: false,
+    maxImageReferences: 50, maxVideoReferences: 10, maxAudioReferences: 10,
+    inputConstraints: { promptMinCharacters: 1,
+      referenceVideo: { width: { min: 240, max: 4096 }, durationSeconds: { min: 2, max: 45 },
+        totalDurationSeconds: { max: 45 } },
+      referenceAudio: { durationSeconds: { min: 2, max: 45 }, totalDurationSeconds: { max: 45 } },
+    },
+  }, { ...VIDEO_ROLE_REFERENCE_FIELDS, aspect_ratio: undefined, ratio: '{{aspectRatio}}',
+    audio: '{{generateAudio}}', reference_task_type: 'auto' }),
+  ...videos(['seedance-2'], channelVideoCapability('seedance-2.0', SEEDANCE_20_STANDARD_FAST_OVERRIDES), SEEDANCE_VIDEO_REFERENCE_FIELDS),
+  ...videos(['seedance-2-fast'], channelVideoCapability('seedance-2.0-fast', SEEDANCE_20_STANDARD_FAST_OVERRIDES), SEEDANCE_VIDEO_REFERENCE_FIELDS),
   ...videos(['seedance-2-mini'], channelVideoCapability('seedance-2.0-mini', {
     ratios: SEEDANCE_RATIOS, ...FRAME_RATIOS,
     supportsStandaloneAudio: false, allowFrameAndReferenceMix: false,
-  }), { image_with_roles: '{{imageWithRoles}}', video_with_roles: videoRoles, audio_with_roles: audioRoles, generate_audio: '{{generateAudio}}' }),
+  }), SEEDANCE_VIDEO_REFERENCE_FIELDS),
   ...videos(['seedance-2-5'], channelVideoCapability('seedance-2.5', {
     ratios: SEEDANCE_RATIOS, ...FRAME_RATIOS,
     defaultDuration: 5, allowFrameAndReferenceMix: false,
-  }), { image_with_roles: '{{imageWithRoles}}', video_with_roles: videoRoles, audio_with_roles: audioRoles, generate_audio: '{{generateAudio}}' }),
+  }), SEEDANCE_VIDEO_REFERENCE_FIELDS),
+  ...videos(['seedance-2-5-flash'], channelVideoCapability('seedance-2.5', {
+    resolutions: ['480p', '720p'], defaultResolution: '720p', ratios: SEEDANCE_RATIOS, ...FRAME_RATIOS,
+    minDuration: 4, maxDuration: 30, defaultDuration: 5, automaticDurationValue: -1,
+    supportsStandaloneAudio: true, allowFrameAndReferenceMix: false,
+    maxImageReferences: 10, maxVideoReferences: 5, maxAudioReferences: 5,
+  }), SEEDANCE_VIDEO_REFERENCE_FIELDS),
   ...videos(['seedance-2.5-ext'], channelVideoCapability('seedance-2.5', {
     resolutions: ['720p'], ratios: VIDEO_RATIOS, minDuration: 10, defaultDuration: 10,
     automaticDurationValue: undefined, inputModeCapabilities: undefined,
@@ -240,11 +354,15 @@ const VIDEO_MODELS: ProviderModelSelection[] = [
   ...videos(['MiniMax-H3'], channelVideoCapability('minimax-h3', {
     resolutions: ['768p', '2K'], ratios: SEEDANCE_RATIOS, ...FRAME_RATIOS,
     supportsAudio: undefined, supportsStandaloneAudio: false,
-  }), { image_with_roles: '{{imageWithRoles}}', video_with_roles: videoRoles, audio_with_roles: audioRoles }),
+  }), VIDEO_ROLE_REFERENCE_FIELDS),
+  ...videos(['MiniMax-H3-Highspeed', 'MiniMax-H3-Lite'], channelVideoCapability('minimax-h3', {
+    resolutions: ['480P', '768P'], defaultResolution: '768P', ratios: SEEDANCE_RATIOS, ...FRAME_RATIOS,
+    minDuration: 4, maxDuration: 15, supportsAudio: undefined, supportsStandaloneAudio: false,
+  }), VIDEO_ROLE_REFERENCE_FIELDS),
   ...videos(['MiniMax-H3-Max'], channelVideoCapability('minimax-h3-max', {
     ratios: SEEDANCE_RATIOS, ...FRAME_RATIOS,
     supportsAudio: undefined, supportsStandaloneAudio: false,
-  }), { image_with_roles: '{{imageWithRoles}}', video_with_roles: videoRoles, audio_with_roles: audioRoles }),
+  }), VIDEO_ROLE_REFERENCE_FIELDS),
   ...videos(['MiniMax-H3-Max-Turbo'], channelVideoCapability('minimax-h3-max', {
     operations: ['text-to-video', 'image-to-video'],
     ratios: SEEDANCE_RATIOS, ...FRAME_RATIOS,
@@ -302,6 +420,10 @@ const VIDEO_MODELS: ProviderModelSelection[] = [
     resolutions: ['720p'], defaultResolution: '720p', ratios: ['16:9', '9:16'], defaultRatio: '16:9',
     durations: [10], defaultDuration: 10, maxImageReferences: 5,
   }, { image_urls: '{{referenceImageUrls}}' }, '/videos'),
+  ...videos(['gemini-omni-1.2-flash-preview'], {
+    resolutions: ['720p'], defaultResolution: '720p', ratios: ['16:9', '9:16'], defaultRatio: '16:9',
+    minDuration: 4, maxDuration: 15, defaultDuration: 10, maxImageReferences: 5, allowFrameAndReferenceMix: false,
+  }, { image_urls: '{{referenceImageUrls}}', first_image_url: '{{firstImage}}', last_image_url: '{{lastImage}}' }),
   ...videos(['gemini-omni-1.1-flash-preview-vip'], {
     operations: ['text-to-video', 'image-to-video', 'video-to-video'], maxVideoReferences: 1,
     resolutions: ['360p', '720p', '1080p', '4k'], defaultResolution: '720p', ratios: ['16:9', '9:16'], defaultRatio: '16:9',
@@ -448,7 +570,7 @@ export function resolveToapisImageModelContract(
   return { executionProfile, imageCapability };
 }
 
-/** 仅匹配已适配合同及指定的九个文本 ID；绝不把目录中的未知媒体当作通用文本。 */
+/** 仅匹配已核对的对话与媒体合同，未知媒体不会归入文本。 */
 export function matchToapisCatalog(models: readonly ProviderModelSelection[]): ProviderModelSelection[] {
   return models.flatMap((remote) => {
     const known = MODEL_BY_ID.get(remote.id);
@@ -480,7 +602,11 @@ export function assertToapisVideoInput(request: CanonicalVideoRequest): void {
   const last = refs.images.filter((item) => item.role === 'last_frame');
   const ordinary = refs.images.filter((item) => item.role === 'reference');
   const fail = (reason: string): never => { throw new Error(`ToAPIs 模型“${id}”：${reason}。本次尚未提交生成请求`); };
-  if (last.length && !first.length) fail('尾帧必须与首帧一起设置');
+  const happyWan = id === 'happywan' || id === 'happywan-prime';
+  const kling4 = id === 'kling-4.0' || id === 'kling-4.0-flash';
+  if (!happyWan && id !== 'kling-4.0' && last.length && !first.length) fail('尾帧必须与首帧一起设置');
+  if (id === 'kling-4.0-flash' && last.length) fail('Flash 仅支持首帧');
+  if ((happyWan || kling4 || id === 'magi-2') && !Number.isInteger(output.durationSeconds)) fail('时长须为整秒');
   if (id.startsWith('MiniMax-H3') && refs.counts.total > 12) fail('图片、视频和音频参考素材合计最多 12 个');
   const framesOnly = ['MiniMax-H3-Max-Turbo', 'MiniMax-Hailuo-02', 'MiniMax-Hailuo-2.3',
     'MiniMax-Hailuo-2.3-Fast', 'kling-3.0-turbo', 'sora-2-official', 'viduq3-pro', 'viduq3-turbo', 'viduq3-pro-fast', 'wan2.6', 'wan2.6-flash'];
@@ -519,10 +645,18 @@ export function toapisVideoVariables(request: CanonicalVideoRequest, variables: 
   const hasFirst = refs.images.some((item) => item.role === 'first_frame');
   const result: ModelProtocolVariables = { ...variables, parameters: definedBody({
     generationType: refs.images.length ? hasFirst ? 'frame' : 'reference' : undefined,
-    generationMode: id === 'viduq4-preview' ? hasFirst ? undefined : 'reference_images_to_video'
+    generationMode: id === 'magi-2' ? hasFirst ? 'first_frame_image_to_video' : refs.counts.total ? 'reference_to_video' : 'text_to_video'
+      : id === 'viduq4-preview' ? hasFirst ? undefined : 'reference_images_to_video'
       : id === 'grok-video-1.5' ? hasFirst ? 'first_frame_image_to_video' : refs.images.length ? 'reference_images_to_video' : 'text_to_video' : undefined,
     action: refs.videos.length ? 'video-edit' : hasFirst ? 'image-to-video' : refs.images.length ? 'reference-to-video' : 'text-to-video',
   }) };
+  if (id === 'magi-2' && hasFirst) result.imageUrls = variables.firstImage ? [variables.firstImage] : undefined;
+  if (id === 'kling-4.0' || id === 'kling-4.0-flash') {
+    const frames = refs.images.filter(({ role }) => role === 'first_frame' || role === 'last_frame')
+      .map(({ url, role }) => ({ url, role }));
+    result.imageWithRoles = frames.length ? frames : undefined;
+    if (frames.length) result.aspectRatio = undefined;
+  }
   if (id === 'wan3.0-video') {
     const frames = refs.images.filter((item) => item.role !== 'reference').map(({ url, role }) => ({ url, role }));
     result.imageWithRoles = frames.length ? frames : undefined;

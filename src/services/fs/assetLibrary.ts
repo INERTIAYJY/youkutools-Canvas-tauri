@@ -9,6 +9,7 @@ import {
   joinPath,
   getBaseDir,
   getNativeProjectOwner,
+  getProjectDataDir,
   getConvertFileSrc,
   resolveUniqueDestPath,
   getFileCategory,
@@ -18,10 +19,15 @@ import {
 } from './core';
 import { moveToTrash } from './trash';
 import { getRelativeAssetPath, identifyAsset, identifyAssetBatch } from './assetIndex';
-import { getAllAssetIndexes, getAssetIndexByPath, putAssetIndex, type AssetIndexRecord } from '../indexedDbService';
-import { mediaFileAllocationKey, retiredMediaPaths } from '../indexedDb/mediaRelocations';
+import { AssetScanRelocationChanged, createScanNativeAssetPathLookup, getAllAssetIndexes, getAssetIndexByPath,
+  loadProjectAssetPathLookup, putAssetIndex, putAssetIndexes, type AssetIndexRecord, type NativeAssetPathLookup } from '../indexedDbService';
+import { GLOBAL_ASSET_MOVE_DOMAIN, globalAssetMoveRevision, mediaFileAllocationKey, pendingAssetMoveTargets, readPendingMediaRelocations, retiredMediaPaths,
+  type MediaRelocation } from '../indexedDb/mediaRelocations';
 import { decodeDataUrlBytesAsync } from '../mediaDataUrl';
+import { withManagedOriginal } from './managedOriginal';
+import { isProjectAgentInternalFile, isProjectAgentWorkspaceDirectory } from '../../utils/agentProjectWorkspace';
 import { isNativeMediaPendingFile } from '../../utils/nativeMediaPendingFile';
+import { isNativeProjectBindingFile } from '../../utils/nativeProjectBindingFile';
 
 /** 仅用于目录浏览的运行时条目，不写入资产索引或持久化配置。 */
 export interface AssetFolderEntry {
@@ -69,9 +75,28 @@ function comparablePath(path: string): string {
   return /^[a-z]:\//i.test(normalized) || normalized.startsWith('//') ? normalized.toLowerCase() : normalized;
 }
 
+/** 同名替换可能连内容都一样，续办回收时还要认出最初的磁盘文件。 */
+export function assetMoveSourceStamp(info: Awaited<ReturnType<typeof stat>>): string | undefined {
+  const fields = [info.birthtime?.getTime(), info.mtime?.getTime(), info.dev, info.ino];
+  return fields.some((field) => field != null) ? JSON.stringify(fields) : undefined;
+}
+
+async function directoryHasNativeProjectBinding(directory: string): Promise<boolean> {
+  // 只检查目录条目名称，项目归属标记的内容由原生仓储管理。
+  return (await readDir(directory)).some((entry) => isNativeProjectBindingFile(entry.name));
+}
+
+/** 直接登记项目子目录时仍检查其所在作品的归属边界。 */
+export async function hasNativeAssetRootAncestor(path: string): Promise<boolean> {
+  const base = await getBaseDir();
+  const relative = base && getRelativeAssetPath(path, base);
+  if (!base || !relative || relative.split('/').some((part) => !part || part === '.' || part === '..')) return false;
+  return directoryHasNativeProjectBinding(joinPath(base, relative.split('/')[0]));
+}
+
 /** 按实际父目录筛选，兼容 Windows 分隔符和重复登记的父/子目录。 */
 export function selectAssetFolderFiles(files: AssetFileEntry[], selection: AssetFolderSelection): AssetFileEntry[] {
-  const visible = files.filter((file) => !isNativeMediaPendingFile(file.path));
+  const visible = files.filter((file) => !isNativeMediaPendingFile(file.path) && !isNativeProjectBindingFile(file.path));
   if (selection.kind === 'all') return visible;
   if (selection.kind === 'global') return visible.filter((file) => file.source === 'global' && !file.relativePath?.includes('/'));
   const directory = comparablePath(`${selection.rootPath.replace(/[\\/]+$/, '')}/${selection.relativePath}`);
@@ -131,7 +156,11 @@ export async function resolveAssetFolderDirectory(selection: AssetFolderSelectio
   if (selection.relativePath && selection.relativePath.split(/[\\/]/).some((part) => !part || part === '.' || part === '..' || part.includes(':'))) {
     throw new Error('文件夹相对路径无效');
   }
-  return selection.relativePath ? joinPath(selection.rootPath, selection.relativePath) : selection.rootPath;
+  const directory = selection.relativePath ? joinPath(selection.rootPath, selection.relativePath) : selection.rootPath;
+  if (await hasNativeAssetRootAncestor(directory) || await directoryHasNativeProjectBinding(directory)) {
+    throw new Error('请在项目资源库中管理此文件夹');
+  }
+  return directory;
 }
 
 export async function createAssetSubfolder(selection: AssetFolderSelection, roots: readonly string[], name: string): Promise<string> {
@@ -159,14 +188,25 @@ export async function scanDirectoryFiles(
     excludedRootDirectories?: readonly string[]; excludedDirectories?: readonly string[];
     source?: 'project' | 'folder' | 'global'; projectId?: string;
   } = {},
+  sharedNativePathLookup?: NativeAssetPathLookup,
 ): Promise<AssetDirectoryScanResult> {
   throwIfScanAborted(opts.signal);
   if (!isTauriEnv()) return { files: [], folders: [], truncated: false, complete: false, failedDirectories: 0, failedFiles: 0 };
+  const projectScan = opts.source === 'project';
+  if (!projectScan && await hasNativeAssetRootAncestor(rootDir)) {
+    throwIfScanAborted(opts.signal);
+    return { files: [], folders: [], truncated: false, complete: true, failedDirectories: 0, failedFiles: 0 };
+  }
+  const nativePathLookup = projectScan ? undefined : sharedNativePathLookup ?? createScanNativeAssetPathLookup(opts.signal);
   const maxFiles = opts.maxFiles ?? 3000;
   const maxDepth = opts.maxDepth ?? 8;
   const maxDirectories = Math.max(1, opts.maxDirectories ?? 3000);
   const excludedFiles = new Set((opts.excludedFilePaths ?? []).map(comparablePath));
-  const retiredPaths = opts.source === 'project' ? await retiredMediaPaths() : undefined;
+  const retiredPaths = projectScan ? await retiredMediaPaths() : undefined;
+  const nativeOwner = projectScan && opts.projectId ? getNativeProjectOwner(opts.projectId) : undefined;
+  let scopedLookup: ReturnType<typeof loadProjectAssetPathLookup> | undefined;
+  let confirmedOwnerRoot: Promise<boolean> | undefined;
+  let retiredCanvasIds: Promise<Set<string>> | undefined;
   throwIfScanAborted(opts.signal);
   const indexedFilePaths = new Map<string, string>();
   let indexedAliases: Map<string, AssetIndexRecord | null> | undefined;
@@ -201,10 +241,19 @@ export async function scanDirectoryFiles(
     name: rootDir.split(/[\\/]/).filter(Boolean).pop() || rootDir, fileCount: 0, availability: 'unscanned',
   };
   const folders: AssetFolderEntry[] = [root];
+  const projectFolders = new Set<AssetFolderEntry>();
   const stack: { dir: string; depth: number; folder: AssetFolderEntry }[] = [{ dir: rootDir, depth: 0, folder: root }];
   let truncated = false;
   let failedDirectories = 0;
   let failedFiles = 0;
+  let sourceRevision = -1;
+  let journalVersion: number | undefined;
+  const retryMovedFiles = (error: unknown): undefined => {
+    if (!(error instanceof AssetScanRelocationChanged)) throw error;
+    sourceRevision = -1;
+    return undefined;
+  };
+  let pendingSources: Map<string, MediaRelocation['assetMove']> | undefined;
 
   while (stack.length > 0 && out.length < maxFiles) {
     throwIfScanAborted(opts.signal);
@@ -220,13 +269,15 @@ export async function scanDirectoryFiles(
       continue;
     }
     throwIfScanAborted(opts.signal);
+    if (!projectScan && entries.some((entry) => isNativeProjectBindingFile(entry.name))) {
+      projectFolders.add(folder);
+      continue;
+    }
     // 不跟随符号链接扩大外部目录授权或形成遍历环。
-    const fileEntries: typeof entries = [];
+    let fileEntries: typeof entries = [];
     for (const entry of entries) {
-      if (!entry.isFile || entry.isSymlink || isNativeMediaPendingFile(entry.name)) continue;
-      // 原生归属标记不是用户素材；删除它会让整个作品根无法验证。
-      if (depth === 0 && entry.name === '.ai-canvas-native-project.json'
-        && opts.projectId && getNativeProjectOwner(opts.projectId)) continue;
+      if (!entry.isFile || entry.isSymlink || isNativeMediaPendingFile(entry.name) || isNativeProjectBindingFile(entry.name)) continue;
+      if (projectScan && isProjectAgentInternalFile(folder.relativePath ? `${folder.relativePath}/${entry.name}` : entry.name)) continue;
       const filePath = getFilePath(dir, entry.name);
       if (excludedFiles.has(comparablePath(filePath))) continue;
       if (retiredPaths?.has(mediaFileAllocationKey(filePath))) {
@@ -247,13 +298,28 @@ export async function scanDirectoryFiles(
       }
       fileEntries.push(entry);
     }
+    if (!projectScan && fileEntries.length) {
+      // 先拿到这一层的目录项，再排除未发布的目标、识别刚进入待回收状态的原件。
+      const pending = await pendingAssetMoveTargets();
+      throwIfScanAborted(opts.signal);
+      if (pending.size) fileEntries = fileEntries.filter((entry) =>
+        !pending.has(mediaFileAllocationKey(getFilePath(dir, entry.name))));
+    }
     const subDirs = entries.filter((e) => e.isDirectory && !e.isSymlink
       && !opts.excludedDirectories?.includes(e.name)
+      && !isNativeProjectBindingFile(e.name)
+      && !(opts.source === 'project' && isProjectAgentWorkspaceDirectory(folder.relativePath ? `${folder.relativePath}/${e.name}` : e.name))
       && !(depth === 0 && opts.excludedRootDirectories?.includes(e.name)));
 
     const initialFileCount = out.length;
     const statBatchSize = 12;
-    for (let offset = 0; offset < fileEntries.length && out.length < maxFiles; offset += statBatchSize) {
+    batches: for (let offset = 0; offset < fileEntries.length && out.length < maxFiles; offset += statBatchSize) {
+      if (!projectScan && sourceRevision !== globalAssetMoveRevision) {
+        sourceRevision = globalAssetMoveRevision;
+        const { moves, version } = await readPendingMediaRelocations(GLOBAL_ASSET_MOVE_DOMAIN);
+        journalVersion = version;
+        pendingSources = moves.length ? new Map(moves.map((move) => [comparablePath(move.oldPath), move.assetMove])) : undefined;
+      }
       throwIfScanAborted(opts.signal);
       const batchEntries = fileEntries.slice(offset, offset + statBatchSize);
       const statResults = await Promise.all(batchEntries.map(async (e) => {
@@ -262,7 +328,12 @@ export async function scanDirectoryFiles(
           const s = await stat(filePath);
           const createdAt = s.birthtime?.getTime();
           const modifiedAt = s.mtime?.getTime();
+          const receipt = pendingSources?.get(comparablePath(filePath));
+          const awaitingRecycle = receipt && receipt.totalBytes === s.size
+            && (!receipt.sourceStamp || receipt.sourceStamp === assetMoveSourceStamp(s))
+            && !await getAssetIndexByPath(filePath, nativePathLookup);
           return { name: e.name, filePath, size: s.size ?? 0, mtimeMs: modifiedAt ?? 0,
+            awaitingRecycle,
             createdAt: Number.isFinite(createdAt) ? createdAt : undefined,
             modifiedAt: Number.isFinite(modifiedAt) ? modifiedAt : undefined };
         } catch {
@@ -270,20 +341,36 @@ export async function scanDirectoryFiles(
         }
       }));
       throwIfScanAborted(opts.signal);
+      if (!projectScan && sourceRevision !== globalAssetMoveRevision) {
+        // 读取属性时刚有移动提交，按新日志重新判断这一批，再登记身份。
+        offset -= statBatchSize;
+        continue;
+      }
       const batch: AssetFileEntry[] = [];
       // 首批仍逐项发布首个结果；后续普通扫描合并已知身份刷新，精确项目扫描保留原隔离流程。
       const validResults = statResults.filter((entry): entry is NonNullable<typeof entry> => entry !== null)
         .slice(0, maxFiles - out.length);
+      const indexable = pendingSources ? validResults.filter((entry) => !entry.awaitingRecycle) : validResults;
+      let exactByPath: Map<string, AssetIndexRecord | undefined> | undefined;
+      if (nativeOwner && opts.projectIdentityScope && validResults.length) {
+        const lookup = await (scopedLookup ??= loadProjectAssetPathLookup(nativeOwner, stripVerbatimPrefix(rootDir), opts.signal));
+        const indexed = await lookup(validResults.map((entry) => entry.filePath));
+        exactByPath = new Map(validResults.map((entry, index) => [entry.filePath, indexed[index]]));
+      }
       const batchIdentities = out.length > 0 && !opts.projectIdentityScope
-        ? await identifyAssetBatch(validResults.map((entry) => ({ path: entry.filePath, options: {
+        ? await identifyAssetBatch(indexable.map((entry) => ({ path: entry.filePath, options: {
             rootPath: rootDir, source: opts.source ?? 'folder', projectId: opts.projectId,
             size: entry.size, mtimeMs: entry.mtimeMs,
-          } })), opts.signal)
+          } })), opts.signal, journalVersion, nativePathLookup).catch(retryMovedFiles)
         : undefined;
+      if (!projectScan && sourceRevision !== globalAssetMoveRevision) {
+        offset -= statBatchSize;
+        continue;
+      }
       const identitiesByPath = batchIdentities
-        ? new Map(validResults.map((entry, index) => [entry.filePath, batchIdentities[index]])) : undefined;
+        ? new Map(indexable.map((entry, index) => [entry.filePath, batchIdentities[index]])) : undefined;
       throwIfScanAborted(opts.signal);
-      for (const r of statResults) {
+      for (const [entryIndex, r] of statResults.entries()) {
         if (!r) { failedFiles++; continue; }
         if (out.length >= maxFiles) { truncated = true; break; }
         throwIfScanAborted(opts.signal);
@@ -291,17 +378,65 @@ export async function scanDirectoryFiles(
         const assetUrl = CATEGORY_EXTENSIONS.image.includes(ext) && convertFileSrc ? convertFileSrc(r.filePath) : undefined;
         let assetId: string | undefined;
         let existingIdentity: AssetIndexRecord | undefined;
+        let retiredAssetOwner: string | undefined;
         if (opts.projectIdentityScope) {
           const relativePath = getRelativeAssetPath(r.filePath, rootDir);
           if (opts.source !== 'project' || !opts.projectId || !opts.projectIdentityScope.includes(opts.projectId) || !relativePath) {
             throw new Error('项目文件身份范围无效，请重新预览');
           }
-          const indexed = await getAssetIndexByPath(r.filePath);
+          let indexed = exactByPath ? exactByPath.get(r.filePath) : await getAssetIndexByPath(r.filePath);
+          if (indexed?.source === 'folder' && indexed.projectId === undefined && !indexed.assetId.startsWith('na2-')
+            && indexed.rootPath && indexed.relativePath && !retiredPaths?.has(mediaFileAllocationKey(indexed.path))
+            && getRelativeAssetPath(indexed.path, indexed.rootPath) === indexed.relativePath
+            && nativeOwner && opts.projectIdentityScope.includes(nativeOwner)) {
+            // 只在原生绑定复核后的作品主根修补同一物理路径的旧外部投影，保留原素材 ID 和标签。
+            confirmedOwnerRoot ??= getProjectDataDir(nativeOwner).then((directory) => !!directory
+              && comparablePath(directory) === comparablePath(rootDir)).catch(() => false);
+            if (await confirmedOwnerRoot) {
+              throwIfScanAborted(opts.signal);
+              const [reclaimed] = await putAssetIndexes([{ ...indexed, source: 'project', projectId: nativeOwner,
+                rootPath: stripVerbatimPrefix(rootDir).replace(/\\/g, '/'), relativePath }], { expectedFolderProjection: indexed });
+              indexed = reclaimed;
+              existingIdentity = reclaimed;
+            }
+          }
           if (indexed && (indexed.source !== 'project' || !indexed.projectId || !opts.projectIdentityScope.includes(indexed.projectId))) {
-            throw new Error('项目文件包含其他来源的资产身份，请先复制为独立项目资产');
+            const indexRoot = indexed.rootPath;
+            const nestedRoot = indexRoot && getRelativeAssetPath(indexRoot, rootDir);
+            const indexedRelativePath = indexRoot && getRelativeAssetPath(indexed.path, indexRoot);
+            if (!nativeOwner || !opts.projectIdentityScope.includes(nativeOwner) || indexed.source !== 'project' || !indexed.projectId
+              || !indexRoot || (comparablePath(indexRoot) !== comparablePath(rootDir)
+                && (!nestedRoot || nestedRoot.split('/').some((part) => !part || part === '.' || part === '..')))
+              || comparablePath(indexed.path) !== comparablePath(r.filePath)
+              || !indexedRelativePath || indexedRelativePath !== indexed.relativePath) {
+              throw new Error('项目文件包含其他来源的资产身份，请先复制为独立项目资产');
+            }
+            confirmedOwnerRoot ??= getProjectDataDir(nativeOwner).then((directory) => !!directory
+              && comparablePath(directory) === comparablePath(rootDir)).catch(() => false);
+            retiredCanvasIds ??= import('../indexedDb/nativeProjectRepository').then(async ({ listNativeRetiredCanvasIds }) =>
+              new Set(await listNativeRetiredCanvasIds(nativeOwner, { signal: opts.signal })));
+            const [rootConfirmed, retired] = await Promise.all([confirmedOwnerRoot, retiredCanvasIds]);
+            throwIfScanAborted(opts.signal);
+            if (!rootConfirmed || !retired.has(indexed.projectId)) throw new Error('项目文件包含其他来源的资产身份，请先复制为独立项目资产');
+            // 分集删除只退役画布，文件继续属于同一作品。沿用原索引，仅将展示归属收敛到作品。
+            retiredAssetOwner = nativeOwner;
+            existingIdentity = indexed;
           }
           assetId = indexed?.assetId ?? crypto.randomUUID();
           if (indexed && opts.preserveProjectIdentity) {
+            if (nativeOwner && opts.projectIdentityScope.includes(nativeOwner) && indexed.path === r.filePath
+              && !indexed.assetId.startsWith('na2-') && indexed.rootPath === undefined && indexed.relativePath === undefined) {
+              confirmedOwnerRoot ??= getProjectDataDir(nativeOwner).then((directory) => !!directory
+                && comparablePath(directory) === comparablePath(rootDir)).catch(() => false);
+              if (await confirmedOwnerRoot) {
+                throwIfScanAborted(opts.signal);
+                // 文件与归属已核实，补齐旧索引缺少的定位字段。
+                [indexed] = await putAssetIndexes([{ ...indexed,
+                  rootPath: stripVerbatimPrefix(rootDir).replace(/\\/g, '/'), relativePath,
+                }], { repairMissingProjectLocation: true });
+                throwIfScanAborted(opts.signal);
+              }
+            }
             if (!indexed.rootPath || !getRelativeAssetPath(r.filePath, indexed.rootPath)
               || comparablePath(indexed.rootPath) !== comparablePath(rootDir) && !getRelativeAssetPath(indexed.rootPath, rootDir)) {
               throw new Error('项目文件的素材根与当前项目不一致，请先修复身份');
@@ -318,20 +453,32 @@ export async function scanDirectoryFiles(
             throwIfScanAborted(opts.signal);
           }
         }
-        const identity = identitiesByPath?.get(r.filePath) ?? await identifyAsset(r.filePath, {
+        const retiredIdentity = retiredAssetOwner ? existingIdentity : undefined;
+        // 原素材 ID 已属于目标副本；原件仍可拖到目标目录续办回收，无须给它登记第二个 ID。
+        const identity = r.awaitingRecycle ? undefined : retiredIdentity ?? identitiesByPath?.get(r.filePath) ?? await identifyAsset(r.filePath, {
           assetId,
+          ...(nativePathLookup && { nativePathLookup }),
           rootPath: existingIdentity?.rootPath ?? rootDir,
           source: opts.source ?? 'folder',
           projectId: existingIdentity?.projectId ?? opts.projectId,
           size: r.size,
           mtimeMs: r.mtimeMs,
-        });
+        }, journalVersion).catch(retryMovedFiles);
         throwIfScanAborted(opts.signal);
+        if (!projectScan && sourceRevision !== globalAssetMoveRevision) {
+          // 前面的条目可能已经显示，从本文件重新读取，避免重复发布同一张卡片。
+          if (batch.length) opts.onFiles?.(batch);
+          offset += entryIndex - statBatchSize;
+          continue batches;
+        }
+        if (!projectScan && identity?.source === 'project') continue;
+        const ownerProjectId = retiredAssetOwner ?? identity?.projectId;
         const file: AssetFileEntry = {
-          assetId: identity.assetId,
+          assetId: identity?.assetId,
+          ...(projectScan && ownerProjectId ? { ownerProjectId } : {}),
           name: r.name,
           path: r.filePath,
-          relativePath: identity.relativePath,
+          relativePath: identity ? identity.relativePath : getRelativeAssetPath(r.filePath, rootDir),
           assetUrl,
           size: r.size,
           createdAt: r.createdAt,
@@ -374,7 +521,7 @@ export async function scanDirectoryFiles(
   }
   throwIfScanAborted(opts.signal);
   truncated ||= stack.length > 0;
-  return { files: out, folders, truncated, complete: !truncated && failedDirectories === 0 && failedFiles === 0,
+  return { files: out, folders: folders.filter((folder) => !projectFolders.has(folder)), truncated, complete: !truncated && failedDirectories === 0 && failedFiles === 0,
     failedDirectories, failedFiles };
 }
 
@@ -397,13 +544,14 @@ export async function listExternalFolderContents(
 ): Promise<{ files: AssetFileEntry[]; folders: AssetFolderEntry[]; truncated: boolean }> {
   throwIfScanAborted(opts.signal);
   if (!isTauriEnv()) return { files: [], folders: [], truncated: false };
+  const nativePathLookup = createScanNativeAssetPathLookup(opts.signal);
   const results = await Promise.all(roots.map(async (root) => {
     const withFolderRoot = (file: AssetFileEntry): AssetFileEntry => ({ ...file, source: 'folder', folderRoot: root });
     const result = await scanDirectoryFiles(root, {
       maxFiles: opts.maxFilesPerFolder, maxDepth: opts.maxDepth, maxDirectories: opts.maxDirectories,
       source: 'folder', signal: opts.signal,
       onFiles: opts.onFiles ? (batch) => opts.onFiles?.(batch.map(withFolderRoot)) : undefined,
-    });
+    }, nativePathLookup);
     return { ...result, files: result.files.map(withFolderRoot) };
   }));
   throwIfScanAborted(opts.signal);
@@ -421,14 +569,31 @@ export async function listExternalFolderFiles(
 ): Promise<AssetFileEntry[]> {
   if (!isTauriEnv() || folders.length === 0) return [];
   const perFolder = opts.maxFilesPerFolder ?? 3000;
+  const nativePathLookup = createScanNativeAssetPathLookup();
   const results = await Promise.all(
     folders.map(async (folder) => {
       if (!(await exists(folder).catch(() => false))) return [];
-      const files = await walkDirectoryFiles(folder, { maxFiles: perFolder });
+      const { files } = await scanDirectoryFiles(folder, { maxFiles: perFolder, source: 'folder' }, nativePathLookup);
       return files.map((f) => ({ ...f, source: 'folder' as const, folderRoot: folder }));
     }),
   );
   return results.flat();
+}
+
+/** 全局库以整个 file 根为复用范围。用户登记的外部文件夹仍然按指定目录复制。 */
+async function saveLibraryOriginal(source: string | Uint8Array, name: string, directory: string, globalRoot?: string): Promise<string> {
+  const publish = async (proof?: { bytes: number; sha256: string }) => {
+    const path = await resolveUniqueDestPath(directory, name);
+    if (typeof source !== 'string') {
+      await writeFile(path, source, { createNew: true });
+      return path;
+    }
+    const { copyLocalFileStreamed } = await import('../fileService');
+    return (proof ? await copyLocalFileStreamed(source, path, { expectedContent: proof })
+      : await copyLocalFileStreamed(source, path)).path;
+  };
+  if (!globalRoot) return publish();
+  return (await withManagedOriginal({ root: globalRoot, scope: 'global', source, fileName: name }, publish)).path;
 }
 
 /** 选择本地文件（可多选）拷贝到指定资产目录；未指定时沿用全局 file 根目录。 */
@@ -440,14 +605,15 @@ export async function addAssetFilesToGlobal(
   if (!selected) return 0;
   const paths = Array.isArray(selected) ? selected : [selected];
   const destDir = await resolveAssetFolderDirectory(selection, roots);
+  const global = await getGlobalFilesDir();
+  const managed = global && (selection.kind === 'global' || selection.kind === 'folder'
+    && comparablePath(selection.rootPath) === comparablePath(global)) ? global : undefined;
 
   let count = 0;
   for (const src of paths) {
     try {
       const fileName = src.split(/[\\/]/).pop() || 'file';
-      const destPath = await resolveUniqueDestPath(destDir, fileName);
-      const { copyLocalFileStreamed } = await import('../fileService');
-      await copyLocalFileStreamed(src, destPath);
+      await saveLibraryOriginal(src, fileName, destDir, managed);
       count++;
     } catch (err) {
       console.error('Failed to add file to global:', src, err);
@@ -460,7 +626,10 @@ export async function addAssetFilesToGlobal(
 export async function pickAssetFolder(): Promise<string | null> {
   if (!isTauriEnv()) return null;
   const selected = await open({ directory: true, title: '添加本地文件夹' });
-  if (!selected || Array.isArray(selected)) return typeof selected === 'string' ? selected : null;
+  if (typeof selected !== 'string') return null;
+  if (await hasNativeAssetRootAncestor(selected) || await directoryHasNativeProjectBinding(selected)) {
+    throw new Error('请在项目资源库中管理此文件夹');
+  }
   return selected;
 }
 
@@ -472,9 +641,7 @@ export async function saveToPermanent(filePath: string): Promise<string | null> 
 
   try {
     const fileName = filePath.split(/[\\/]/).pop() || 'file';
-    const destPath = await resolveUniqueDestPath(destDir, fileName);
-    const { copyLocalFileStreamed } = await import('../fileService');
-    return (await copyLocalFileStreamed(filePath, destPath)).path;
+    return await saveLibraryOriginal(filePath, fileName, destDir, destDir);
   } catch (err) {
     console.error('Failed to save file to permanent:', filePath, err);
     return null;
@@ -483,7 +650,7 @@ export async function saveToPermanent(filePath: string): Promise<string | null> 
 
 /**
  * 将 asset entry 保存到永久目录 — 支持磁盘文件和 data URL 两种来源
- * virtual:// 路径会从 entry.assetUrl（data URL）解码写入
+ * 节点和资产库的虚拟条目从 entry.assetUrl（data URL）解码写入。
  */
 export async function saveAssetToPermanent(
   entry: AssetFileEntry,
@@ -491,17 +658,16 @@ export async function saveAssetToPermanent(
   if (!isTauriEnv()) return null;
 
   // 虚拟路径：从 data URL 解码写入
-  if (entry.path.startsWith('virtual://')) {
+  if (entry.path.startsWith('virtual://') || entry.path.startsWith('node://')) {
     if (!entry.assetUrl || !entry.assetUrl.startsWith('data:')) return null;
     const destDir = await ensureGlobalFilesDir();
     if (!destDir) return null;
 
     try {
-      const destPath = await resolveUniqueDestPath(destDir, entry.name);
-
+      const name = entry.name.split(/[\\/]/).pop();
+      if (!name || name === '.' || name === '..') return null;
       const bytes = await decodeDataUrlBytesAsync(entry.assetUrl);
-      await writeFile(destPath, bytes);
-      return destPath;
+      return await saveLibraryOriginal(bytes, name, destDir, destDir);
     } catch (err) {
       console.error('Failed to save virtual asset to permanent:', entry.name, err);
       return null;

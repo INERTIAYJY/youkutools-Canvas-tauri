@@ -14,7 +14,7 @@
 
 AI Canvas Tauri organizes text, images, video, audio, frame-by-frame animation, Markdown, shot lists, 360° panoramas and hand-drawn notes into connectable canvas nodes. In a single project you can orchestrate generation pipelines, manage characters, scenes, props and local media assets, run ComfyUI workflows, and use the conversational assistant to query or modify the canvas, generate media, dispatch read-only sub-agents, read authorized files, and accumulate project memory. Projects can also be split into series and episodes — each episode of an AI short drama gets its own canvas, while the character library and assets are shared across the whole series.
 
-![Version](https://img.shields.io/badge/version-0.11.9-6366f1)
+![Version](https://img.shields.io/badge/version-0.11.27-6366f1)
 ![Tauri](https://img.shields.io/badge/Tauri-2-24c8db)
 ![React](https://img.shields.io/badge/React-19-61dafb)
 ![React Flow](https://img.shields.io/badge/React_Flow-12-ff0072)
@@ -63,13 +63,30 @@ If AI Canvas helps you create, you can [support the project on Afdian](https://i
       <sub>Models, versions, pricing, offers and access are subject to RunningHub's official information and your account permissions.</sub>
     </td>
   </tr>
+  <tr>
+    <td align="center" width="140">
+      <a href="https://metaso.cn/minimax-h3/?s=tauri"><img src="doc/images/sponsors/metasota-logo.png" alt="Meta Sota" width="120"></a><br>
+      <a href="https://metaso.cn/minimax-h3/?s=tauri"><strong>Meta Sota</strong></a>
+    </td>
+    <td>
+      <strong>MiniMax H3 Video Generation API | Meta Sota</strong>
+      <ul>
+        <li>Powered by <strong>8,000 GPUs</strong>, with rates starting at <strong>CNY 0.01/second</strong> for 768p and <strong>CNY 0.016/second</strong> for 1080p.</li>
+        <li>Generate videos up to <strong>30 seconds</strong> in a single request, with an OpenAI-compatible API and ComfyUI support. Meta Sota says the service costs less than running the model locally.</li>
+        <li>【HappyWan】Limited-time offer: 42% off!</li>
+      </ul>
+      <a href="https://metaso.cn/minimax-h3/?s=tauri">Sign up through this link</a> to get free credits and exclusive discounts.
+    </td>
+  </tr>
 </table>
 
 ## Capabilities
 
 | Capability | Description |
 | --- | --- |
-| Multimodal node canvas | Connect text, images, video, audio, animation, Markdown, storyboards, panoramas, director nodes and canvas notes. |
+| Multimodal node canvas | Connect text, images, video, audio, animation, Markdown, storyboards, panoramas, director nodes and canvas notes. Select a Markdown node to use the text toolbar, run quick commands or generate a storyboard grid. |
+| AI layers in the multi-image editor | Use Nano Banana 3 to separate subjects from the background. Move and reorder layers, hold to compare with the original, then save the composite as a new image. |
+| Web image drag and drop on Windows | Drop a supported image from your browser onto an empty part of the main canvas to create an image node. You can also copy and paste it or save it and drag in the file. |
 | Group collapse spacing | Double-click a group header to collapse it or its folder to expand it. Content on the same row to the right moves with it, preserving spacing and manual moves. |
 | Frame animation editing & export | Import or generate sprite sheets, edit animation frames and playback, and export GIFs, PNG sequences or atlases. |
 | AI & workflows | Connect cloud and custom models, CCC, LibAPI text/image/video/audio models, multiple ComfyUI servers, RunningHub, generic workflow APIs, Dreamina and local ONNX models. |
@@ -78,6 +95,9 @@ If AI Canvas helps you create, you can [support the project on Afdian](https://i
 | Workflow seeds & download recovery | Choose random or fixed numeric seeds and reuse the last workflow and dimensions for new empty nodes. Retry downloads from output history using the original task; project export handles nested Windows asset paths and reports missing references. |
 | Preset workflows & sharing | Reference the original input or the previous step, run advanced steps sequentially or by dependency, and copy, export or import JSON as independent presets. |
 | Video parameter retention | Keep the chosen aspect ratio and compatible resolution, frame rate, duration and audio settings when switching video models. Review them against the selected model before generating. |
+| Metaso video estimates and media | View official credit estimates and reference prices in CNY for MiniMax H3 and Seedance in video nodes. Seedance 2.0 Mini can upload local images and audio used as standard references through the selected Metaso connection. |
+| Shot cinematography and H3 polishing | Add cinematography and asset references to script-generated shot lists. Video nodes choose the H3 format from the duration and references and use the current camera settings at submission. |
+| Video replication | On Windows builds with native depth support, download the depth model for the source orientation or use a configured ReShot environment. Review each segment and its prompt before generating it manually. |
 | User plugins | Install plugins from local files, the marketplace or GitHub Releases to extend tools, nodes and interfaces. JavaScript runs with restricted capabilities; trusted Python plugins run with your user permissions. |
 | Scripts & source writing | Write outlines, episode scripts and source material in the main or separate workbench, with tools that follow the active tab. The plain text source editor supports AI openings, continuation and polishing; review candidates and save explicitly. Source material and episode scripts are saved as TXT files in the project's `manuscripts` folder. |
 | Story relationships | Organize characters, events, foreshadowing and relationships in graph, timeline or list views, with source evidence. Preview AI extraction results before adding them to the graph. |
@@ -89,13 +109,14 @@ If AI Canvas helps you create, you can [support the project on Afdian](https://i
 | RelayOnAPI groups | Manage separate connections and API keys by group, and choose supported text, image and video models. |
 | Characters & creative assets | Manage project and global characters, scenes, props and weapons. Bind voices, actions and multiple same-library weapons to a character; asset packages, copies and project cloud sync preserve weapon links. Scenes and props support multiple reference images and precise individual-image references. |
 | External MCP control | Let external AI tools control the canvas, media and editing projects through local stdio or Streamable HTTP. Disabled by default; remote access requires confirmation to enable. |
-| Local storage | Save projects and media locally, with a separate credential store for API keys. Storage health separates file usage from app data quota and checks unreferenced ordinary originals in old and new projects before confirmed cleanup. New-project immutable media, imports and ranges with unfinished operations remain protected. |
+| Local storage | Save projects and media locally, with a separate credential store for API keys. Media nodes distinguish storage timeouts and write failures from interrupted downloads. Storage health separates file usage from app data quota and checks unreferenced ordinary originals in old and new projects before confirmed cleanup. New-project immutable media, imports and ranges with unfinished operations remain protected. |
 | Lossless image compression | Compress PNG / JPEG images from an image node. Create a separate copy only when it is smaller, keeping the original image. |
 | Series & episodes | Give each episode its own canvas while sharing characters, project memory and assets across the series. AI extracts episode characters and props into a reviewable list; add or bind them to the library explicitly. |
 | Asset library & editing | Preview and edit media, prompts, tags, text and Markdown, with batch prompt extraction from images. Select creative assets in bulk, copy them between projects and the global library, transfer asset packages, find usage locations, reconnect missing files and explicitly clean up missing records. Record cleanup cannot be undone and keeps disk files. |
 | Multilingual interface | Use Simplified Chinese, English, Japanese or Korean while keeping user content and editing drafts when switching the interface language. |
-| 3D director desk | Build scenes, preview shots and produce video with the lightweight director desk, Blender editing and AI shot previs. |
+| 3D director desk | Build scenes, preview shots and produce video with the lightweight director desk, Blender editing and AI shot previs. In **AI staging**, describe the layout and props, preview the 3D blockout and import it into Blender. |
 | Appearance customization | Apply appearance presets across pages, canvas, nodes and edges. Create custom themes and import or export presets. |
+| Windows glass frame | Choose a frame material independently in Settings → Appearance. Live refraction processes the desktop area near the window edges locally, without saving or uploading it. Choose frosted glass to keep live refraction off. |
 | Video batches & usage tracking | Manage video generation batches and export local usage reports for Volcengine Ark image/video nodes. Usage estimates are not official bills. |
 
 Available features depend on the desktop app version. See the [user manual](site/manual.html) for operations and the [module index](doc/文档导航.md) for development and integration documentation (both in Chinese).
@@ -119,7 +140,8 @@ Available features depend on the desktop app version. See the [user manual](site
 - Node.js: meet Vite 8 runtime requirements; current LTS recommended
 - npm
 - Rust stable toolchain
-- Optional Blender editing: Windows x86_64 or macOS Intel/Apple Silicon; stable 4.5 / 5.0 / 5.1 / 5.2 series. The lightweight director desk does not require Blender.
+- **Blender editing** supports stable Blender 4.5 / 5.0 / 5.1 / 5.2 / 5.3 on Windows x86_64 or macOS Intel/Apple Silicon. The lightweight director desk does not require Blender.
+- Only **AI staging** requires a separate installation of the official [Sculta CLI 0.4.7](https://github.com/wrong-nebula/sculta/releases/tag/v0.4.7). Your text model provider may charge for generation.
 - Platform-specific [Tauri system dependencies](https://v2.tauri.app/start/prerequisites/)
 
 Windows builds additionally require Visual Studio Build Tools 2022 with the "Desktop development with C++" workload installed.
@@ -213,6 +235,7 @@ Thank you to everyone helping build the project:
   <a href="https://github.com/stars-one" title="stars-one"><img src="https://images.weserv.nl/?url=github.com/stars-one.png&amp;w=128&amp;h=128&amp;fit=cover&amp;mask=circle" width="64" height="64" alt="stars-one" /></a>
   <a href="https://github.com/luckcatlin2000" title="luckcatlin2000"><img src="https://images.weserv.nl/?url=github.com/luckcatlin2000.png&amp;w=128&amp;h=128&amp;fit=cover&amp;mask=circle" width="64" height="64" alt="luckcatlin2000" /></a>
   <a href="https://github.com/Lazzz-y" title="Lazzz-y"><img src="https://images.weserv.nl/?url=github.com/Lazzz-y.png&amp;w=128&amp;h=128&amp;fit=cover&amp;mask=circle" width="64" height="64" alt="Lazzz-y" /></a>
+  <a href="https://github.com/lalanbv" title="lalanbv"><img src="https://images.weserv.nl/?url=github.com/lalanbv.png&amp;w=128&amp;h=128&amp;fit=cover&amp;mask=circle" width="64" height="64" alt="lalanbv" /></a>
   <a href="https://github.com/xiaozangao" title="xiaozangao"><img src="https://images.weserv.nl/?url=github.com/xiaozangao.png&amp;w=128&amp;h=128&amp;fit=cover&amp;mask=circle" width="64" height="64" alt="xiaozangao" /></a>
   <a href="https://github.com/orlova851986-debug" title="orlova851986-debug"><img src="https://images.weserv.nl/?url=github.com/orlova851986-debug.png&amp;w=128&amp;h=128&amp;fit=cover&amp;mask=circle" width="64" height="64" alt="orlova851986-debug" /></a>
 </p>

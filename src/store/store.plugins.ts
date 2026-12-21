@@ -21,21 +21,28 @@ import {
   savePluginToDb,
 } from '../services/indexedDbService';
 
+interface PluginInstallOptions {
+  trustedPythonConfirmed?: boolean;
+  expectedSourceDigest?: string;
+  /** 自定义界面产物源码；manifest 声明了 ui 时必填。 */
+  uiSource?: string;
+  /** Manifest 声明的包资源字节；仅进入 Rust 私有快照。 */
+  resourcePayloads?: PluginPackageResourcePayload[];
+}
+
 export interface PluginSlice {
   installedPlugins: InstalledPlugin[];
   pluginRegistryRepairRequired: boolean;
-  installPluginBundle: (
-    manifestText: string,
-    source: string,
-    options?: {
-      trustedPythonConfirmed?: boolean;
-      expectedSourceDigest?: string;
-      /** 自定义界面产物源码；manifest 声明了 ui 时必填。 */
-      uiSource?: string;
-      /** Manifest 声明的包资源字节；仅进入 Rust 私有快照。 */
-      resourcePayloads?: PluginPackageResourcePayload[];
-    },
-  ) => Promise<InstalledPlugin>;
+  installPluginBundle: (manifestText: string, source: string, options?: PluginInstallOptions) => Promise<InstalledPlugin>;
+  installDeliveredPluginBundle: (manifestText: string, source: string, options: PluginInstallOptions & {
+    expectedSourceDigest: string;
+    /** 显式确认时看到的活动版本。空字符串表示记录缺少摘要，null 表示尚未安装。 */
+    reviewedRevision?: string | null;
+    assertDeliveryCurrent?: () => Promise<void>;
+  }) => Promise<{
+    changed: boolean;
+    revisionDigest: string;
+  }>;
   setPluginEnabled: (
     id: string,
     enabled: boolean,
@@ -97,6 +104,30 @@ function normalizeSourceDigest(value: unknown, label: string): string {
 function normalizeUiIntegrity(value: string): string {
   const normalized = value.trim().toLowerCase();
   return normalized.startsWith('sha256-') ? normalized.slice(7) : normalized;
+}
+
+async function verifyDeliveredArtifacts(manifest: PluginManifest, options: PluginInstallOptions): Promise<void> {
+  const { sha256Hex } = await import('../services/fs/projectFiles');
+  if (manifest.ui) {
+    const source = options.uiSource;
+    if (!source || await sha256Hex(new TextEncoder().encode(source)) !== normalizeUiIntegrity(manifest.ui.integrity)) {
+      throw new Error('交付的插件界面文件与清单不一致');
+    }
+  } else if (options.uiSource !== undefined) {
+    throw new Error('插件包包含未声明的界面文件');
+  }
+  const resources = manifest.resources ?? [];
+  const payloads = new Map((options.resourcePayloads ?? []).map((payload) => [payload.id, payload.bytes]));
+  if (resources.length !== payloads.size || payloads.size !== (options.resourcePayloads?.length ?? 0)) {
+    throw new Error('交付的插件资源与清单不一致');
+  }
+  for (const resource of resources) {
+    const bytes = payloads.get(resource.id);
+    if (!bytes || bytes.length !== resource.bytes
+      || await sha256Hex(Uint8Array.from(bytes)) !== normalizeUiIntegrity(resource.integrity)) {
+      throw new Error('交付的插件资源与清单不一致');
+    }
+  }
 }
 
 async function stagePluginRevision(
@@ -189,12 +220,8 @@ export const createPluginSlice: StateCreator<AppState, [], [], PluginSlice> = (s
   const installPluginBundleCore = async (
     manifest: PluginManifest,
     source: string,
-    options?: {
-      trustedPythonConfirmed?: boolean;
-      expectedSourceDigest?: string;
-      uiSource?: string;
-      resourcePayloads?: PluginPackageResourcePayload[];
-    },
+    options?: PluginInstallOptions,
+    assertDeliveryCurrent?: () => Promise<void>,
   ): Promise<InstalledPlugin> => {
     if (manifest.runtime === 'python' && options?.trustedPythonConfirmed !== true) {
       throw new Error('安装可信 Python 插件前必须确认其可访问本机资源');
@@ -230,7 +257,11 @@ export const createPluginSlice: StateCreator<AppState, [], [], PluginSlice> = (s
           throw new Error('插件源码摘要与用户确认的版本不一致');
         }
       }
+      // 原生暂存可能等待授权。撤回时由同一个事务恢复原有注册。
+      if (assertDeliveryCurrent) await assertDeliveryCurrent();
       await savePluginToDb(plugin);
+      // 写入期间撤回仍可回滚。此后完成租约撤销与原生激活，避免留下半次安装。
+      if (assertDeliveryCurrent) await assertDeliveryCurrent();
       if (previous) {
         set((state) => ({
           installedPlugins: state.installedPlugins.map((item) => (
@@ -411,6 +442,57 @@ export const createPluginSlice: StateCreator<AppState, [], [], PluginSlice> = (s
         () => installPluginBundleCore(manifest, source, options),
         Boolean(manifest.dependencies?.length || get().installedPlugins.some((plugin) => plugin.manifest.dependencies?.length)),
       );
+    },
+
+    installDeliveredPluginBundle: async (manifestText, source, options) => {
+      const manifest = parsePluginBundle(manifestText, source);
+      const sourceDigest = normalizeSourceDigest(options.expectedSourceDigest, '插件包源码摘要');
+      const uiDigest = manifest.ui ? normalizeUiIntegrity(manifest.ui.integrity) : undefined;
+      return enqueuePluginMutation(manifest.id, async () => {
+        const previous = get().installedPlugins.find((plugin) => plugin.id === manifest.id);
+        if (options.reviewedRevision !== undefined) {
+          const previousRevision = previous ? previous.revisionDigest ?? '' : null;
+          if (previousRevision !== options.reviewedRevision) throw new Error('已安装插件在确认后发生变化，请重试');
+        } else if (previous && previous.manifest.version !== manifest.version) {
+          throw new Error('已安装其他版本，请在 AI Canvas 的插件设置中确认后再更新');
+        }
+        const alreadyInstalled = previous?.sourceDigest === sourceDigest
+          && previous.uiDigest === uiDigest
+          && JSON.stringify(previous.manifest) === JSON.stringify(manifest)
+          && Boolean(previous.revisionDigest);
+        if (!alreadyInstalled) {
+          await options.assertDeliveryCurrent?.();
+          const plugin = await installPluginBundleCore(manifest, source, {
+            ...options,
+            expectedSourceDigest: sourceDigest,
+          }, options.assertDeliveryCurrent);
+          const installed = { changed: true, revisionDigest: pluginExecutionIdentity(plugin).revisionDigest };
+          if (plugin.enabled) return installed;
+          if (options.assertDeliveryCurrent) {
+            try {
+              await options.assertDeliveryCurrent();
+            } catch {
+              // 新版本已安装。投递失效时保留当前停用状态。
+              return installed;
+            }
+          }
+          await setPluginEnabledCore(plugin.id, true, options);
+          return installed;
+        }
+        await verifyDeliveredArtifacts(manifest, options);
+        await options.assertDeliveryCurrent?.();
+        const identity = pluginExecutionIdentity(previous);
+        await invoke('ensure_plugin_registration', {
+          pluginId: previous.id,
+          ...identity,
+          enabled: previous.enabled,
+        });
+        if (!previous.enabled) {
+          await options.assertDeliveryCurrent?.();
+          await setPluginEnabledCore(previous.id, true, options);
+        }
+        return { changed: !previous.enabled, revisionDigest: identity.revisionDigest };
+      }, Boolean(manifest.dependencies?.length || get().installedPlugins.some((plugin) => plugin.manifest.dependencies?.length)));
     },
 
     setPluginEnabled: async (id, enabled, options) => enqueuePluginMutation(

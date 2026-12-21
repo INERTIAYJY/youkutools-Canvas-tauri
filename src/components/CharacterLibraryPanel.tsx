@@ -22,7 +22,6 @@ import type {
   CharacterActionCategory,
   CharacterActionMedia,
   CharacterActionMediaKind,
-  CharacterReferenceImage,
   CharacterVoiceClip,
   DramaCharacter,
 } from '../types/dramaAssets';
@@ -35,6 +34,7 @@ import { useResourceVideoPreview } from '../hooks/useResourceVideoPreview';
 import { useT } from '../i18n';
 import CharacterAssetDialog from './CharacterAssetDialog';
 import CharacterReferenceGallery from './character/CharacterReferenceGallery';
+import CharacterAvatar from './character/CharacterAvatar';
 import CharacterDock from './character/CharacterDock';
 import CharacterWeaponDialog from './character/CharacterWeaponDialog';
 import LazyLoadBoundary, { LazyLoadFallback } from './shared/LazyLoadBoundary';
@@ -42,12 +42,11 @@ import { sortCharactersForLibrary } from '../services/characterOrder';
 import type { ReferenceStageBox } from './character/CharacterReferenceGallery';
 import {
   CHARACTER_VOICE_KIND_LABELS,
-  cropImageStyle,
   formatVoiceDuration,
   voiceClipTitle,
 } from './character/characterReferencePresentation';
 import { readAudioDuration } from './character/characterVoiceMedia';
-import { actionMediaFromCanvasNode } from './character/characterActionMedia';
+import { actionMediaFromCanvasNode, indexActionMediaNodes } from './character/characterActionMedia';
 import { useCharacterVoicePreview } from '../hooks/useCharacterVoicePreview';
 import { copyDramaAssetSelection } from '../services/dramaAssetBatchCopy';
 import { configValuesEqual } from '../services/configPatch';
@@ -108,33 +107,6 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
-function characterAvatar(character: DramaCharacter): CharacterReferenceImage | undefined {
-  const references = character.referenceImages ?? [];
-  return references.find((reference) => reference.id === character.avatarReferenceImageId)
-    ?? references.find((reference) => reference.id === character.primaryReferenceImageId)
-    ?? references[0];
-}
-
-function CharacterAvatar({ character }: { character: DramaCharacter }) {
-  const reference = characterAvatar(character);
-  const cropped = reference?.id === character.avatarReferenceImageId && character.avatarCrop;
-  return (
-    <span className="character-avatar">
-      {reference?.imageUrl ? (
-        <ViewportImage
-          src={reference.imageUrl}
-          alt=""
-          draggable={false}
-          className={cropped ? 'is-cropped' : ''}
-          style={cropped ? cropImageStyle(character.avatarCrop) : undefined}
-        />
-      ) : (
-        <Icon icon="lucide:user-round" width={22} height={22} aria-hidden="true" />
-      )}
-    </span>
-  );
-}
-
 export default function CharacterLibraryPanel() {
   const t = useT();
   const {
@@ -148,8 +120,6 @@ export default function CharacterLibraryPanel() {
     globalCharactersLoading,
     loadGlobalCharacters,
     reorderCharacters,
-    copyCharacterToGlobal,
-    copyGlobalCharacterToProject,
     deleteDramaAsset,
     deleteGlobalCharacter,
     nodes,
@@ -179,8 +149,6 @@ export default function CharacterLibraryPanel() {
       globalCharactersLoading: state.globalCharactersLoading,
       loadGlobalCharacters: state.loadGlobalCharacters,
       reorderCharacters: state.reorderCharacters,
-      copyCharacterToGlobal: state.copyCharacterToGlobal,
-      copyGlobalCharacterToProject: state.copyGlobalCharacterToProject,
       deleteDramaAsset: state.deleteDramaAsset,
       deleteGlobalCharacter: state.deleteGlobalCharacter,
       nodes: state.characterLibraryOpen || state.characterActionLibraryOpen ? state.nodes : EMPTY_CANVAS_NODES,
@@ -222,8 +190,8 @@ export default function CharacterLibraryPanel() {
   const [captureNodeId, setCaptureNodeId] = useState<string | null>(null);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [weaponTarget, setWeaponTarget] = useState<{ scope: CharacterLibraryScope; id: string; projectId: string | null } | null>(null);
-  const [weaponCopyBusy, setWeaponCopyBusy] = useState(false);
-  const weaponCopyPending = useRef(false);
+  const [copyBusy, setCopyBusy] = useState(false);
+  const copyPending = useRef(false);
   const copyViewVersion = useRef(0);
   const [actionCategory, setActionCategory] = useState<CharacterActionCategory>('standing');
   const [actionFilter, setActionFilter] = useState<CharacterActionCategory | 'all'>('all');
@@ -360,6 +328,10 @@ export default function CharacterLibraryPanel() {
   const visibleActions = useMemo(() => actionLibraryOpen ? (selectedCharacter?.actions ?? []).filter((action) => (
     actionFilter === 'all' || action.category === actionFilter
   )) : [], [actionLibraryOpen, actionFilter, selectedCharacter?.actions]);
+  const actionCharacterId = actionLibraryOpen ? selectedCharacter?.id : undefined;
+  const actionMediaNode = useMemo(() => actionCharacterId
+    ? indexActionMediaNodes(nodes, actionCharacterId, scope) : undefined,
+  [actionCharacterId, nodes, scope]);
   const videoPreview = useResourceVideoPreview(
     JSON.stringify([open, actionLibraryOpen, scope, currentProjectId, selectedCharacter?.id, search, actionFilter, actionNodePickerTargetId]),
     [
@@ -472,6 +444,7 @@ export default function CharacterLibraryPanel() {
         new Uint8Array(await file.arrayBuffer()),
         currentProjectId,
         file.name,
+        { deduplicateByContent: true },
       );
       url = stored?.assetUrl || undefined;
       filePath = stored?.filePath;
@@ -581,52 +554,35 @@ export default function CharacterLibraryPanel() {
 
   const handleCopy = async () => {
     if (!selectedCharacter) return;
-    if (selectedCharacter.weaponIds?.length) {
-      if (weaponCopyPending.current) return;
-      weaponCopyPending.current = true;
-      setWeaponCopyBusy(true);
-      const version = copyViewVersion.current;
-      const state = useAppStore.getState();
-      const before = new Set((scope === 'project' ? state.globalCharacters : state.dramaAssets.characters).map((character) => character.id));
-      const assertCurrent = () => {
-        const latest = useAppStore.getState();
-        const source = (scope === 'project' ? latest.dramaAssets.characters : latest.globalCharacters).find((character) => character.id === selectedCharacter.id);
-        if (latest.currentProjectId !== currentProjectId || !latest.characterLibraryOpen || copyViewVersion.current !== version
-          || !configValuesEqual(source, selectedCharacter)) throw new Error(t('角色或项目已变化，请重新选择武器'));
-      };
-      try {
-        if (scope === 'global') await state.loadGlobalDramaAssets();
-        assertCurrent();
-        await copyDramaAssetSelection(scope, [{ kind: 'character', id: selectedCharacter.id }], { assertCurrent });
-        assertCurrent();
-        const latest = useAppStore.getState();
-        if (latest.currentProjectId !== currentProjectId) return;
-        const copied = (scope === 'project' ? latest.globalCharacters : latest.dramaAssets.characters).filter((character) => !before.has(character.id));
-        if (copied.length !== 1) throw new Error(t('复制失败，请重试'));
-        setWeaponTarget(null);
-        setScope(scope === 'project' ? 'global' : 'project');
-        setSelectedCharacterId(copied[0].id);
-        setSelectedReferenceId(null);
-        showToast(t(scope === 'project' ? '已复制到全局资产' : '已复制到本项目'));
-      } catch (error) { showToast(error instanceof Error ? error.message : t('复制失败，请重试'), 'error'); }
-      finally { weaponCopyPending.current = false; setWeaponCopyBusy(false); }
-      return;
-    }
-    if (scope === 'project') {
-      const copiedId = await copyCharacterToGlobal(selectedCharacter.id);
-      if (!copiedId) return;
-      showToast(t('已复制到全局资产'));
-      setScope('global');
-      setSelectedCharacterId(copiedId);
+    if (copyPending.current) return;
+    copyPending.current = true;
+    setCopyBusy(true);
+    const version = copyViewVersion.current;
+    const state = useAppStore.getState();
+    const before = new Set((scope === 'project' ? state.globalCharacters : state.dramaAssets.characters).map((character) => character.id));
+    const assertCurrent = () => {
+      const latest = useAppStore.getState();
+      const source = (scope === 'project' ? latest.dramaAssets.characters : latest.globalCharacters).find((character) => character.id === selectedCharacter.id);
+      if (latest.currentProjectId !== currentProjectId || !latest.characterLibraryOpen || copyViewVersion.current !== version
+        || !configValuesEqual(source, selectedCharacter)) throw new Error(t(selectedCharacter.weaponIds?.length
+        ? '角色或项目已变化，请重新选择武器' : '复制失败，请重试'));
+    };
+    try {
+      if (scope === 'global' && selectedCharacter.weaponIds?.length) await state.loadGlobalDramaAssets();
+      assertCurrent();
+      await copyDramaAssetSelection(scope, [{ kind: 'character', id: selectedCharacter.id }], { assertCurrent });
+      assertCurrent();
+      const latest = useAppStore.getState();
+      if (latest.currentProjectId !== currentProjectId) return;
+      const copied = (scope === 'project' ? latest.globalCharacters : latest.dramaAssets.characters).filter((character) => !before.has(character.id));
+      if (copied.length !== 1) throw new Error(t('复制失败，请重试'));
+      setWeaponTarget(null);
+      setScope(scope === 'project' ? 'global' : 'project');
+      setSelectedCharacterId(copied[0].id);
       setSelectedReferenceId(null);
-      return;
-    }
-    const copiedId = copyGlobalCharacterToProject(selectedCharacter.id);
-    if (!copiedId) return;
-    showToast(t('已复制到本项目'));
-    setScope('project');
-    setSelectedCharacterId(copiedId);
-    setSelectedReferenceId(null);
+      showToast(t(scope === 'project' ? '已复制到全局资产' : '已复制到本项目'));
+    } catch (error) { showToast(error instanceof Error ? error.message : t('复制失败，请重试'), 'error'); }
+    finally { copyPending.current = false; setCopyBusy(false); }
   };
 
   const handleDelete = async () => {
@@ -986,7 +942,7 @@ export default function CharacterLibraryPanel() {
                       type="button"
                       data-tooltip={scope === 'project' ? t('复制到全局资产') : t('复制到本项目')}
                       aria-label={scope === 'project' ? t('复制到全局资产') : t('复制到本项目')}
-                      disabled={weaponCopyBusy}
+                      disabled={copyBusy}
                       onClick={() => void handleCopy()}
                     >
                       <Icon icon="lucide:copy-plus" width="16" height="16" aria-hidden="true" />
@@ -1203,19 +1159,7 @@ export default function CharacterLibraryPanel() {
 
                           <div className="mt-3 grid grid-cols-2 gap-2">
                             {(action.media ?? []).map((media) => {
-                              const linkedNodes = nodes.filter((node) => node.data.characterLibraryLinks?.some((link) => (
-                                link.scope === scope && link.characterId === selectedCharacter.id
-                                && link.actionId === action.id && link.mediaId === media.id
-                              )));
-                              // 旧素材没有节点关联时，仅在媒体身份唯一匹配时提供显隐，避免误操作同图副本。
-                              const candidates = linkedNodes.length > 0 ? linkedNodes : nodes.filter((node) => (
-                                Boolean(media.assetId && node.data.assetId === media.assetId)
-                                || Boolean(media.filePath && node.data.filePath === media.filePath)
-                                || Boolean(media.url && (media.kind === 'video'
-                                  ? node.data.videoUrl === media.url
-                                  : node.data.imageUrl === media.url || node.data.thumbnailUrl === media.url))
-                              ));
-                              const mediaNode = candidates.length === 1 ? candidates[0] : undefined;
+                              const mediaNode = actionMediaNode?.(action.id, media);
                               const hidden = mediaNode?.data.hiddenByCharacterLibrary === true;
                               const visibilityLabel = !mediaNode
                                 ? t('没有唯一对应的画布节点')

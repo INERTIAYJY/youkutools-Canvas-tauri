@@ -7,7 +7,7 @@ import type { CanvasImagePreviewLease } from '../../src/components/nodes/shared/
 const dimensions = vi.hoisted(() => ({ width: 4096, height: 2048 }));
 const disk = vi.hoisted(() => ({ prepare: vi.fn() }));
 const native = vi.hoisted(() => ({ matches: vi.fn<(source: string | undefined) => boolean>(() => false), read: vi.fn() }));
-vi.mock('../../src/services/comfyImageSource', () => ({ shouldLoadNativeComfyImage: native.matches, readNativeComfyImageBlob: native.read }));
+vi.mock('../../src/services/comfyWorkflow/comfyImageSource', () => ({ shouldLoadNativeComfyImage: native.matches, readNativeComfyImageBlob: native.read }));
 vi.mock('../../src/services/fs/thumbnailCache', () => ({ prepareProjectThumbnail: disk.prepare }));
 vi.mock('../../src/services/rasterImageDimensions', () => ({
   readRasterImageDimensions: vi.fn(async () => ({ ...dimensions })),
@@ -230,6 +230,84 @@ describe('canvas image preview cache', () => {
     expect(persist).toHaveBeenCalledExactlyOnceWith(encodedPreview);
     expect(warnMock).not.toHaveBeenCalled();
     preview.release();
+  });
+
+  it.each(['mac', 'performance'])('requests the native preview first on %s without touching the full grid', async (platform) => {
+    if (platform === 'mac') {
+      vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
+      vi.stubGlobal('navigator', { platform: 'MacIntel' });
+    } else mode.syncPerformanceModeRuntime(true);
+    dimensions.width = 1920;
+    dimensions.height = 1088;
+    const source = 'asset://localhost/grid.png';
+    const cached = { blob: png(), width: 512, height: 290 };
+    disk.prepare.mockImplementation(async (_project, _source, _edge, _signal, generate) =>
+      ({ cached: generate ? cached : null, persist: vi.fn() }));
+    const pending = acquire(source, 512, new AbortController().signal, 'project-grid');
+    await flush();
+    const preview = await pending;
+    expect(disk.prepare).toHaveBeenCalledExactlyOnceWith('project-grid', source, 512, expect.any(AbortSignal), true);
+    expect(preview?.src).toMatch(/^blob:/);
+    expect(createUrl).toHaveBeenCalledExactlyOnceWith(cached.blob);
+    expect(headMock).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(bitmapMock).not.toHaveBeenCalled();
+    expect(canvases).toHaveLength(0);
+    preview?.release();
+  });
+
+  it.each(['small', 'APNG', 'animated WebP'])('keeps the bounded %s source when native derivation declines', async (kind) => {
+    mode.syncPerformanceModeRuntime(true);
+    if (kind === 'small') dimensions.width = dimensions.height = 128;
+    const source = 'asset://localhost/unchanged.png';
+    const blob = kind === 'animated WebP' ? webp(true) : png(kind === 'APNG');
+    fetchMock.mockImplementation(async () => new Response(blob));
+    disk.prepare.mockResolvedValue({ cached: null, persist: vi.fn() });
+    const pending = acquire(source, 512, new AbortController().signal, 'project-a');
+    await flush();
+    const preview = await pending;
+    expect(preview?.src).toBe(source);
+    expect(disk.prepare).toHaveBeenCalledExactlyOnceWith('project-a', source, 512, expect.any(AbortSignal), true);
+    expect(bitmapMock).not.toHaveBeenCalled();
+    preview?.release();
+  });
+
+  it('does not repeat a failed native attempt or decode a 9984px original on a constrained desktop', async () => {
+    mode.syncPerformanceModeRuntime(true);
+    dimensions.width = 9984;
+    dimensions.height = 6144;
+    fetchMock.mockImplementation(streamedPreviewSource);
+    const pending = acquire('asset://localhost/wide.jpg', 512, new AbortController().signal, 'project-wide');
+    await flush();
+    expect(await pending).toBeNull();
+    expect(disk.prepare).toHaveBeenCalledOnce();
+    expect(bitmapMock).not.toHaveBeenCalled();
+    expect(createUrl).not.toHaveBeenCalled();
+  });
+
+  it.each(['encoded size', 'pixel count'])('uses a native thumbnail when the local original exceeds the %s budget', async (kind) => {
+    const source = 'asset://localhost/upscaled.png';
+    if (kind === 'encoded size') {
+      headMock.mockResolvedValue(new Response(null, { headers: { 'content-length': String(33 * 1024 * 1024) } }));
+    } else {
+      dimensions.width = 8192;
+      dimensions.height = 4608;
+      fetchMock.mockImplementation(streamedPreviewSource);
+    }
+    const cached = { blob: png(), width: 512, height: 288 };
+    disk.prepare.mockResolvedValueOnce(null).mockResolvedValueOnce({ cached, persist: vi.fn() });
+    const pending = acquire(source, 512, new AbortController().signal, 'project-upscale');
+    await flush();
+    const preview = await pending;
+
+    expect(preview?.src).toMatch(/^blob:/);
+    expect(disk.prepare).toHaveBeenNthCalledWith(1, 'project-upscale', source, 512, expect.any(AbortSignal));
+    expect(disk.prepare).toHaveBeenNthCalledWith(2, 'project-upscale', source, 512, expect.any(AbortSignal), true);
+    expect(createUrl).toHaveBeenCalledExactlyOnceWith(cached.blob);
+    expect(bitmapMock).not.toHaveBeenCalled();
+    expect(warnMock).not.toHaveBeenCalled();
+    if (kind === 'encoded size') expect(fetchMock).not.toHaveBeenCalled();
+    preview?.release();
   });
 
   it('acquires only ready project and source-matching previews during interaction without starting work', async () => {

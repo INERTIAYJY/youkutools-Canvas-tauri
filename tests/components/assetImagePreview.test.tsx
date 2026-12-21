@@ -78,7 +78,7 @@ vi.mock('../../src/services/ai/reversePrompt', () => ({
 }));
 vi.mock('../../src/services/indexedDbService', async (original) => ({
   ...await original<typeof import('../../src/services/indexedDbService')>(),
-  getAllAssetMeta: async () => [], getAssetMetaById: driver.meta,
+  getAssetMetaById: driver.meta,
   putAssetMeta: driver.putMeta, deleteAssetMeta: driver.deleteMeta,
 }));
 vi.mock('../../src/components/shared/ModalOverlay', () => ({ default: 'preview-modal' }));
@@ -113,6 +113,13 @@ function find(predicate: (element: Element) => boolean): Element {
 function button(label: string) { return find((element) => element.props['aria-label'] === label || element.type === 'button'
   && (element.props.children === label || Array.isArray(element.props.children) && element.props.children.includes(label))); }
 function click(element: Element) { (element.props.onClick as () => void)(); }
+function finishPreviewExit() {
+  render();
+  const overlay = find((element) => element.type === 'preview-modal' && element.props.ariaLabel === '图片与生成信息');
+  expect(overlay.props.isOpen).toBe(false);
+  expect(input.onClose).not.toHaveBeenCalled();
+  (overlay.props.onExitComplete as () => void)();
+}
 function render() {
   driver.current = scope; scope.stateIndex = scope.memoIndex = scope.effectIndex = 0;
   tree = AssetImagePreview(input);
@@ -124,7 +131,7 @@ async function transactionalSaveFixture() {
   const assetId = crypto.randomUUID();
   const digest = 'a'.repeat(64);
   driver.load.mockResolvedValue({ history: history(), identity: { assetId, digest, bytes: 1000 }, record: null, references: [], warning: null, contentChanged: false });
-  driver.meta.mockImplementation(db.getAssetMetaById);
+  driver.meta.mockImplementation((id: string) => id === assetId ? db.getAssetMetaById(id) : Promise.resolve(undefined));
   driver.save.mockImplementation(async (_file, edit, options) => {
     const record = { id: `asset-image:${assetId}:${digest}`, assetId, contentDigest: digest, fileName: files[0].name,
       prompt: edit.prompt, references: edit.references, revision: 1, updatedAt: Date.now() };
@@ -161,6 +168,19 @@ describe('asset image fullscreen preview', () => {
     render();
     expect(elements(tree).some((element) => element.props.className === 'asset-image-preview-backdrop')).toBe(false);
     expect(find((element) => element.type === 'zoomable-image').props.src).toBe(files[0].assetUrl);
+  });
+
+  it('按当前图片的 ID 或旧路径读取标签，保留明确清空的标签', async () => {
+    input.files = [{ ...files[0], assetId: 'asset-1', tags: ['过期标签'] }, { ...files[1], tags: ['列表标签'] }];
+    driver.meta.mockResolvedValueOnce({ tags: [] }).mockResolvedValueOnce(undefined);
+    const hasTag = (tag: string) => elements(tree).some((element) => element.type === 'span'
+      && Array.isArray(element.props.children) && element.props.children.includes(tag));
+    render(); await settle();
+    expect(driver.meta).toHaveBeenCalledExactlyOnceWith('asset-1');
+    expect(hasTag('过期标签')).toBe(false);
+    click(button('下一张图片')); render(); await settle();
+    expect(driver.meta.mock.calls).toEqual([['asset-1'], [files[1].path]]);
+    expect(hasTag('列表标签')).toBe(true);
   });
 
   it('persists both generated fields through the real IndexedDB transaction without a manual save', async () => {
@@ -208,20 +228,21 @@ describe('asset image fullscreen preview', () => {
     expect(elements(tree).some((element) => element.type === 'textarea')).toBe(false);
     expect(button('编辑提示词与参考图').props.disabled).toBe(false);
     click(button('关闭图片预览'));
+    finishPreviewExit();
     expect(input.onClose).toHaveBeenCalledOnce();
     expect(elements(tree).some((element) => element.props.role === 'alertdialog')).toBe(false);
   });
 
   it('uses the tag baseline from before generation for the atomic replacement', async () => {
     const baseline = { tags: ['旧标签'], updatedAt: 123 };
-    driver.meta.mockResolvedValueOnce(baseline);
+    driver.meta.mockResolvedValueOnce(undefined).mockResolvedValueOnce(baseline);
     driver.reverse.mockImplementationOnce(async () => {
       expect(driver.meta).toHaveBeenCalledWith('asset-image');
       return { prompt: '反推结果', tags: ['新标签'] };
     });
     render(); await settle(); click(button('反推提示词和标签')); render(); click(button('开始反推')); await settle();
     expect(driver.save.mock.calls[0][1].tagReplacement).toEqual({ tags: ['新标签'], expected: baseline });
-    expect(driver.meta).toHaveBeenCalledOnce();
+    expect(driver.meta.mock.calls).toEqual([[files[0].path], ['asset-image']]);
   });
 
   it('preserves pending reference edits when the generated prompt and tags are automatically saved', async () => {
@@ -321,6 +342,8 @@ describe('asset image fullscreen preview', () => {
     key('ArrowRight'); await settle();
     expect(find((element) => element.type === 'zoomable-image').props.src).toBe(files[1].assetUrl);
     expect(key('Escape').defaultPrevented).toBe(true);
+    expect(key('ArrowLeft').defaultPrevented).toBe(false);
+    finishPreviewExit();
     expect(input.onClose).toHaveBeenCalledTimes(1);
   });
 
@@ -333,6 +356,7 @@ describe('asset image fullscreen preview', () => {
     expect(input.onClose).not.toHaveBeenCalled();
     (document.querySelector as ReturnType<typeof vi.fn>).mockReturnValue(null);
     expect(key('Escape').defaultPrevented).toBe(true);
+    finishPreviewExit();
     expect(input.onClose).toHaveBeenCalledOnce();
   });
 
@@ -349,6 +373,24 @@ describe('asset image fullscreen preview', () => {
     render(); input = { ...input, files: [] }; render();
     expect(input.onClose).toHaveBeenCalledTimes(1);
     expect(tree).toBeNull();
+  });
+
+  it('反推弹窗和放弃编辑确认都保留退场容器，确认后才关闭预览', async () => {
+    render(); await settle();
+    const open = (label: string) => find((element) => element.type === 'preview-modal'
+      && element.props.ariaLabel === label).props.isOpen;
+    click(button('反推提示词和标签')); render();
+    expect(open('反推提示词和标签')).toBe(true);
+    key('Escape');
+    expect(open('反推提示词和标签')).toBe(false);
+    click(button('编辑提示词与参考图')); render();
+    key('Escape');
+    expect(open('未保存的图片信息')).toBe(true);
+    expect(open('图片与生成信息')).toBe(true);
+    click(button('放弃编辑')); render();
+    expect(open('未保存的图片信息')).toBe(false);
+    finishPreviewExit();
+    expect(input.onClose).toHaveBeenCalledOnce();
   });
 
   it('edits and saves a separate prompt, preserving the original generation parameters', async () => {

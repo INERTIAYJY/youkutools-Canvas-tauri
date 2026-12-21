@@ -9,6 +9,7 @@ import { Bot, Check, Download, Ellipsis, TriangleAlert } from 'lucide-react';
 import Header from './components/Header';
 import Titlebar from './components/Titlebar';
 import SessionProjectTabs from './components/SessionProjectTabs';
+import WindowResizeHandles from './components/shared/WindowResizeHandles';
 import SeriesRail from './components/SeriesRail';
 import Sidebar from './components/Sidebar';
 import Canvas from './components/Canvas';
@@ -864,6 +865,7 @@ export default function App() {
           />
         )}
         {appContent}
+        {isTauri && <WindowResizeHandles />}
         <ModalOverlay
           isOpen={closePhase !== null}
           onClose={() => {}}

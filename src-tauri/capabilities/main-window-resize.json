@@ -1,0 +1,10 @@
+{
+  "identifier": "main-window-resize",
+  "description": "Allow the borderless main window to start a native resize drag from its custom handles",
+  "windows": ["main"],
+  "permissions": [
+    "core:window:allow-start-resize-dragging",
+    "core:window:allow-is-maximized",
+    "core:window:allow-is-fullscreen"
+  ]
+}

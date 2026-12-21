@@ -20,10 +20,13 @@
 - `src-tauri` 下 `cargo check --lib`：exit 0，无 error / warning。
 - `npx eslint tests/components/nodeCriticalInteractions/videoToNewNodes.ts tests/components/nodeCriticalInteractions.test.tsx`：exit 0；`npm run test:typecheck`：exit 0。
 - `npx vitest run tests/components/nodeCriticalInteractions.test.tsx`：`Tests 260 passed (260)`。
+- 签名打包 `npm run tauri build`：exit 0，日志出现 `Finished 2 updater signatures`，产物 `src-tauri/target/release/bundle/nsis/AI Canvas_0.11.28_x64-setup.exe`（43210331 字节，SHA-256 `001f391fa532e8b3fd63b79fcc3a9c3844976115395e2be0c5ccb5890877d9cb`）与 `src-tauri/target/release/bundle/msi/AI Canvas_0.11.28_x64_en-US.msi`（61513728 字节，SHA-256 `adb5e4f6dfad396bd7f4da84213491e555e51c87a73f44fd3928747ad1b7bc0e`），安装包 ProductVersion 为 0.11.28；两个 `.sig` 的 key id `00F71FEBBE2CA96C` 与 `src-tauri/tauri.conf.json` 的 updater 公钥一致，trusted comment 记录 `version:0.11.28`。
+- 本地交付副本：`D:\DSH\packages\AI-Canvas-0.11.28-signed-20261221\`（含 `.exe`、`.msi`、两个 `.sig` 与 `SHA256SUMS.txt`）。
 
 ## 未运行与待验收
 
-- 未运行 `npm run build`（生产构建）与签名打包；未运行安装包，未更新本机已安装的 AI Canvas。
+- 未运行安装包，未更新本机已安装的 AI Canvas；本地交付副本仅供用户自行安装测试。
+- 未推送 `master` 与 `v0.11.28` 标签，未发布 GitHub Release；热更待用户测试通过后再发布。
 - 桌面端待用户验收：森之灵 CLI 浏览器授权登录与视频生成、导入 H.265 自动转码 H.264、视频节点「生成到新建节点」、Windows 主窗口缩放。
 - 母项目 v0.11.9 → v0.11.27 的新增能力（3D 导演台 AI 白模搭景、媒体保存失败诊断、插件交付、WSAGENT 共享等）在本分支未做实机验收。
 - 死代码 `src/components/shared/WindowResizeHandles.tsx`、`src/styles/window-resize.css` 及 `src/index.css:53` 的导入待用户确认后删除。

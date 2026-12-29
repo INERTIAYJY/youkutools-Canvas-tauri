@@ -4,8 +4,9 @@
  * 轮询请求同样强制同源（调用方传入 allowedBaseUrl 时再校验一次），
  * 只对瞬时网络错误与可重试 HTTP 状态码退避重试，避免把业务错误也重放一遍。
  */
-import { isPollTimeoutError, pollTask, PollTimeoutError, withPollRequestDeadline } from '../pollTask';
+import { isNativePollNetworkError, isPollTimeoutError, pollTask, PollTimeoutError, withPollRequestDeadline } from '../pollTask';
 import { isTauriEnv } from '../fs/core';
+import { assertMediaQueryIdentity } from './mediaTaskReceipt';
 import { CCCAPI_BASE_URL } from '../../constants/api';
 import { hasC0ControlCharacters } from '../../utils/controlCharacters';
 import type {
@@ -21,7 +22,9 @@ import { corsSafeFetch } from './httpTransport';
 import {
   ModelProtocolHttpError,
   fetchSameOriginResultUrls,
+  resolveModelProtocolResultUrls,
   normalizeBase64Result,
+  readConfiguredErrorMessage,
   readJsonResponse,
   readSandTaskResponse,
   readMagiGatewayTaskResponse,
@@ -69,8 +72,11 @@ export function withVideoDownloadAlternates(access: MediaDownloadAccess | undefi
   const unique = new Map<string, string>();
   const ambiguous = new Set<string>();
   for (const { primary, alternate } of pairs) {
-    if (!videoHttpsUrl(primary) || !videoHttpsUrl(alternate) || primary === alternate
-      || new URL(alternate).origin !== 'https://files.toapis.com') continue;
+    if (!videoHttpsUrl(primary) || !videoHttpsUrl(alternate) || primary === alternate) continue;
+    if (isRelayonVideoContentUrl(primary, access.origin)) {
+      if (access.auth?.type !== 'bearer' || (access.auth.prefix ?? 'Bearer ') !== 'Bearer '
+        || isRelayonTaskUrl(new URL(alternate))) continue;
+    } else if (new URL(alternate).origin !== 'https://files.toapis.com') continue;
     const previous = unique.get(primary);
     if (previous && previous !== alternate) ambiguous.add(primary);
     unique.set(primary, alternate);
@@ -108,23 +114,50 @@ function readToapisAlternates(payload: unknown): VideoDownloadAlternate[] {
   return [...valid].flatMap(([primary, alternate]) => alternate ? [{ primary, alternate }] : []);
 }
 
+const RELAYON_VIDEO_ORIGINS = ['https://relayonapi.com', 'https://api.relayonapi.com'];
+const RELAYON_URL_PATHS = ['url', 'video_url', 'content.video_url'];
+
+function isRelayonTaskUrl(url: URL): boolean {
+  return RELAYON_VIDEO_ORIGINS.includes(url.origin) && url.pathname.startsWith('/v1/videos/');
+}
+
+/** 只取同次查询的一个成片地址。站内任务接口统一走本地核对过的原任务 /content。 */
+function relayonDirectUrl(payload: unknown, content: string, apiKey: string): string | undefined {
+  const origin = new URL(content).origin;
+  for (const path of RELAYON_URL_PATHS) {
+    for (const value of readModelProtocolUrls(payload, path)) {
+      const url = videoHttpsUrl(value.startsWith('/') && !value.startsWith('//') ? origin + value : value);
+      if (url && redactModelProtocolErrorText(url, apiKey) === url && !isRelayonTaskUrl(new URL(url))) return url;
+    }
+  }
+}
+
 function isExactVideoUrlQuery(poll: ResolvedModelProtocolPoll, base: string | undefined, id: string | undefined,
   catalog: string | undefined, provider: 'toapis' | 'relayonapi'): boolean {
   if (catalog !== provider || !id || !/^[A-Za-z0-9_-]{1,160}$/.test(id) || !base
     || poll.method !== 'GET' || poll.body !== undefined || Object.keys(poll.headers ?? {}).length
     || poll.auth?.type !== 'bearer' || (poll.auth.prefix ?? 'Bearer ') !== 'Bearer '
-    || poll.resultDownload || poll.resultFetchUrl || poll.resultBase64Path || poll.resultTextPath
+    || poll.resultFetchUrl || poll.resultBase64Path || poll.resultTextPath
     || poll.statusPath !== 'status' || poll.resultMimeType !== 'video/mp4'
     || poll.successValues.length !== 1 || poll.successValues[0] !== 'completed') return false;
-  const origins = provider === 'toapis' ? ['https://toapis.cn', 'https://toapis.com']
-    : ['https://api.relayonapi.com', 'https://relayonapi.com'];
-  return origins.some((origin) => base.replace(/\/+$/, '') === `${origin}/v1`
-    && poll.url === `${origin}/v1/videos/${provider === 'toapis' ? 'generations/' : ''}${id}`)
-    && (provider === 'toapis'
-      ? poll.resultUrlPath === 'result.data.*.url' && poll.failureValues.length === 2
-        && poll.failureValues.includes('failed') && poll.failureValues.includes('cancelled') && !poll.resultUrlFallbackPaths?.length
-      : poll.resultUrlPath === 'url' && poll.failureValues.length === 1 && poll.failureValues[0] === 'failed'
-        && !poll.resultUrlFallbackPaths?.some((path) => !['url', 'video_url', 'content.video_url'].includes(path)));
+  const origins = provider === 'toapis' ? ['https://toapis.cn', 'https://toapis.com'] : RELAYON_VIDEO_ORIGINS;
+  if (!origins.some((origin) => base.replace(/\/+$/, '') === `${origin}/v1`
+    && poll.url === `${origin}/v1/videos/${provider === 'toapis' ? 'generations/' : ''}${id}`)) return false;
+  if (provider === 'toapis') {
+    return !poll.resultDownload && poll.resultUrlPath === 'result.data.*.url' && poll.failureValues.length === 2
+      && poll.failureValues.includes('failed') && poll.failureValues.includes('cancelled') && !poll.resultUrlFallbackPaths?.length;
+  }
+  if (poll.failureValues.length !== 1 || poll.failureValues[0] !== 'failed') return false;
+  if (poll.resultDownload) {
+    return !poll.resultUrlPath && hasRelayonVideoPaths(poll) && !!nativeVideoContentUrl(poll, base, id, catalog);
+  }
+  return poll.resultUrlPath === 'url' && !poll.resultUrlFallbackPaths?.some((path) => !RELAYON_URL_PATHS.includes(path));
+}
+
+/** 只有内置合同在提交或恢复时登记这三个别名，自定义协议不补下载地址。 */
+function hasRelayonVideoPaths(poll: ResolvedModelProtocolPoll): boolean {
+  return poll.resultUrlFallbackPaths?.length === RELAYON_URL_PATHS.length
+    && poll.resultUrlFallbackPaths.every((path, index) => path === RELAYON_URL_PATHS[index]);
 }
 
 export function resolvePoll(
@@ -203,7 +236,7 @@ function resolvePollRetryConfig(
 }
 
 function isTransientNetworkError(error: unknown): boolean {
-  if (isPollTimeoutError(error)) return true;
+  if (isPollTimeoutError(error) || isNativePollNetworkError(error)) return true;
   if (error instanceof TypeError) return true;
   if (
     typeof DOMException !== 'undefined'
@@ -312,10 +345,18 @@ async function pollResolvedModelProtocolRequest(
   }
   const successValues = new Set(poll.successValues.map(normalizeStatus));
   const failureValues = new Set(poll.failureValues.map(normalizeStatus));
+  // 旧 CCC 轮询只有固定 Tasks 地址。首次取图、原生恢复和旧回执续查共用这一次身份核验。
+  const cccPath = poll.method === 'GET' && poll.statusPath === 'data.status'
+    && poll.resultUrlPath === 'data.result.images.*.url' && new URL(poll.url).pathname.match(/\/tasks\/([^/]+)$/);
+  const cccTaskId = cccPath ? decodeURIComponent(cccPath[1]) : undefined;
+  if (cccTaskId && expectedTaskId && cccTaskId !== expectedTaskId) throw new Error('图片查询地址与原任务 ID 不一致');
   const grsaiVideo = expectedTaskId !== undefined && isGrsaiVideoQuery(poll, expectedTaskId);
   const toapisVideo = isExactVideoUrlQuery(poll, allowedBaseUrl, expectedTaskId, nativeVideoDownloadCatalog, 'toapis');
   const relayonVideo = isExactVideoUrlQuery(poll, allowedBaseUrl, expectedTaskId, nativeVideoDownloadCatalog, 'relayonapi');
-  const privateQuery = sensitive || toapisVideo;
+  const relayonContent = relayonVideo && hasRelayonVideoPaths(poll) && isTauriEnv() ? poll.url + '/content' : undefined;
+  const nextKling = poll.resultUrlPath === 'data.url' && poll.statusPath === 'data.status'
+    && poll.resultUrlFallbackPaths?.[0] === 'data.outputs.0.url';
+  const privateQuery = sensitive || toapisVideo || !!relayonContent;
   const tianheTaskId = tianheVideoTaskIdFromPoll(poll);
   if (tianheTaskId) {
     if (expectedTaskId !== undefined && tianheTaskId !== expectedTaskId) {
@@ -392,6 +433,11 @@ async function pollResolvedModelProtocolRequest(
       queryMayRetry = false;
       try {
         if (klingTaskId) payload = selectKlingImageQueryTask(payload, klingTaskId) as ProtocolJsonValue;
+        // 只核对明确的任务号，厂商对象和候选资源的普通 id 由各自协议解析。
+        const taskId = cccTaskId || expectedTaskId;
+        if (taskId && !klingTaskId && !predictionId && !grsaiVideo && !toapisVideo && !relayonVideo) {
+          assertMediaQueryIdentity(payload, taskId, 'envelope');
+        }
         if (grsaiVideo) assertGrsaiVideoQueryIdentity(payload, expectedTaskId);
         if (predictionId && (!isRecord(payload) || payload.id !== predictionId || !isReplicatePredictionStatus(payload.status))) {
           throw new Error('Replicate 未返回原任务的有效状态，请继续查询原任务');
@@ -446,12 +492,18 @@ async function pollResolvedModelProtocolRequest(
         const url = readTianheVideoResultUrl(payload, poll.url, apiKey);
         if (url) return { urls: [url] };
       }
+      if (relayonContent) {
+        const direct = relayonDirectUrl(payload, relayonContent, apiKey);
+        if (direct && !poll.resultDownload) return { urls: [direct] };
+        return { urls: [relayonContent], ...(direct
+          ? { videoDownloadAlternates: [{ primary: relayonContent, alternate: direct }] } : {}) };
+      }
       if (poll.resultDownload) return {};
       const resultUrlPaths = [poll.resultUrlPath, ...(poll.resultUrlFallbackPaths ?? [])].filter(
         (path): path is string => typeof path === 'string' && path.length > 0,
       );
-      const urls = relayonVideo
-        ? ['url', 'video_url', 'content.video_url'].map((path) => readModelProtocolUrls(payload, path))
+      const urls = relayonVideo || nextKling
+        ? (relayonVideo ? RELAYON_URL_PATHS : resultUrlPaths).map((path) => readModelProtocolUrls(payload, path))
           .find((candidates) => candidates.length > 0)?.slice(0, 1) ?? []
         : poll.resultUrlFallbackPaths?.length
         ? [...new Set([...new Set(resultUrlPaths)].flatMap((path) => readModelProtocolUrls(payload, path)))]
@@ -464,16 +516,7 @@ async function pollResolvedModelProtocolRequest(
         ? readModelProtocolFirstScalar(payload, poll.resultTextPath)
         : undefined;
       const text = textValue === undefined || textValue === null ? undefined : String(textValue);
-      // 厂商可能返回 /v1/... 站内路径；按原 API origin 解析，不能按 /v1 base 路径拼接。
-      const resolvedUrls = urls.map((value) => {
-        const path = value.trim();
-        if (!path.startsWith('/')) return value;
-        if (!allowedBaseUrl || path.startsWith('//')) throw new Error('模型结果相对地址缺少受信来源或不是站内路径');
-        const origin = new URL(allowedBaseUrl).origin;
-        const resolved = new URL(path, origin);
-        if (resolved.origin !== origin || resolved.username || resolved.password) throw new Error('模型结果相对地址与厂商连接地址不同源');
-        return resolved.toString();
-      });
+      const resolvedUrls = resolveModelProtocolResultUrls(urls, allowedBaseUrl);
       const mediaUrls = [...resolvedUrls, ...base64Urls];
       if (mediaUrls.length === 0 && !text) throw new Error('模型任务完成但未返回配置的结果');
       return {
@@ -485,7 +528,7 @@ async function pollResolvedModelProtocolRequest(
     isFailed: (payload) => {
       const status = readStatus(payload);
       if (!failureValues.has(status)) return null;
-      const detail = (poll.errorPath ? readModelProtocolFirstScalar(payload, poll.errorPath) : undefined)
+      const detail = readConfiguredErrorMessage(payload, poll.errorPath)
         || (tianheTaskId ? readModelProtocolFirstScalar(payload, 'task.error.message') : undefined);
       return redactModelProtocolErrorText(`模型任务失败：${detail || status}`, apiKey);
     },
@@ -528,7 +571,8 @@ async function pollResolvedModelProtocolRequest(
 
 // Only callers that already save authenticated video to disk opt in. Do not persist this flag.
 const NATIVE_VIDEO_DOWNLOAD_ORIGINS: ReadonlyMap<string, readonly string[]> = new Map([
-  ['relayonapi', ['https://relayonapi.com', 'https://api.relayonapi.com']],
+  ['next-router', ['https://api.openai-next.com']],
+  ['relayonapi', RELAYON_VIDEO_ORIGINS],
   ['aigc-si', ['https://aigc-si.com']],
   ['tianhe', ['https://hcc-chat.shuzhisuanwang.com']],
 ]);
@@ -544,6 +588,10 @@ export function isOfficialNativeVideoContentUrl(url: string, origin?: string): b
   if (!origin || !PROTECTED_VIDEO_CONTENT_ORIGINS.has(origin)
     || !url.startsWith(`${origin}/v1/videos/`) || !url.endsWith('/content')) return false;
   return /^[A-Za-z0-9_-]{1,160}\/content$/.test(url.slice(`${origin}/v1/videos/`.length));
+}
+
+export function isRelayonVideoContentUrl(url: string, origin: string): boolean {
+  return RELAYON_VIDEO_ORIGINS.includes(origin) && isOfficialNativeVideoContentUrl(url, origin);
 }
 
 function nativeVideoContentUrl(poll: ResolvedModelProtocolPoll, baseUrl?: string,

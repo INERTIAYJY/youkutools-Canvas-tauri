@@ -232,6 +232,68 @@ describe('reversePromptDraft', () => {
 });
 
 describe('resolveVisionTextModel', () => {
+  it('识图回退跳过已隐藏和已移除的视觉连接，无可选识图项时保留原文本偏好', () => {
+    const visible = { name: '普通', apiKey: 'key' };
+    const hidden = { ...visible, visibleModelCategories: [] };
+    const config = {
+      ...useAppStore.getState().config,
+      providers: { text: visible, hidden, last: visible },
+      generalModels: ['text', 'hidden', 'removed', 'last'].map((id) => ({
+        id, modelId: id === 'text' ? 'text-only' : 'gpt-4o', name: id, category: 'text' as const, providerConfigId: id,
+      })),
+    };
+    useAppStore.setState({ config });
+    saveModelPreference('ai-text', 'general/text');
+    expect(resolveVisionTextModel()).toEqual({ model: 'general/last', provider: 'general' });
+    useAppStore.setState({ config: { ...config, providers: { text: visible, hidden } } });
+    expect(resolveVisionTextModel()).toEqual({ model: 'general/text', provider: 'general' });
+    useAppStore.setState({ config: { ...config, providers: { hidden } } });
+    expect(resolveVisionTextModel()).toBeNull();
+  });
+
+  it('识图反推优先使用当前目录勾选的新增型号', () => {
+    const id = 'vendor/new-vision';
+    const provider = 'volcengine';
+    useAppStore.setState(({ config }) => ({ config: {
+      ...config,
+      providers: {
+        volcengine: {
+          name: '方舟', apiKey: 'key', baseUrl: 'https://gateway.test',
+          selectedModels: ['other-vision', id].map((value) => ({
+            id: value, provider, name: '识图', category: 'text', inputModalities: ['text', 'image'],
+          })),
+        },
+      },
+      generalModels: [],
+    } }));
+    saveModelPreference('ai-text', 'volcengine/' + id);
+    expect(resolveVisionTextModel()).toEqual({ model: 'volcengine/' + id, provider });
+  });
+
+  it('两个通用模型都能看图时，按已保存的选择反推', async () => {
+    setupTextModelAndNode('ai-image');
+    useAppStore.setState(({ config }) => ({
+      config: {
+        ...config,
+        providers: {
+          ...config.providers,
+          second: { name: '第二个连接', apiKey: 'second', baseUrl: 'https://second.test/v1', catalogId: 'custom-openai' },
+        },
+        generalModels: ['vision-provider', 'second'].map((id) => ({
+          id, name: '同名', category: 'text', modelId: 'vendor/vision', providerConfigId: id, inputModalities: ['text', 'image'],
+        })),
+      },
+    }));
+    saveModelPreference('ai-text', 'general/second');
+    const model = resolveVisionTextModel();
+    expect(model).toEqual({ model: 'general/second', provider: 'general' });
+    const fetchMock = vi.fn().mockResolvedValueOnce(jsonResponse({ choices: [{ message: { content: '画面' } }] }));
+    vi.stubGlobal('fetch', fetchMock);
+    await reversePrompt({ ...model!, kind: 'image', imageUrls: ['data:image/png;base64,Y2F0'] });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0][0])).toBe('https://second.test/v1/chat/completions');
+  });
+
   it('Muse 显式声明看图时保留用户偏好，不按名称误切到其它厂商', () => {
     setupTextModelAndNode('ai-image');
     useAppStore.setState((state) => ({ config: { ...state.config,

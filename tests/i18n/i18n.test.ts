@@ -8,6 +8,7 @@ import { detectLocale, getLocale, normalizeLocale, setLocale, t } from '../../sr
 import enUS from '../../src/i18n/locales/en-US/index';
 import jaJP from '../../src/i18n/locales/ja-JP';
 import koKR from '../../src/i18n/locales/ko-KR';
+import { IMAGE_HOSTING_TEMPLATES, PUBLIC_IMAGE_HOSTING_TEMPLATES } from '../../src/services/imageHostingTemplates';
 
 afterEach(() => {
   setLocale('zh-CN');
@@ -25,6 +26,17 @@ describe('i18n runtime', () => {
     expect(t('发现新版本 v{version}', { version: '1.2.3' })).toBe('New version v1.2.3 available');
   });
 
+  it('distinguishes the skip action in the entry guide from a skipped agent step', () => {
+    setLocale('en-US');
+    expect(t('跳过引导')).toBe('Skip guide');
+    expect(t('跳过')).toBe('Skipped');
+    setLocale('ja-JP');
+    expect(t('跳过引导')).toBe('ガイドをスキップ');
+    setLocale('ko-KR');
+    expect(t('跳过引导')).toBe('안내 건너뛰기');
+    expect(t('跳过')).toBe('건너뜀');
+  });
+
   it('translates into Japanese and Korean', () => {
     setLocale('ja-JP');
     expect(t('设置')).toBe('設定');
@@ -33,6 +45,54 @@ describe('i18n runtime', () => {
     setLocale('ko-KR');
     expect(t('设置')).toBe('설정');
     expect(t('新建项目')).toBe('새 프로젝트');
+  });
+
+  it.each(['en-US', 'ja-JP', 'ko-KR'])('图床设置和连接上传模板随界面语言切换到 %s', (locale) => {
+    setLocale(locale);
+    const keys = [
+      '图床设置',
+      '本地图片、视频和音频需要公网链接，且当前连接没有对应上传方式时，使用这里的服务。',
+      '保存图床设置',
+      '沿用当前连接 API Key（仅同源）',
+      ...IMAGE_HOSTING_TEMPLATES.map((item) => item.label),
+      ...PUBLIC_IMAGE_HOSTING_TEMPLATES.flatMap((item) => [item.label, item.description]),
+    ].filter((key) => /[\u4e00-\u9fff]/.test(key));
+    expect(keys.filter((key) => t(key) === key)).toEqual([]);
+    expect(t('模板单张上传上限：{size}', { size: '20 MB' })).toContain('20 MB');
+  });
+
+  it.each(['en-US', 'ja-JP', 'ko-KR'])('TOS 上传表单的凭据和区域提示使用 %s', (locale) => {
+    setLocale(locale);
+    const keys = [
+      '私有 TOS 参考素材上传', 'TOS Access Key（AK）', '填写 TOS Access Key',
+      'TOS Secret Key（SK）', '填写 TOS Secret Key', '清除 TOS 配置',
+      '连接已保存，旧 TOS 凭据清理未完成',
+    ];
+    expect(keys.filter((key) => t(key) === key)).toEqual([]);
+    expect(t('北京（cn-beijing）')).toContain('cn-beijing');
+  });
+
+  it.each(['en-US', 'ja-JP', 'ko-KR'])('存储检查的扫描状态和永久删除提示使用 %s', (locale) => {
+    setLocale(locale);
+    const keys = [
+      '项目回收站', '扫描未完成（{reason}），暂不提供清理操作。请重新扫描。',
+      '符号链接未纳入扫描', '文件在扫描时发生变化', '确认永久删除',
+      '文件将从磁盘永久删除，不进入回收站。执行前会再次核对引用，仍被引用或无法确认的文件会保留。',
+    ];
+    expect(keys.filter((key) => t(key) === key)).toEqual([]);
+    const preview = t('{count} 个文件 · 预计释放 {size}', { count: 3, size: '8 MiB' });
+    expect(preview).toContain('3');
+    expect(preview).toContain('8 MiB');
+  });
+
+  it.each(['en-US', 'ja-JP', 'ko-KR'])('Muse 连接状态和原生导航提示使用 %s', (locale) => {
+    setLocale(locale);
+    const keys = [
+      '网页登录', 'Muse 账号未登录', 'Muse 会话已保存，待验证', 'Muse 会话已失效', 'Muse 账号已登录',
+      'Muse 有任务占用，请先继续查询原任务或到官网核对状态。', '已在 Muse 核对，解除占用',
+      'Muse 原生导航诊断', 'WebView2 报告：域名无法解析', '下载导航已被应用阻止',
+    ];
+    expect(keys.filter((key) => t(key) === key)).toEqual([]);
   });
 
   it('keeps unknown placeholders literal instead of printing undefined', () => {

@@ -2,34 +2,43 @@
 
 负责外部客户端控制 AI Canvas，以及内部助手连接外部 MCP 服务。这两个方向独立；业务工具与外部调用均复用 Registry、Policy 与任务审计。
 
-外部 Agent 的 [Skill / CLI 与 Codex 路线](./plans/2026-11-06-external-agent-collaboration.md)首期已写入，未运行测试或真实模型验收；现行合同与回退归 [Harness 专项](./plans/2026-11-06-harness-capabilities.md)。`scripts/ai-canvas-cli.mjs` 与 `.agents/skills/ai-canvas/SKILL.md` 复用 LoopbackClient，提供 status、tools search/describe、call、operation get，不新增 bridge method，不自动开启 MCP。令牌仅由环境注入，JSON 信封保留项目/revision/operationKey，失败先查原回执，不自动重投。命令用法可在仓库根目录运行 `node scripts/ai-canvas-cli.mjs --help` 查看（本轮未执行）。
+[外部 Agent 协作](./plans/2026-11-06-external-agent-collaboration.md)中的本机 CLI 和 [操作 Skill](../.agents/skills/ai-canvas/SKILL.md)使用既有控制桥。主窗口负责 Registry、Policy、任务与画布写入。CLI 不开启服务，不新增传输方法或原生权限。固定 Codex 建议执行器遵循 [Harness 专项](./plans/2026-11-06-harness-capabilities.md)，不向该进程提供控制令牌或审批解决接口。
 
-插件自描述与结果回读分别由 Registry 工具 `plugin_host_inspect` / `agent_result_read` 暴露，不依赖 taskId 做发现过滤；依然按本地 schema、授权与结果预算执行。外部 Codex 是主窗口管理的独立建议执行器，不向该进程提供画布 MCP 令牌或审批解决接口。
+`plugin_host_inspect` 提供插件自描述。`agent_result_read` 在同一任务内按原授权回读。外部 MCP 的普通业务调用各自创建独立任务，目录和调用均不提供跨任务结果回读。外部客户端应使用原工具的筛选、分页或文本续读参数。
 
 2026-11-04 六项可靠性修复已实现并分别提交，范围、桌面验收与回退见[专项计划](./plans/2026-11-04-mcp-reliability.md)：配置截图脱敏、会话撤销与超时取消、完整有界业务结果、stdio 在途限额、外部凭据保存串行化及失效会话恢复。本次未运行测试，待用户验收。
 
 日常镜头改稿、长文局部修改、读后写一致性、取消、异构批量与操作回执按[生产流程可靠性计划](./plans/2026-11-05-mcp-workflow-reliability.md)逐项推进；每项独立提交，状态与验收缺口以该计划为准。
 
-设置页先展示并默认选中「外部控制本应用」，右侧为「助手连接外部服务」。默认页签只决定展示内容，不开启控制会话；MCP 仍默认关闭，仅用户手动开启或显式启用 `mcpAutoStart` 后才启动。
+## 外部控制本应用
+
+桌面端「设置 → MCP 控制」默认显示「外部控制本应用」。这里只在用户点「开启」或勾选「启动软件时自动开启」（`mcpAutoStart`）后启动控制桥。若只想给助手添加外部工具，直接切到「助手连接外部服务」，无需开启控制桥。
+
+1. 选择「本机 stdio」并开启会话。点「复制客户端配置」，把配置粘贴到受信客户端并完全重启客户端。配置含控制令牌。远程 Streamable HTTP 传输使用明文，须另行确认，仅用于受信网络或隔离环境。
+2. 「工具发现方式」默认选「按需发现（推荐）」。客户端通过 `tools_search`、`tools_describe` 和 `tools_call` 查找、查看和调用业务工具。切换到「完整工具列表」后需刷新客户端目录或重连。两种列表的授权相同。只看到项目导航等少数工具时，先确认是否已打开目标项目，详见[本机 CLI](#本机-cli)。
+3. 修改端口或传输方式后，重新开启会话，再复制生效配置。固定端口和持久令牌均未变时可复用原配置。若提示令牌仅本次应用会话有效，重启应用后重新复制。「重置令牌」会立即使旧令牌失效，需要更新所有客户端。
 
 ## 助手连接外部服务
 
-已实现，待用户桌面验收；本轮未运行测试、类型检查或构建。设置 → MCP →「助手连接外部服务」添加地址与认证，读取目录并逐工具授权；助手顶部的 MCP 入口为每个会话显式选择连接，默认不启用。通用对话、画布对话和独立窗口共用配置，主窗口唯一执行。
+1. 在「设置 → MCP 控制 → 助手连接外部服务」点「添加连接」。填写名称、Streamable HTTP 地址和所需凭据，勾选「允许助手选择此连接」，点「保存并读取工具」。取消勾选后，读取工具按钮不可用。点「保存连接与授权」可保存停用状态。
+2. 逐项核对工具说明和参数。工具默认「禁用」，仅为可信工具选择「我确认为只读」或「允许写操作」，再点「保存连接与授权」。定义变更后重新读取工具并复核授权。
+3. 在普通助手的对话视图顶部点「MCP」，勾选本会话要用的连接，点「完成」。通用对话、画布对话和独立窗口共用连接配置，每个会话单独选择，主窗口负责执行。Codex 和 Antigravity 文字直聊不提供该入口，需先在底部模型菜单切回普通对话模型。
 
 入口：`components/settings/McpClientSettings.tsx` / `McpConnectionEditor.tsx`、`services/mcp/mcpClientService.ts`、`chat/tools/externalMcpTools.ts` 与原生 `mcp/client.rs`。复用已安装的 TS MCP SDK 和原生 reqwest，无新增依赖或运行环境；安装包增量尚未实测。
 
-SDK 入口先加载 `mcpSdkCsp.ts`，复用 SDK 必需且已锁定的 Zod，配置 `jitless` 后再创建协议 schema，避免严格 CSP 下的空 `Function` 探测与 JIT。协议解释式校验及既有远端 schema 不编译策略保持；未修改依赖版本、CSP 或权限。已补 `tests/services/mcpSdkCsp.test.ts` 回归源，本次未运行，需桌面及用户自动化验收。该探测异常原已捕获，不能据此把助手关闭卡死归因于 CSP。
+SDK 入口先加载 `mcpSdkCsp.ts`，复用 SDK 必需且已锁定的 Zod，配置 `jitless` 后再创建协议 schema，避免严格 CSP 下的空 `Function` 探测与 JIT。协议解释式校验及既有远端 schema 不编译策略保持；未修改依赖版本、CSP 或权限。回归用例见 `tests/services/mcpSdkCsp.test.ts`，仍需桌面验收。该探测异常原已捕获，不能据此把助手关闭卡死归因于 CSP。
 
 - 首期 Streamable HTTP，只允许 HTTPS 或本机回环 HTTP，URL 不含凭据、查询参数或片段；支持 Bearer Token 与 X-API-Key。凭据经 `providerSecretService` 写入 Rust `secret_store`，请求中原生注入，不进入普通配置或独立窗口快照。
 - 逐工具授权绑定名称、说明、输入/输出 schema、标注与执行元数据的 SHA-256。远端只读标注只是提示；用户确认只读才走 `read`，其余已授权操作走 `external_write`：Plan 拒绝、B 确认、C 自动，不自动重试。inbound MCP 会话不暴露这组内部助手专用工具。
 - `mcp_tools_search` 按需发现、`mcp_tools_describe` 读取单个参数定义，`mcp_read_tool` / `mcp_call_tool` 执行。目录最多 256 个同步工具与 32 页，单定义 32 KiB；单次模型参数说明另受 16,000 字符预算限制，超限明确拒绝，不截断 JSON。
+- 同一项目、会话、选择修订和连接修订下，搜索与参数查看可在 15 秒内复用目录副本。每个服务只保留一份，最多四份，每份上限 1 MiB。配置变化、选择撤销、会话失效时清理相关快照。进行中的发现会取消，旧结果即使在重新选中后返回也不能沿用。设置页刷新和执行前校验直接访问服务，始终复核最新工具定义与授权。
 - 原生仅接受配置过的固定端点和有限 MCP 方法，禁止重定向；请求 128 KiB、响应 1 MiB、同时最多 8 个 HTTP 请求，单次原生超时 65 秒。SSE 响应只在收到匹配 RPC 的完整结束帧后返回；不建立后台 GET 订阅，每次调用前重新读取目录。
 - SDK 仅做协议结构校验，不动态编译远端 outputSchema，保留桌面严格 CSP。远端说明、参数和结果都是不可信资料；仅文本及结构化结果进入有界、脱敏 Observation，图片和资源不自动读取，不传入服务端 instructions。
 - 停用、删除、连接修订、会话撤销和画布项目切换会取消旧请求；执行前后复核授权。取消不保证撤销远端副作用，写请求错误或状态不确定时须核实远端状态，不重投。删除先停用并保存，凭据清理失败保留停用条目供重试。
 - 同连接保存/移除串行，更换凭据先持久化停用的目标端点；完整操作参与退出准备。带会话 ID 的 404 会清理对应 SDK 实例，目录最多重新握手读取一次，工具执行请求不自动重投；认证错误、普通 404、取消或授权变化不重连。
 - 暂不支持 OAuth、stdio、旧 HTTP+SSE、后台 MCP Tasks、resources/prompts、sampling、roots、elicitation 与 MCP Apps。
 
-实施、桌面步骤和回退见[助手 MCP URL 连接计划](./plans/2026-10-20-assistant-mcp-client.md)。定向用例：`tests/services/mcpClientService.test.ts`、`tests/services/chat/policyEngine.test.ts` 及原生 client 内单元用例；均未运行。
+实施、桌面步骤和回退见[助手 MCP URL 连接计划](./plans/2026-10-20-assistant-mcp-client.md)。定向用例：`tests/services/mcpClientService.test.ts`、`tests/services/chat/policyEngine.test.ts` 及原生 client 内单元用例。原生与桌面验收单独执行。
 
 ## 主要入口
 
@@ -42,13 +51,15 @@ SDK 入口先加载 `mcpSdkCsp.ts`，复用 SDK 必需且已锁定的 Zod，配�
 | [mcpCaptureEncoding.ts](../src/services/mcp/mcpCaptureEncoding.ts) / [mcpCaptureWorker.ts](../src/services/mcp/mcpCaptureWorker.ts) | 共用 JPEG 编码预算、已采集位图的 Worker 缩放压缩与资源释放 |
 | [services/mcp](../src/services/mcp/) / [types/mcp.ts](../src/types/mcp.ts) | 前端桥接、会话配置及协议类型 |
 | [原生 mcp](../src-tauri/src/mcp/) | 端口、鉴权、请求关联与双传输 |
-| [ai-canvas-mcp.mjs](../scripts/ai-canvas-mcp.mjs) | 本机 stdio 客户端适配器 |
+| [ai-canvas-mcp.mjs](../scripts/ai-canvas-mcp.mjs) / [ai-canvas-loopback.mjs](../scripts/ai-canvas-loopback.mjs) | stdio 适配器与本机回环传输 |
+| [ai-canvas-cli.mjs](../scripts/ai-canvas-cli.mjs) / [命令](../scripts/ai-canvas-cli-commands.mjs) / [输出](../scripts/ai-canvas-cli-output.mjs) | Node CLI、信封校验、等待与结构化输出 |
+| [build-mcp-adapter.mjs](../scripts/build-mcp-adapter.mjs) | 将两个入口分别打成单文件，由 Tauri 资源表分发 |
 
 ## 关键边界
 
-- MCP 默认关闭，只有手动开启或显式配置自动开启才启动。stdio 使用本机回环桥；Streamable HTTP 的高风险传输确认属于配置授权。
+- 外部控制默认关闭。stdio 使用本机回环桥，Streamable HTTP 的高风险传输确认属于配置授权。助手选择外部服务只影响该会话的出站调用。
 - 固定端口默认 `27149`，本机与 HTTP 传输共用；已有自定义端口优先，默认值不改写运行中的会话。设置页清空端口后以 `0` 保存显式随机模式，启动时仍交给系统分配，不在重启后回落到固定默认值。已实现，本次未运行测试，待用户验收：缺省配置显示 27149，已有固定端口不变；清空并保存、重开后仍留空，开启会话取得随机端口，自动开启与传输授权保持原行为。
-- 用户在端口输入框把其他值改为 `4927`，按 Enter 或失焦确认时播放《无间道》天台致敬；已保存端口的加载、随机按钮和重复确认不触发。动画组件按需加载，复用 `ModalOverlay` 的焦点圈定、Esc 和遮罩关闭，约 8 秒自动结束；减少动态效果时展示静态对白并由用户关闭。纯 SVG/CSS，不读取截图、不联网、不启动或重启 MCP，会话和端口保存沿用原流程。已实现，本次未运行测试，待用户验收：Tauri 设置 → MCP，27149 改为 4927 后按 Enter，检查天台、抬手、两段对白和落款；中途按 Esc、点关闭或遮罩应退出，切换设置页清理播放，重开 4927 不自动播放；改其他值再改回可重播。回归深浅主题、小窗口、减少动态效果、非法端口、留空随机及运行中会话不被彩蛋中断。定向入口为 `tests/components/mcpControlSettings.test.ts`，可在仓库根目录运行 `npx vitest run tests/components/mcpControlSettings.test.ts`。
+- 用户在端口输入框把其他值改为 `4927`，按 Enter 或失焦确认时播放《无间道》天台致敬；已保存端口的加载、随机按钮和重复确认不触发。动画组件按需加载，复用 `ModalOverlay` 的焦点圈定、Esc 和遮罩关闭，约 8 秒自动结束；减少动态效果时展示静态对白并由用户关闭。纯 SVG/CSS，不读取截图、不联网、不启动或重启 MCP，会话和端口保存沿用原流程。已实现，本次未运行测试，待用户验收：Tauri 设置 → MCP 控制，27149 改为 4927 后按 Enter，检查天台、抬手、两段对白和落款；中途按 Esc、点关闭或遮罩应退出，切换设置页清理播放，重开 4927 不自动播放；改其他值再改回可重播。回归深浅主题、小窗口、减少动态效果、非法端口、留空随机及运行中会话不被彩蛋中断。定向入口为 `tests/components/mcpControlSettings.test.ts`，可在仓库根目录运行 `npx vitest run tests/components/mcpControlSettings.test.ts`。
 - 两种传输共用 Registry 与 Policy；MCP 按 C 自主模式处理，`user_choice` 仍等待用户作答，不能由客户端替用户解决审批。
 - MCP 进入模型勾选等 `user_choice` 等待时，自动打开助手并切到对应控制对话的消息视图；已独立的助手显示、取消最小化并聚焦原窗口，窗口不可用时回到主窗口面板。后台普通调用不导航，已切换项目或对话的异步窗口结果不抢回焦点。沿用现有 Store Action 与双窗口状态同步，用户仍需亲自选择。
 - 令牌只由原生凭据存储持久化，不进入普通配置、事件或日志。HTTP 保留 Bearer、Host、Origin、请求体与并发限制；具体常量以当前原生源码为准。
@@ -59,6 +70,36 @@ SDK 入口先加载 `mcpSdkCsp.ts`，复用 SDK 必需且已锁定的 Zod，配�
 - 画布连线区分端口与空间排布：`canvas_connect_nodes` 固定右出左入；创建/连接工具同时要求上游放左、下游放右，普通节点采用紧凑布局，默认边缘水平间距 48、纵向 40 画布单位，显式排布通常保留 48–64 单位水平间距。共享入口是 `services/chat/agentCanvasLayout.ts`，助手指导、MCP 目录及普通节点布局沿用同一规则；常规新建省略 x/y，由宿主依据实际尺寸与上游引用就近避让，不移动无关已有节点。连接结果（含已连接分支）及 `canvas_query(detail=true)` 返回实际端口、按分组绝对坐标计算的水平间距与 `layout.warning`。提醒不自动改线或移动用户节点，也不新增审批或硬性禁止有意回绕。专属镜头制作、文件导入和手工布局继续沿用各自流程。本轮紧凑布局调整未运行测试，待用户桌面验收。
 - 连线规则保留在按需模式三个入口的描述，以及搜索、类别导航和参数读取结果的 `hint`；入口先说明用途与调用示例，返回先列工具再给发现提示与业务规则。完整模式的新建节点和镜头制作工具也先展示自身用途，再附上相同规则。客户端取得初始工具列表仍能看到方向、端口、紧凑间距与省略坐标建议、自动连线去重和操作前后核对要求。导演制作关系是“分镜表 → 导演台”和“镜头说明 → 导演台”；视频与配音按镜头来源关联成果，制作节点不反接回所属分镜表输入，也不把整表作为各视频的普通输入。画面格仍可显式绑定真实素材。入口描述由 MCP 目录层补充，业务 schema 仍直接取自 Registry，权限与摘要截断边界不变；客户端需刷新工具列表或重新连接才能取得更新。
 - `canvas_connect_nodes` 推荐使用 `sourceIds: [输出节点 ID, ...]` 与一个 `targetId`，每次 1–50 项；旧 `sourceId` 仍兼容，两种来源参数只能提供一种。先校验整批，拒绝缺失节点、自连、素材接收端，以及视频、配音、导演台等制作节点反接所属分镜表；多源连接复用 Store 批量 Action，拒绝隐藏、折叠分组中的节点和非普通节点。输出列表去重、已有连线跳过；只为实际写入提交一次历史并增加一次 revision。结果返回 `connections` 的实际端口、已有状态和布局提醒，以及 `createdCount`、`skippedCount`（含重复来源和已有线）；单源保留旧的 `sourceId` 与 `layout` 字段。布局提醒继续允许有意回绕，不自动搬动节点。
+
+## 本机 CLI
+
+在「设置 → MCP 控制 → 外部控制本应用」开启本机 stdio。通过受信环境注入 `AI_CANVAS_MCP_TOKEN`，端口由 `AI_CANVAS_MCP_PORT` 或 `--port` 提供。CLI 只连接 `127.0.0.1`，不接受命令行令牌。仓库根目录运行 `node scripts/ai-canvas-cli.mjs --help`。在资源目录使用 `node ai-canvas-cli.mjs --help`，无需安装项目依赖。两种入口都需要已有 Node。`npm run build:mcp-adapter` 同时生成 CLI 和 stdio 适配器，安装包内的实际路径待桌面验收。
+
+| 命令 | 参数与用途 |
+|---|---|
+| `status` / `doctor` | 前者只读 `tools/list`，`toolCount` 与 `exposedToolCount` 均为公开入口数。后者检查三个稳定入口及版本 2 支持，通过类别导航取 `businessToolCount`、`categoryCount` 和当前范围。诊断不会开启控制桥。 |
+| `tools search` / `tools describe` | 前者按需搜索，支持 `--detail schema`。后者一次最多三个工具，`--batch` 按原顺序去重并分批读取最多 24 个，不合并不同上下文。 |
+| `project list` / `project open <ID> --context <列表输出>` | 列表支持 `--offset`、`--limit`，最多 100 项。打开项目带上次读取的全局上下文，成功后重新读取画布。 |
+| `canvas inspect` / `node get <ID...>` | 前者支持 `--name`、`--detail` 和分页。后者一次取最多 50 个节点详情与 `nodeHash`。检查实际命中 ID，未知 ID 不自动改用其他节点。 |
+| `node update <ID> --context <节点详情> --operation-key <键>` | 从 stdin 或 `--file` 读取单节点普通补丁，例如 `{"label":"修订稿"}`。从上次详情中提取目标指纹，只有画布上下文时须在补丁传入原 `expectedNodeHash`。提交单个 `updates` 项，完成后再次读取。 |
+| `generate <ID...> --context <画布输出> --operation-key <键>` | 对最多五个指定节点调用 `canvas_run_nodes`，会运行已配置模型，可能计费。提供含节点列表的快照时，每个目标都须出现在该列表中。只在获得对应授权后使用。 |
+| `task list` / `task get <ID>` / `task wait <ID>` | 列表默认每页 50 项，上限 100。分页排除 MCP 任务查询自身的审计记录。等待读取 `agent_task_get`，单次 `waitMs` 至多 30 秒，完成、失败、停止、暂停或等待本人选择时返回，不代答或恢复。 |
+| `operation get <键>` / `operation wait <键>` | 须加 `--project-id <原画布ID>`，沿用原键只读查询，不创建新任务。可在同剧跨集核实。查询已删除目标须显式加 `--audit-scope deleted-target` 并存在保留审计的删除标记。 |
+| `call [--file 文件]` | 从 UTF-8 文件或 stdin 读取完整 `tools_call` 信封，保留原始内容块与旧协议。业务参数以当前目录为准。 |
+
+`--context` 接受上次成功读取的结果或 `expectedContext` 对象，`-` 表示 stdin。补丁与上下文不能共用 stdin。`--json` 为默认输出，`--pretty` 缩进，`--select` 按点分隔的自有字段或数组下标取值，例如 `data.nodes.0.id`、`expectedContext`、`operation.status`。失败和未达严格成功条件时保留诊断结果。`--progress` 向 stderr 输出变化的状态和可用的计数。`--interval-ms` 允许 100 至 30000 毫秒，回执查询默认 1 秒，任务长等待默认 30 秒，显示进度时默认 5 秒。`--timeout-ms` 的范围为 100 至 600000 毫秒，默认 600000。输入读取、分批发现和等待查询共用本次命令的时间预算。
+
+- 退出码 0 表示调用成功。`operation get` 默认只表示查询成功，须核对 `operationStatus` 和 `requiresReadVerification`。带键调用与回执读取可加 `--require-succeeded`。`wait` 默认要求确认成功。
+- 输入、传输或字段提取失败返回 1，业务错误返回 2，已读到状态但未确认成功返回 3，取消返回 130。`not_sent` 表示本地未发送，`rejected` 表示桥拒绝，`unknown` 表示结果待核实，`received` 表示已收到回包但不能按要求交付。
+- 回环客户端对含令牌、请求 ID 和换行的整帧做 UTF-8 字节计量，超过 1 MiB 时在连接前拒绝。响应逐帧上限 4 MiB。取消和超时只发出取消请求，不能保证远端撤回。断线、超时、回执缺失、`partial` 或 `unknown` 时先读原回执与产物，不自动重投。
+
+## 读取后写入
+
+`tools_search` 和 `tools_describe` 的 `context` 提供 `accepts`、`requiredForV2`、`readFirst`、`supportsOperationKey` 和适用时的 `requiresEpisodeContentRevision`。入口与实际派发共用上下文类型判定，最终仍由本地 schema、授权与 Policy 决定。
+
+版本 2 将 `schemaVersion: 2`、`name`、`arguments`、`expectedContext` 和受支持的 `operationKey` 放在同一级。变更沿用之前的 `global`、`project`、`episode` 或 `canvas` 读取结果，不能与 `expectedProjectId` 或 `expectedRevision` 混用。收到 `CONTEXT_REFRESH_REQUIRED` 后重新读取并判断原意图，不自动替换版本重试。
+
+在新结构项目中，`episode_update_outline`、`episode_update_script` 和 `episode_update_creative_field` 都应先用 `episode_read` 读取同一分集，保留 `episodeRevision` 和独立的 `episodeContentRevision`。只有分集元数据版本、旧信封或直接调用工具名都会被拒绝。延迟加载取首次读取的正文版本，读取中发生变化则拒绝交付。写入在排队后和实际保存前复核版本，避免手工改稿被覆盖。旧结构项目继续使用原有编辑保护。
 
 ## 本机半帧接收
 
@@ -73,6 +114,8 @@ MCP 创建与项目角色绑定的 `ai-image` 节点时，默认套用内置「�
 角色、场景和道具先查询库再复用，工具发现入口的业务规则明确库引用优先、先绑图后使用。`drama_reference_image_add` 同时覆盖项目场景/道具，资产查询返回 `imageReady`，画布详情返回同图的 `preferredMention`；MCP 创建/更新提示词会将唯一同图节点引用转换为精确库引用以减少新连线。新建项目参考图可向 `canvas_create_nodes` 传 `dramaAssetId`，生成成功后自动回填。匹配边界、全局前缀与待验收项见[角色与短剧资产](./角色与短剧资产模块.md)。客户端需刷新工具目录或重新连接以获取新合同；不更改 transport、Policy 或既有连线。
 
 导演台预演提供 `director_get_previs_schema`、`director_get_previs_scene` 与 `director_set_previs_scene`，仅在 MCP 控制上下文开放。客户端先取得合同和示例，再创建或查询 `ai-director`、选择 `ai-threejs` 并写入 `sceneJson`；读回返回完整场景，未保存时为 `null`。两项读取为 `read`，写入为 `canvas_write`，仍经 Policy 和项目/实例/派生守卫；不执行外部 JS，也不额外调用应用内模型。场景保存后的节点截图由宿主同步，完整合同与验收见[导演模块](./导演台与Blender模块.md)。
+
+AI 电影动画沿用 `director_set_runtime`，选 `ai-cinema` 后由 `director_get_state` 返回 `hasCinemaScene`。仅在尚未存入电影镜头时，才可用 `director_set_cinema_scene`（`canvas_write`）提交 `nodeId` 和完整 `sceneJson` 字符串。必须使用当前画布的 `expectedContext`，写入后刷新版本。重复写入不会覆盖，响应只返回镜头摘要、字节数和 SHA-256，不含路径或场景正文。超时先查操作回执和节点状态。详见[从 MCP 写入电影镜头](./导演台与Blender模块.md#从-mcp-写入电影镜头)。
 
 `canvas_create_nodes` 与 `canvas_update_nodes` 为视频节点设置 `aspectRatio` 时同步实际视频参数 `seedanceRatio`，固定比例同时联动空视频框；创建省略时先继承项目视频比例再排布，显式参数优先，已有成片和自适应的边界见[画布与项目](./画布与项目模块.md#视频参数与空节点比例)。`canvas_query(detail=true)` 只报告已显式设置或继承项目设置的实际视频比例，旧节点未设时不把画框比例误报为生成比例。多图视频提示词应按 Picture 顺序写入图片节点的 `@{nodeId:label}` 引用；只有连线无法指定参考图顺序。
 
@@ -185,6 +228,14 @@ begin 返回安全文件名、MIME、总字节数、块上限与失效时间；�
 更新时该对象整体替换，省略则保留，传 `{}` 清空。需要保留其他类型时先 `workflow_get` 再合并后提交。改图导致既有默认目标失效时须同时修正或清空默认值；失败不会写入 Store。此字段仅适用于 ComfyUI，不能改写 RunningHub 或 workflow-api 的参数定义。
 
 默认媒体输入是优先槽而非启用上传的必要条件，所有 ComfyUI 工作流的普通 @ 图片、视频、音频都会按同类引用顺序自动匹配剩余上传槽。规则见 [ComfyUI工作流集成说明](./ComfyUI工作流集成说明.md#6-默认节点-defaultnodes)。
+
+## 项目生成默认值
+
+`project_get` 以 `promptSuffixes` 返回文字、图片、视频和音频实际使用的后缀。旧项目只有共用的 `promptSuffix` 时，`project_update_settings` 首次修改某类后缀会让其余类型保留原值。空字符串只清除指定类型，空对象保留原设置。
+
+在已打开的项目中，`project_update_settings` 的 `settings.generation` 沿用项目设置面板的可选值。视频时长为 2 到 15 的整数秒。选择 4K 档位时，图片尺寸用 `4K`，视频分辨率用 `4k`。图片自适应比例用 `自适应`，视频用 `adaptive`。图片尺寸、图片比例和视频比例可传空字符串清除。任一生成值超出允许范围时，整次设置更新都会在写入前被拒绝。单次节点生成参数仍按所选模型校验。
+
+原生工程保存设置时可能更新运行版本。MCP 调用 `project_update_settings` 前仍须满足原工程、分集或画布条件。成功保存后，仅当同一工程和画布仍处于活动状态、画布版本与分集正文未变，且只有本次工程或分集设置推进了相应版本，才按新版本交付这一次回执。任务保留原条件，不生成可回读的结果引用。切换工程、再次修改或重放旧条件都需要重新获取上下文。
 
 ## 启动页项目创建、列表与打开、切换
 

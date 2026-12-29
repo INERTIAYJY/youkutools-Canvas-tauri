@@ -3,6 +3,7 @@ import { pollTask, PollTimeoutError, type PollTaskOptions } from '../pollTask';
 import { MAX_NATIVE_MEDIA_OUTPUTS } from './nativeMedia/nativeMediaCollection';
 import { toImageDataUrl } from './helpers';
 import { corsSafeFetch } from './httpTransport';
+import { assertMediaQueryIdentity } from './mediaTaskReceipt';
 import { redactModelProtocolError } from './modelProtocolHttp';
 
 export type AsyncMediaResultField = 'videos' | 'audios' | 'images';
@@ -114,7 +115,9 @@ async function fetchCompatibleTaskState(
     });
     if (timeoutAsPause && [408, 504].includes(response.status)) throw new PollTimeoutError();
     if (!response.ok) throw new Error(`原通用查询失败（HTTP ${response.status}）`);
-    return await response.json() as unknown;
+    const payload: unknown = await response.json();
+    assertMediaQueryIdentity(payload, taskId);
+    return payload;
   } catch (error) {
     throw redactModelProtocolError(error, apiKey);
   }
@@ -147,6 +150,7 @@ export function queryCompatibleMediaTask(
   }
   return queryAsyncMediaResult({
     ...pollOptions,
+    onFetchError: field === 'videos' ? 'retry-native-network' : 'throw',
     readUrls: (task, raw) => readAsyncMediaResultUrls(recordObject(task.result) ? task.result : raw, field, allowPartial, firstOnly),
     missingResult: field === 'audios' ? '原通用任务完成但没有完整音频' : '原通用任务完成但没有完整视频',
     failureMessage: (_task, status) => `任务失败: ${status}`,

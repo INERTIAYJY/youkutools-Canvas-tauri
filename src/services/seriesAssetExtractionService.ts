@@ -3,7 +3,7 @@
  *
  * 复用结构化提示词与解析，只返回可审阅候选。入库由显式提交动作完成。
  */
-import { getConfiguredModelGroups } from './ai/modelCatalog';
+import { getAssistantTextModelGroups } from './ai/modelCatalog';
 import {
   fillTemplate,
   getSlashCommands,
@@ -14,6 +14,9 @@ import { seriesOwnerId } from '../store/store.utils';
 import type { DramaAsset, DramaAssetKind } from '../types/dramaAssets';
 import { extractJsonObject, parseDramaExtractResponse, type DramaExtractParseResult } from './dramaAssetExtract';
 import { generateText } from './ai/generateText';
+import { resolveGeneralModelEndpoint } from './ai/helpers';
+import { isCodexTextRef, parseCodexTextRef } from './ai/codexTextModel';
+import { CODEX_EXTERNAL_PROVIDER_ID } from '../types/externalAgent';
 import { getAssistantTextModelCandidates } from './projectSettingsService';
 import { episodeScriptFingerprint } from '../types/episodeAssets';
 import { t } from '../i18n';
@@ -112,16 +115,20 @@ export function resolveAssetExtractionTextModel(projectId: string): { model: str
   const state = useAppStore.getState();
   const project = state.projects.find((item) => item.id === projectId);
   const candidates = getAssistantTextModelCandidates(project?.settings, state.config.assistantModelId);
-  const builtInModels = getConfiguredModelGroups(state.config, 'ai-text').flatMap((group) => group.models);
+  const builtInModels = getAssistantTextModelGroups(state.config).flatMap((group) => group.models);
 
   for (const candidate of candidates) {
+    if (isCodexTextRef(candidate)) {
+      const ref = parseCodexTextRef(candidate);
+      return ref ? { model: candidate, provider: CODEX_EXTERNAL_PROVIDER_ID, modelId: ref.modelId } : null;
+    }
     const generalId = candidate.replace(/^general\//, '');
     const general = state.config.generalModels?.find((model) => (
       model.id === generalId && model.category === 'text'
     ));
     if (general) {
-      const connection = state.config.providers[general.providerConfigId];
-      if (general.modelId.trim() && connection?.baseUrl?.trim()) {
+      const provider = state.config.providers[general.providerConfigId];
+      if (general.modelId.trim() && resolveGeneralModelEndpoint(general.providerConfigId, provider)?.baseUrl) {
         return { model: `general/${general.id}`, provider: 'general', modelId: general.id };
       }
     }
@@ -170,6 +177,8 @@ export async function extractSeriesAssetsFromFullScript(input: {
     prompt,
     model: model.model,
     provider: model.provider,
+    ...(isCodexTextRef(model.model)
+      ? { codexScope: { projectId: input.projectId, objectType: 'series-assets', objectId: JSON.stringify([input.seriesId, input.kind]) } } : {}),
   });
   const parsed = parseAssetExtractionCandidates(input.kind, rawOutput);
 

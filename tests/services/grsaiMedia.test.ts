@@ -81,7 +81,7 @@ describe('GRSAI H3 独立视频合同', () => {
     const rejected = expect(generate()).rejects.toMatchObject({ name: 'MediaTaskPausedError' });
     await vi.runAllTimersAsync();
     await rejected;
-    expect(mocks.updatePendingTask).toHaveBeenCalledWith('node', expect.objectContaining({ taskId: 'slow-h3', submitted: true }), '', 'attempt');
+    expect(mocks.updatePendingTask).toHaveBeenCalledWith('node', expect.objectContaining({ taskId: 'slow-h3', submitted: true }), '', 'attempt', 'project');
     expect(mocks.removePendingTask).not.toHaveBeenCalled();
     expect(mocks.fetch.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
   });
@@ -202,6 +202,34 @@ describe('GRSAI H3 独立视频合同', () => {
     await expect(generate({}, {}, controller.signal)).rejects.toThrow();
     expect(mocks.registerNodePolling).toHaveBeenCalledWith('node', controller.signal);
     expect(mocks.fetch).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('GRSAI HappyWan', () => {
+  const prompt = process.env.MEDIA_PROBE || '视频参考';
+  it(`提交自适应比例、音频开关及参考素材，按原任务查询 ${prompt}`, async () => {
+    const video = 'https://cdn.example/source.mp4';
+    const audio = 'https://cdn.example/source.mp3';
+    mocks.fetch.mockResolvedValueOnce(json({ id: 'happy-task', status: 'running' }))
+      .mockResolvedValueOnce(json({ id: 'happy-task', status: 'succeeded', results: [{ url: 'https://cdn.example/result.mp4' }] }));
+    await expect(generate({ model: 'grsai/happywan', seedanceResolution: '1080P', seedanceRatio: 'adaptive',
+      seedanceDuration: 45, generateAudio: false }, { prompt, operation: 'video-to-video', videoUrls: [video], audioUrls: [audio] }))
+      .resolves.toMatchObject({ url: 'https://cdn.example/result.mp4' });
+    expect(mocks.fetch.mock.calls[0][0]).toBe('https://grsai.dakka.com.cn/v1/api/generate');
+    expect(JSON.parse(mocks.fetch.mock.calls[0][1].body)).toEqual({ model: 'happywan', prompt, resolution: '1080p',
+      aspectRatio: 'adaptive', duration: 45, audio: false, videos: [{ url: video }], audios: [audio], replyType: 'async' });
+    expect(mocks.fetch.mock.calls[1][0]).toBe('https://grsai.dakka.com.cn/v1/api/result?id=happy-task');
+  });
+
+  it('拒绝帧与视频混用、超量图片及超时音频，不上传也不提交', async () => {
+    const params = { model: 'grsai/happywan' };
+    await expect(generate(params, { videoUrls: ['asset://video.mp4'],
+      references: [{ kind: 'image', role: 'first_frame', url: 'asset://first.png', origin: 'prompt' }] })).rejects.toThrow('互斥');
+    await expect(generate(params, { imageUrls: Array(51).fill('asset://ref.png') })).rejects.toThrow('50 个参考图');
+    mocks.probe.mockResolvedValueOnce({ durationSeconds: 23 }).mockResolvedValueOnce({ durationSeconds: 23 });
+    await expect(generate(params, { audioUrls: ['asset://a.mp3', 'asset://b.mp3'] })).rejects.toThrow('合计时长');
+    expect(mocks.media).not.toHaveBeenCalled();
+    expect(mocks.fetch).not.toHaveBeenCalled();
   });
 });
 

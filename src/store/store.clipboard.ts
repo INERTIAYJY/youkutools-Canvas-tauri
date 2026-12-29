@@ -234,6 +234,14 @@ export const createClipboardSlice: StateCreator<AppState, [], [], ClipboardSlice
     }
     const idMap = new Map(clipboard.nodes.map((node) => [node.id, `node-${generateId()}`]));
     const crossProject = clipboard.projectId !== get().currentProjectId;
+    if (crossProject && clipboard.nodes.some((node) => node.data.type === 'ai-3d' && node.data.model3d)) {
+      const owner = clipboard.projectId && getNativeProjectOwner(clipboard.projectId);
+      const target = get().currentProjectId;
+      if (!owner || !target || owner !== getNativeProjectOwner(target)) {
+        get().showToast('三维模型仅可在同一作品内复制，请先在目标项目导入模型', 'error');
+        return;
+      }
+    }
     // 画布之间要重映射节点和连线；文件由目标作品的原生根独立判定。
     let staging: ProjectFileStaging | undefined;
     let copiedNodes = clipboard.nodes;
@@ -299,6 +307,9 @@ export const createClipboardSlice: StateCreator<AppState, [], [], ClipboardSlice
         position: { x: node.position.x + offset.x * (idx + 1), y: node.position.y + offset.y * (idx + 1) },
         selected: false,
       };
+      if (newNode.data.type === 'ai-3d') {
+        newNode.data = { ...newNode.data, model3dInstanceId: crypto.randomUUID() };
+      }
       if (newNode.parentId) {
         const copiedParentId = idMap.get(newNode.parentId);
         if (copiedParentId) {

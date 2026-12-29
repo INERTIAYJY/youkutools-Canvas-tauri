@@ -620,6 +620,7 @@ export default function ApiKeySettings({ onClose }: { onClose: () => void }) {
       apiKey: source.apiKey,
       baseUrl: source.baseUrl,
       chatApiProtocol: source.chatApiProtocol,
+      ...(source.mergeSystemMessages === true ? { mergeSystemMessages: true } : {}),
       selectedModels,
       catalogModels: source.catalogModels,
       visibleModelCategories: source.visibleModelCategories,
@@ -891,7 +892,7 @@ export default function ApiKeySettings({ onClose }: { onClose: () => void }) {
                     ? t('{configured}/{count} 组已配置', { configured: groupKeyCount, count: groupConnections.length })
                   : isPendingApiKey
                     ? t('待填写 API Key')
-                    : isWorkflowApi ? t('已配置') : customReadiness ? t('Key 已填写') : t('已连接');
+                    : isWorkflowApi || definition.kind === 'model3d' ? t('已配置') : customReadiness ? t('Key 已填写') : t('已连接');
               return (
                 <Fragment key={item.id}>
                 <div className={`provider-connection-card${isRunningHub ? ' provider-connection-card--runninghub' : ''}`}>
@@ -925,7 +926,7 @@ export default function ApiKeySettings({ onClose }: { onClose: () => void }) {
                       {!isRunningHub && renderProviderBalance(item.id)}
                     </div>
                     {!isRunningHub && <div className="provider-connection-meta">
-                      {isWorkflowApi ? (
+                      {definition.kind === 'model3d' ? <span>{definition.description}</span> : isWorkflowApi ? (
                         <><span>{t('自定义工作流')}</span>{summaryUrl && <span>{summaryUrl}</span>}</>
                       ) : isWebSearchProvider ? (
                         <>

@@ -29,6 +29,7 @@ import { MUSE_VIDEO_CAPABILITY, MUSE_VIDEO_MODEL } from '../../../services/ai/mu
 import { getGrsaiVideoCapability } from '../../../services/ai/grsaiModels';
 import { AUTODL_H3_WORKFLOW } from '../../../services/workflowApi/autodlWorkflowManifest';
 import { resolveConfiguredVideoCapability } from '../../../services/ai/videoModelCapabilityResolver';
+import { resolveVideoParameterOptions } from '../../../services/ai/videoRequestResolver';
 import { getProviderDefinition } from '../../../services/ai/providerCatalogService';
 import {
   resolveVideoDurationSeconds,
@@ -288,19 +289,14 @@ export function resolveEffectiveVideoParameterCapability(
   capability: VideoModelCapability | undefined,
   inputMode: VideoGenerationInputMode,
   operation: VideoGenerationOperation,
+  resolution?: string,
 ): VideoModelCapability | undefined {
   if (!capability) return undefined;
-  const inputOverride = capability.inputModeCapabilities?.[inputMode];
-  const operationOverride = capability.operationCapabilities?.[operation];
-  const automaticDurationOnly = inputOverride?.automaticDurationOnly === true
-    || operationOverride?.automaticDurationOnly === true;
-  const ratioFromFirstFrame = inputMode === 'keyframe' && (inputOverride?.ratioFromFirstFrame ?? operationOverride?.ratioFromFirstFrame);
+  const { resolutions, ratios, defaultRatio, automaticDurationOnly } = resolveVideoParameterOptions(
+    capability, inputMode, operation, resolution,
+  );
   return {
-    ...capability,
-    ratios: ratioFromFirstFrame ? undefined : inputOverride?.ratios ?? operationOverride?.ratios ?? capability.ratios,
-    defaultRatio: ratioFromFirstFrame ? undefined : inputOverride?.defaultRatio
-      ?? operationOverride?.defaultRatio
-      ?? capability.defaultRatio,
+    ...capability, resolutions, ratios, defaultRatio,
     ...(automaticDurationOnly ? { defaultDuration: undefined } : {}),
   };
 }
@@ -550,6 +546,7 @@ export default function VideoParamSelector({
     baseParameterCapability,
     selectedInputMode,
     selectedOperation,
+    seedanceResolution,
   );
   const inputModeCapability = baseParameterCapability?.inputModeCapabilities?.[selectedInputMode];
   const operationCapability = baseParameterCapability?.operationCapabilities?.[selectedOperation];
@@ -569,11 +566,12 @@ export default function VideoParamSelector({
   const isNativeSeedance = capabilityProvider === 'volcengine' || capabilityProvider === 'dreamina'
     || capabilityProvider === 'seedling'
     || Boolean(apimartCapability || grsaiCapability || workflowApiCapability);
-  const generalControlSupport = resolveGeneralVideoControlSupport(generalCapability);
+  const generalControlSupport = resolveGeneralVideoControlSupport(generalCapability ? parameterCapability : undefined);
   const hasParameterOverrides = [
     ...Object.values(generalCapability?.inputModeCapabilities ?? {}),
     ...Object.values(generalCapability?.operationCapabilities ?? {}),
-  ].some((capability) => capability?.ratios?.length || capability?.defaultRatio || capability?.automaticDurationOnly);
+  ].some((capability) => capability?.resolutions?.length || capability?.ratiosByResolution
+    || capability?.ratios?.length || capability?.defaultRatio || capability?.automaticDurationOnly);
   const needsParameterSettings = Boolean(settingsModel)
     && !Object.values(generalControlSupport).some(Boolean) && !hasParameterOverrides;
   // 本地工作流（ComfyUI / RunningHub）才按像素分辨率 + 帧率走；

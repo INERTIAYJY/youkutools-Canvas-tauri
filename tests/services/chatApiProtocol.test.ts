@@ -4,6 +4,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildChatApiRequest,
+  getChatBudgetOptions,
   getMagpieChatBudgetOptions,
   parseChatApiResponse,
   resolveChatApiProtocol,
@@ -22,6 +23,55 @@ describe('chat API protocol adapter', () => {
   const baseRequest = { apiKey: 'fixture', baseUrl: 'https://magpie.example/v1', model: 'upstream/model',
     messages: [{ role: 'user' as const, content: 'hello' }], stream: false };
   const budget = { contextWindow: 32_000, outputBudget: 1_024, source: 'declared' as const };
+
+  it('只按手填窗口压低 Anthropic 的输出上限，不向其它连接增加参数', () => {
+    const select = (outputBudget: number) => getChatBudgetOptions('anthropic-compatible', { ...budget, outputBudget });
+    expect(select(1_572)).toEqual({ maxOutputTokens: 1_572 });
+    expect(select(8_192)).toEqual({ maxOutputTokens: 4_096 });
+    expect(() => select(0)).toThrow('请增大上下文窗口');
+    for (const source of ['catalog', 'default'] as const) {
+      expect(getChatBudgetOptions('anthropic-compatible', { ...budget, source })).toEqual({});
+    }
+    expect(getChatBudgetOptions('anthropic-compatible', undefined)).toEqual({});
+    for (const protocol of ['gemini-native', 'openai-compatible', 'openai-responses'] as const) {
+      expect(getChatBudgetOptions(protocol, budget)).toEqual({});
+    }
+  });
+
+  it('保留 Magpie 目录上限及输入预算', () => {
+    for (const outputDeclared of [true, false]) {
+      const large = { ...budget, outputBudget: 8_192 };
+      expect(getChatBudgetOptions('anthropic-compatible', large, { outputDeclared }))
+        .toEqual(getMagpieChatBudgetOptions('anthropic-compatible', large, outputDeclared));
+    }
+  });
+
+  it('合并系统提示词时将单条移到首位，不凭空添加，其他角色与图片保持原样', () => {
+    const user = { role: 'user' as const, content: [{ type: 'image_url', image_url: { url: 'https://example.test/a.jpg' } }] };
+    const system = { role: 'system' as const, content: '  原文\n' };
+    const build = (messages: Array<typeof user | typeof system>, mergeSystemMessages = true) =>
+      JSON.parse(String(buildChatApiRequest({ ...baseRequest, messages, mergeSystemMessages }).init.body)).messages;
+    expect(build([user])).toEqual([user]);
+    expect(build([user, system], false)).toEqual([user, system]);
+    expect(build([user, system])).toEqual([system, user]);
+    expect(build([system, user, system])[0].content).toBe(system.content + '\n\n' + system.content);
+  });
+
+  it.each(['openai-responses', 'anthropic-compatible', 'gemini-native'] as const)(
+    '合并系统提示词保留 %s 原生格式', (protocol) => {
+      const { init } = buildChatApiRequest({ ...baseRequest, protocol, mergeSystemMessages: true, messages: [
+        { role: 'system', content: '规则' }, { role: 'user', content: '正文' },
+        { role: 'system', content: [{ type: 'text', text: '备注' }] },
+      ] });
+      const body = JSON.parse(String(init.body));
+      const text = '规则\n\n备注';
+      if (protocol === 'openai-responses') {
+        expect(body.input).toHaveLength(2);
+        expect(body.input[0]).toEqual({ role: 'system', content: [{ type: 'input_text', text }] });
+      } else if (protocol === 'gemini-native') expect(body.systemInstruction.parts).toEqual([{ text }]);
+      else expect(body.system).toBe(text);
+    },
+  );
 
   it.each([
     ['openai-compatible', '/chat/completions', 'max_completion_tokens'],

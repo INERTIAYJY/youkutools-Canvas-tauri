@@ -8,7 +8,7 @@ import { resolvePromptWithMediaRefs } from '../../src/services/ai/promptResolver
 import * as imageUtils from '../../src/services/ai/imageUtils';
 import * as promptResolver from '../../src/services/ai/promptResolver';
 import type { MediaReference, ModelExecutionProfile } from '../../src/types/aiTypes';
-import type { WorkflowDefinition } from '../../src/types';
+import type { ProviderModelSelection, WorkflowDefinition } from '../../src/types';
 import { getPendingTasksForProject } from '../../src/services/pollManager';
 import type { InstalledPlugin } from '../../src/types/plugin';
 import { revokePluginProtocolPresets } from '../../src/services/plugins/pluginProtocolPresetService';
@@ -31,6 +31,35 @@ beforeEach(() => {
   vi.unstubAllGlobals();
   useAppStore.setState(useAppStore.getInitialState(), true);
   protocolNative.desktop = false; protocolNative.invoke.mockReset(); revokePluginProtocolPresets();
+});
+
+describe('文本节点的 Anthropic 兼容输出预算', () => {
+  it.each([
+    ['general', 'general/bound', 'claude-qa', 2_048, 1_024],
+    ['apimart', 'apimart/claude-qa', 'apimart/claude-qa', 12_576, 1_572],
+    ['apimart', 'apimart/claude-qa', 'CLAUDE_QA', 8_192, 1_024],
+    ['apimart', 'apimart/claude-qa', 'another', 2_048, 4_096],
+    ['apimart', 'apimart/claude-qa', 'claude-qa', undefined, 4_096],
+  ] as const)('%s 按当前型号 %s 对应的选择 %s 和窗口 %s 设置上限', async (provider, model, id, contextWindow, limit) => {
+    const key = provider === 'general' ? 'custom-text' : provider;
+    useAppStore.setState(({ config }) => ({ config: {
+      ...config,
+      providers: { [key]: {
+        name: '测试', apiKey: 'fixture', baseUrl: 'https://gateway.example/v1',
+        catalogId: provider === 'general' ? 'custom-openai' : 'apimart', chatApiProtocol: 'anthropic-compatible',
+        selectedModels: [
+          { id, name: '同名', category: 'text', provider: key, contextWindow },
+          ...(id === 'another' ? [{ id: 'claude-qa', name: '同名', category: 'text' as const, provider: key }] : []),
+        ],
+      } },
+      generalModels: [{ id: 'bound', name: '同名', category: 'text', modelId: 'claude-qa',
+        providerConfigId: 'custom-text', contextWindow: provider === 'general' ? contextWindow : 64_000 }],
+    } }));
+    const fetch = vi.fn().mockResolvedValue(jsonResponse({ content: [{ type: 'text', text: '完成' }] }));
+    vi.stubGlobal('fetch', fetch);
+    await expect(generateText({ provider, model, prompt: '测试' })).resolves.toBe('完成');
+    expect(JSON.parse(String(fetch.mock.calls[0][1].body))).toMatchObject({ model: 'claude-qa', max_tokens: limit });
+  });
 });
 
 it('rejects a saved direct text submission from a retired built-in connection before fetching', async () => {
@@ -145,6 +174,146 @@ it('sends all five reference images through the native Responses text-node path'
   expect(fetchMock.mock.calls[0][0]).toBe('https://gateway.example/v1/responses');
   expect(JSON.parse(fetchMock.mock.calls[0][1].body).input[0].content.slice(1))
     .toEqual(images.map((url) => ({ type: 'input_image', image_url: url, detail: 'auto' })));
+});
+
+describe('已有文本型号的勾选状态', () => {
+  function setup(provider: 'general' | 'apimart', state: 'unchecked' | 'empty' | 'changed' | 'hidden' | 'legacy' | 'auto') {
+    const connection = provider === 'general' ? 'custom-text' : provider;
+    const id = 'qa-text';
+    const selected = {
+      id: state === 'unchecked' ? 'qa-other' : id, name: '同名', provider: connection,
+      category: state === 'changed' || state === 'auto' ? 'image' as const : 'text' as const,
+      categoryManual: state === 'changed',
+    };
+    useAppStore.setState(({ config }) => ({ config: {
+      ...config,
+      providers: { [connection]: {
+        name: '测试', apiKey: 'fixture', baseUrl: 'https://gateway.example/v1',
+        catalogId: provider === 'general' ? 'custom-openai' : 'apimart',
+        selectedModels: state === 'legacy' ? undefined : state === 'empty' ? [] : [selected],
+        visibleModelCategories: state === 'hidden' ? ['image'] : undefined,
+      } },
+      generalModels: [{ id: 'bound', name: '同名', category: state === 'changed' ? 'image' : 'text',
+        modelId: id, providerConfigId: 'custom-text' }],
+    } }));
+    const fetch = vi.fn().mockResolvedValue(jsonResponse({ choices: [{ message: { content: '完成' } }] }));
+    vi.stubGlobal('fetch', fetch);
+    const model = provider === 'general' ? 'general/bound' : 'apimart/qa-text';
+    return { fetch, params: { provider, model, prompt: '正文' } };
+  }
+
+  describe.each(['apimart', 'general'] as const)('%s', (provider) => {
+    it.each(['unchecked', 'empty', 'changed'] as const)('在解析素材和请求前拒绝 %s，不切换到同名型号', async (state) => {
+      const { fetch, params } = setup(provider, state);
+      const resolve = vi.spyOn(promptResolver, 'resolvePromptToChatContent');
+      try {
+        await expect(generateText(params)).rejects.toThrow('文本模型配置已变化，请重新选择');
+        await expect(generateTextResult({ ...params, nodeId: 'old-node' })).rejects.toThrow('文本模型配置已变化，请重新选择');
+        expect(resolve).not.toHaveBeenCalled();
+        expect(fetch).not.toHaveBeenCalled();
+      } finally {
+        resolve.mockRestore();
+      }
+    });
+
+    it.each(['hidden', 'legacy'] as const)('仅隐藏分类或未提供勾选清单时按原型号提交 %s', async (state) => {
+      const { fetch, params } = setup(provider, state);
+      await expect(generateText(params)).resolves.toBe('完成');
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(String(fetch.mock.calls[0][1].body))).toMatchObject({ model: 'qa-text' });
+    });
+  });
+
+  it.each([
+    ['qa-ml-3.2', 'qa-ml-32'],
+    ['qa/team', 'qa-team'],
+    ['qa-name', 'QA-Name'],
+  ])('目录分别列出 %s 与 %s 时，旧节点不能借用相近型号的勾选和识图开关', async (raw, near) => {
+    const { params, fetch } = setup('apimart', 'hidden');
+    fetch.mockImplementation(async () => jsonResponse({ choices: [{ message: { content: '完成' } }] }));
+    const item = (id: string, image: boolean): ProviderModelSelection => ({
+      id, name: id, provider: 'apimart', category: 'text', inputModalities: image ? ['text', 'image'] : ['text'],
+    });
+    const original = item(raw, false);
+    const selected = item('apimart/' + near, true);
+    const update = (catalogModels?: ProviderModelSelection[], selectedModels = [selected]) => {
+      useAppStore.setState(({ config }) => ({ config: { ...config, providers: {
+        apimart: { ...config.providers.apimart, catalogModels, selectedModels },
+      } } }));
+    };
+    const current = { ...params, model: 'apimart/' + raw };
+    const imageUrls = ['data:image/png;base64,AQID'];
+    const catalog = [item('apimart/' + raw, false), item(near, true)];
+    update(catalog);
+    const resolve = vi.spyOn(promptResolver, 'resolvePromptToChatContent');
+    try {
+      await expect(generateText(current)).rejects.toThrow('请重新选择');
+      await expect(generateTextResult({ ...current, imageUrls })).rejects.toThrow('请重新选择');
+      expect(fetch).not.toHaveBeenCalled();
+      expect(resolve).not.toHaveBeenCalled();
+    } finally {
+      resolve.mockRestore();
+    }
+    update(catalog, [selected, original]);
+    await expect(generateText({ ...current, imageUrls })).rejects.toThrow('未启用图片输入');
+    await expect(generateText(current)).resolves.toBe('完成');
+    await expect(generateText({ ...params, model: 'apimart/' + near })).resolves.toBe('完成');
+    for (const legacy of [undefined, [original], [selected]]) {
+      update(legacy);
+      await expect(generateText(current)).resolves.toBe('完成');
+    }
+    expect(fetch.mock.calls.map(([, init]) => JSON.parse(String(init.body)).model)).toEqual([raw, near, raw, raw, raw]);
+  });
+
+  it('内置型号保留自动分类的兼容性', async () => {
+    const { fetch, params } = setup('apimart', 'auto');
+    await expect(generateText(params)).resolves.toBe('完成');
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('文本模型显式关闭图片输入', () => {
+  it.each([
+    ['general', 'deepseek-flash', 'deepseek-flash'],
+    ['apimart', 'deepseek-flash', 'deepseek-flash'],
+    ['muse', 'muse-chat', 'muse-chat'],
+    ['muse', 'muse-chat', 'muse/muse-chat'],
+    ['apimart', 'deepseek-flash', 'apimart/deepseek-flash'],
+    ['apimart', 'gemini-3.8-flash', 'GEMINI-3.8-FLASH'],
+    ['apimart', 'gemini-3.8-flash', 'gemini_3.8_flash'],
+  ] as const)('%s 的 %s 按已选 ID %s 拦截直接附图和提示词引用', async (provider, id, selectedId) => {
+    const connectionId = provider === 'general' ? 'vision-connection' : provider;
+    const model = provider === 'general' ? 'general/saved' : `${provider}/${id}`;
+    const imageUrl = 'data:image/png;base64,AQID';
+    useAppStore.setState((state) => ({
+      nodes: [{ id: 'picture', type: 'ai-image', position: { x: 0, y: 0 },
+        data: { type: 'ai-image', label: '参考图', imageUrl } }],
+      config: { ...state.config,
+        providers: { [connectionId]: { name: '测试', apiKey: 'fixture', baseUrl: 'https://gateway.example/v1',
+          catalogId: provider === 'general' ? 'volcengine' : provider,
+          selectedModels: [{ id: selectedId, name: id, category: 'text', provider: connectionId, inputModalities: ['text'] }] } },
+        generalModels: [{ id: 'saved', name: id, modelId: id, category: 'text',
+          providerConfigId: connectionId, inputModalities: ['text'] }],
+      },
+    }));
+    const upload = vi.spyOn(imageUtils, 'resolveContentImageUrls');
+    const encode = vi.spyOn(imageUtils, 'resolveChatContentImageDataUrls');
+    const muse = vi.spyOn(await import('../../src/services/ai/museTextService'), 'streamMuseText').mockResolvedValue('错误发送');
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    try {
+      await expect(generateText({ provider, model, prompt: '分析图片', imageUrls: [imageUrl] })).rejects.toThrow('未启用图片输入');
+      await expect(generateText({ provider, model, prompt: '分析 @{picture:参考图}' })).rejects.toThrow('未启用图片输入');
+      expect(upload).not.toHaveBeenCalled();
+      expect(encode).not.toHaveBeenCalled();
+      expect(muse).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      upload.mockRestore();
+      encode.mockRestore();
+      muse.mockRestore();
+    }
+  });
 });
 
 describe('director previs video input through text generation', () => {
@@ -381,6 +550,35 @@ describe('local ComfyUI text execution', () => {
 });
 
 describe('custom text model protocol', () => {
+  it('合并系统提示词只影响启用的连接，包括自定义模板里的消息', async () => {
+    const makeModel = (id: string) => ({
+      id, name: id, category: 'text' as const, providerConfigId: id, modelId: 'same-model',
+      executionProfile: { preset: 'custom', protocol: {
+        version: 1, mode: 'sync', resultTextPath: 'answer',
+        submit: { method: 'POST', path: '/chat', body: { messages: [
+          { role: 'system', content: '规则' }, { role: 'user', content: '{{prompt}}' },
+          { role: 'system', content: '备注' },
+        ] } },
+      } } as ModelExecutionProfile,
+    });
+    const connection = { name: 'local', apiKey: 'fixture', catalogId: 'custom-openai', baseUrl: 'https://gateway.example' };
+    useAppStore.setState((state) => ({ config: {
+      ...state.config, providers: { first: { ...connection, mergeSystemMessages: true }, second: connection },
+      generalModels: [makeModel('first'), makeModel('second')],
+    } }));
+    const fetch = vi.fn().mockImplementation(async () => jsonResponse({ answer: 'ok' }));
+    vi.stubGlobal('fetch', fetch);
+    for (const id of ['first', 'second']) {
+      await expect(generateText({ provider: 'general', model: 'general/' + id, prompt: '正文' })).resolves.toBe('ok');
+    }
+    const user = { role: 'user', content: '正文' };
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(fetch.mock.calls[0][1].body).messages).toEqual([{ role: 'system', content: '规则\n\n备注' }, user]);
+    expect(JSON.parse(fetch.mock.calls[1][1].body).messages).toEqual([
+      { role: 'system', content: '规则' }, user, { role: 'system', content: '备注' },
+    ]);
+  });
+
   it('keeps an explicit custom connection named comfyui on its HTTP text protocol when no workflow is selected', async () => {
     useAppStore.setState((state) => ({ config: { ...state.config, providers: { comfyui: {
       name: '同名自定义连接', catalogId: 'custom-openai', apiKey: 'custom-fixture-key', baseUrl: 'https://custom-text.test/v1',

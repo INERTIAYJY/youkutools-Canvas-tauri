@@ -6,8 +6,10 @@
  *
  * 时间轴支持多片段（多选打开、分割），导出走关键帧对齐的无损直通。
  */
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTooltipAutoPlacement } from '../../hooks/useTooltipAutoPlacement';
+import { addNativeEditCommandListener, resolveUndoRedoShortcut } from '../../utils/editHistoryShortcut';
+import { isEditableTarget } from '../../utils/textSelection';
 import { FailureReport, VideoEditorExportControls } from './VideoEditorExportControls';
 import {
   assertWindowProjectCurrent, deliverExportedFrame, deliverExportedVideo, describeFailure, encodeLosslessSegments,
@@ -15,12 +17,9 @@ import {
 } from './videoEditorExport';
 import {
   loadConfigWithoutSecrets as loadConfig,
-  loadProjectData,
-  loadProjectsList,
   listExternalFolderFiles,
   listGlobalFiles,
   listProjectFiles,
-  registerProjectFolders,
   registerNativeProjectFolders,
   bindNativeVideoEditorContext,
   setBaseDataDir,
@@ -30,15 +29,9 @@ import {
   type AssetFileEntry,
 } from '../../services/fileService';
 import { applyAppearanceTheme } from '../../services/appearance/appearanceRuntime';
-import { readNativeProjectView } from '../../services/nativeProjectNavigation';
-import { resolveProjectModel } from '../../services/projectModelRouter';
-import { restoreProjectRecord } from '../../services/storageService';
+import { createWindowProjectCloser, loadWindowProject, persistWindowProject } from '../../services/videoEditorProjectBridge';
 import { getAppearanceForConfig } from '../../services/appearance/appearanceMigration';
-import {
-  buildVideoEditorProjectId,
-  getVideoEditorProject,
-  saveVideoEditorProject,
-} from '../../services/indexedDbService';
+import { buildVideoEditorProjectId } from '../../services/indexedDbService';
 import {
   createVideoInput,
   exportComposite,
@@ -115,32 +108,6 @@ function closeRenderSourceBitmaps(sources: Iterable<ClipRenderSource>): void {
   }
 }
 
-function collectProjectImages(nodes: unknown): VideoEditorProjectImageSource[] {
-  if (!Array.isArray(nodes)) return [];
-  const images: VideoEditorProjectImageSource[] = [];
-  for (const candidate of nodes) {
-    if (!candidate || typeof candidate !== 'object') continue;
-    const node = candidate as Record<string, unknown>;
-    const data = node.data;
-    if (!data || typeof data !== 'object') continue;
-    const nodeData = data as Record<string, unknown>;
-    if (nodeData.type !== 'ai-image') continue;
-    const sourceUrl = [nodeData.imageUrl, nodeData.thumbnailUrl, nodeData.output]
-      .find((value): value is string => typeof value === 'string' && value.trim().length > 0);
-    if (!sourceUrl) continue;
-    images.push({
-      nodeId: typeof node.id === 'string' ? node.id : `image-${images.length + 1}`,
-      label: typeof nodeData.label === 'string' && nodeData.label.trim()
-        ? nodeData.label.trim()
-        : `图片 ${images.length + 1}`,
-      sourceUrl,
-      filePath: typeof nodeData.filePath === 'string' ? nodeData.filePath : undefined,
-      assetId: typeof nodeData.assetId === 'string' ? nodeData.assetId : undefined,
-    });
-  }
-  return images;
-}
-
 function appendToEditorOverlayTrack(
   tracks: VideoEditorTrack[],
   clip: VideoEditorClip,
@@ -174,10 +141,6 @@ interface SessionParams {
   binding?: VideoEditorWindowBinding;
 }
 
-function persistWindowProject(record: VideoEditorProjectRecord): Promise<void> {
-  const binding = readVideoEditorWindowBinding();
-  return saveVideoEditorProject(record, binding?.expectedContext, binding?.expectedContext.modelGeneration === 1 ? binding.sessionId : undefined);
-}
 function readSessionParams(): SessionParams | null {
   const params = new URLSearchParams(window.location.search);
   const instanceId = params.get('instanceId')?.trim();
@@ -208,7 +171,7 @@ export default function VideoEditorWindow() {
   );
   const [record, setRecord] = useState<VideoEditorProjectRecord | null>(null);
   const liveRecordRef = useRef(record);
-  useLayoutEffect(() => { liveRecordRef.current = record; }, [record]);
+  const destroying = useRef(false);
   const [projectImages, setProjectImages] = useState<VideoEditorProjectImageSource[]>([]);
   const [libraryAssets, setLibraryAssets] = useState<AssetFileEntry[]>([]);
   const [addingMedia, setAddingMedia] = useState(false);
@@ -246,32 +209,26 @@ export default function VideoEditorWindow() {
   const allTimelineClips = useMemo(() => tracks.flatMap((track) => track.clips), [tracks]);
 
   const persistTracks = useCallback((nextTracks: VideoEditorTrack[]) => {
-    setRecord((previous) => {
-      if (!previous) return previous;
-      const next = { ...previous, tracks: nextTracks, updatedAt: Date.now() };
-      void persistWindowProject(next).catch((reason) => {
-        console.error('[videoEditor] 工程保存失败:', reason);
-        setNotice('剪辑工程保存失败，修改仅保留在当前窗口，请检查项目状态后重试。');
-      });
-      return next;
+    const previous = liveRecordRef.current;
+    if (!previous || destroying.current) return;
+    // 在编辑事件中同步入队，不能等 React 调度状态更新后再登记保存。
+    const next = { ...previous, tracks: nextTracks, updatedAt: Date.now() };
+    liveRecordRef.current = next;
+    setRecord(next);
+    void persistWindowProject(next).catch((reason) => {
+      console.error('[videoEditor] 工程保存失败:', reason);
+      if (liveRecordRef.current === next) setNotice('剪辑工程保存失败，修改仅保留在当前窗口，请检查项目状态后重试。');
     });
   }, []);
 
   const updateTracks = useCallback((
     mutate: (tracks: VideoEditorTrack[]) => VideoEditorTrack[],
   ) => {
-    setRecord((previous) => {
-      if (!previous) return previous;
-      const nextTracks = mutate(previous.tracks);
-      if (nextTracks === previous.tracks) return previous;
-      const next = { ...previous, tracks: nextTracks, updatedAt: Date.now() };
-      void persistWindowProject(next).catch((reason) => {
-        console.error('[videoEditor] 工程保存失败:', reason);
-        setNotice('剪辑工程保存失败，修改仅保留在当前窗口，请检查项目状态后重试。');
-      });
-      return next;
-    });
-  }, []);
+    const previous = liveRecordRef.current;
+    if (!previous || destroying.current) return;
+    const nextTracks = mutate(previous.tracks);
+    if (nextTracks !== previous.tracks) persistTracks(nextTracks);
+  }, [persistTracks]);
 
   // 节点上没带 videoDuration 的片段出点初始为 0，探测到真实时长后回填。
   // 叠加轨必须保持自由时间位置，不能借用主轨的顺排更新函数。
@@ -346,6 +303,7 @@ export default function VideoEditorWindow() {
     if (!session) return;
 
     let active = true;
+    let stopClosing: (() => void) | undefined;
     void (async () => {
       try {
         const config = (await loadConfig()) as AppConfig | null;
@@ -354,40 +312,24 @@ export default function VideoEditorWindow() {
         setLocale(config?.language);
         setBaseDataDir(config?.baseDataDir);
         await syncAuthorizedDirectories(config ?? {});
-        // 独立窗口有自己的模块实例：不注册项目文件夹名，
-        // resolveProjectFolder 会退化成用 projectId 当目录名，导出就会落错目录
-        const projects = await loadProjectsList();
-        registerProjectFolders(projects as { id: string; dataFolder?: string }[]);
         if (!active) return;
 
         const expected = session.binding?.expectedContext;
-        let nativeData: Awaited<ReturnType<typeof loadProjectData>> | undefined;
-        if (expected?.modelGeneration === 1) {
-          const source = await resolveProjectModel(session.projectId);
-          if (!active) return;
-          if (source.dataModel !== 'native' || source.aggregate.project.id !== expected.projectId) throw new Error('剪辑原画布身份已变化');
-          bindNativeVideoEditorContext({ projectId: expected.projectId, canvasId: expected.canvasId, sessionId: session.binding!.sessionId });
-          registerNativeProjectFolders([{ id: expected.projectId, projectId: expected.projectId },
-            { id: expected.canvasId, projectId: expected.projectId }]);
-          await assertWindowProjectCurrent(session.projectId);
-          const selected = await readNativeProjectView(expected.projectId, expected.canvasId);
-          const canvas = selected?.selection.canvas, episode = selected?.selection.episode;
-          if (!selected || !canvas || canvas.id !== expected.canvasId || canvas.epoch !== expected.canvasEpoch
-            || canvas.episodeId !== expected.episodeId || selected.selection.project.epoch !== expected.projectEpoch) throw new Error('剪辑原画布代际已变化');
-          nativeData = await restoreProjectRecord({ id: canvas.id, name: episode?.name ?? selected.selection.project.name,
-            createdAt: episode?.createdAt ?? selected.selection.project.createdAt, updatedAt: episode?.updatedAt ?? selected.selection.project.updatedAt,
-            ...(episode ? { parentId: selected.selection.project.id } : {}), nodes: canvas.nodes, edges: canvas.edges, groups: canvas.groups });
-          await assertWindowProjectCurrent(session.projectId);
-        }
+        if (expected?.modelGeneration !== 1) throw new Error('剪辑工程缺少有效的画布上下文');
+        const { record: loaded, images } = await loadWindowProject(session.projectId);
+        if (!active) return;
+        bindNativeVideoEditorContext({ projectId: expected.projectId, canvasId: expected.canvasId, sessionId: session.binding!.sessionId });
+        registerNativeProjectFolders([{ id: expected.projectId, projectId: expected.projectId },
+          { id: expected.canvasId, projectId: expected.projectId }]);
+        await assertWindowProjectCurrent(session.projectId);
 
-        const [projectData, projectFiles, globalFiles, folderFiles] = await Promise.all([
-          nativeData === undefined ? loadProjectData(session.projectId) : Promise.resolve(nativeData),
+        const [projectFiles, globalFiles, folderFiles] = await Promise.all([
           listProjectFiles(session.projectId),
           listGlobalFiles(),
           listExternalFolderFiles(config?.assetFolders ?? []),
         ]);
         if (!active) return;
-        setProjectImages(collectProjectImages(projectData?.nodes));
+        setProjectImages(images);
         const seenAssetPaths = new Set<string>();
         setLibraryAssets([...projectFiles, ...globalFiles, ...folderFiles].filter((asset) => {
           if (asset.category !== 'image' && asset.category !== 'video') return false;
@@ -396,13 +338,27 @@ export default function VideoEditorWindow() {
           return true;
         }));
 
-        // 工程由主窗口在开窗前写入共享库，这里只按 ID 取回
-        const projectRecordId = buildVideoEditorProjectId(session.projectId, session.nodeId);
-        const loaded = await getVideoEditorProject(projectRecordId, session.binding?.expectedContext,
-          session.binding?.expectedContext.modelGeneration === 1 ? session.binding.sessionId : undefined);
-        if (!loaded) throw new Error('未找到该节点的剪辑工程');
+        await assertWindowProjectCurrent(session.projectId);
         if (!active) return;
 
+        const { getCurrentWindow } = await import('@tauri-apps/api/window');
+        if (!active) return;
+        const editor = getCurrentWindow();
+        const close = createWindowProjectCloser(async () => {
+          if (!active) return;
+          destroying.current = true;
+          try { await editor.destroy(); }
+          catch (reason) { destroying.current = false; throw reason; }
+        });
+        const stop = await editor.onCloseRequested((event) => {
+          event.preventDefault();
+          void close().catch((reason) => {
+            if (active) setNotice(reason instanceof Error ? reason.message : '关闭剪辑窗口失败，请重试。');
+          });
+        });
+        if (!active) { stop(); return; }
+        stopClosing = stop;
+        liveRecordRef.current = loaded;
         setRecord(loaded);
         setPhase('ready');
         void postVideoEditorReady(session.instanceId).catch(() => {});
@@ -414,7 +370,7 @@ export default function VideoEditorWindow() {
       }
     })();
 
-    return () => { active = false; };
+    return () => { active = false; stopClosing?.(); };
   }, [session]);
 
   // ── 撤销重做：改动前落一个轨道快照 ──
@@ -801,19 +757,17 @@ export default function VideoEditorWindow() {
     if (phase !== 'ready') return;
     const onKey = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
+      const editCommand = resolveUndoRedoShortcut(event);
+      if (editCommand) {
+        if (isEditableTarget(target) || target?.closest('select')) return;
+        event.preventDefault();
+        if (editCommand === 'redo') handleRedo();
+        else handleUndo();
+        return;
+      }
       if (target?.closest('input, textarea, select, button, [contenteditable="true"]')) return;
       const modifier = event.metaKey || event.ctrlKey;
 
-      if (modifier && (event.key === 'z' || event.key === 'Z')) {
-        event.preventDefault();
-        if (event.shiftKey) handleRedo(); else handleUndo();
-        return;
-      }
-      if (modifier && (event.key === 'y' || event.key === 'Y')) {
-        event.preventDefault();
-        handleRedo();
-        return;
-      }
       if (modifier && (event.key === 'd' || event.key === 'D')) {
         event.preventDefault();
         if (selectedClipIds[0]) handleDuplicateClip(selectedClipIds[0]);
@@ -849,7 +803,17 @@ export default function VideoEditorWindow() {
       }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    const removeNativeEdit = addNativeEditCommandListener((command) => {
+      const active = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+      if (isEditableTarget(active) || active?.closest?.('select')) return false;
+      if (command === 'redo') handleRedo();
+      else handleUndo();
+      return true;
+    });
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      removeNativeEdit();
+    };
   }, [
     handleDeleteSelected, handleDuplicateClip, handleRedo, handleSplit,
     handleUndo, phase, selectedClipIds, timelineDuration,

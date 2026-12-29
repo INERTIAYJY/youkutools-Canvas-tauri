@@ -5,7 +5,8 @@ import { createMediaDataUrlBudget } from '../../fs/mediaDataUrlRead';
 import { captureLegacyCanvasContext } from '../../projectExecutionContext';
 import { assertNativeBuiltinVideoPrepared, assertNativeVideoSubmissionInput, isNativeVideoSubmissionGuard, prepareNativeBuiltinVideoTask, retainNativeVideoSubmissionFailure, type NativeMediaSubmissionPreparation } from '../nativeMedia/nativeVideoSubmission';
 import { recordNativeMediaSubmission, type NativeMediaTaskRecord } from '../../indexedDb/nativeMediaTaskRepository';
-import { captureVideoTaskGeneration, cleanupNodePolling, pauseMediaTask, registerNodePolling, removeFailedMediaTask, savePendingTask, updatePendingTask } from '../../pollManager';
+import { advanceMediaReceipt } from '../legacyMediaSubmission';
+import { captureVideoTaskGeneration, cleanupNodePolling, pauseMediaTask, registerNodePolling, removeFailedMediaTask, savePendingTask } from '../../pollManager';
 import { PollTaskFailedError } from '../../pollTask';
 import { getHttpResponseError } from '../httpUtils';
 import type { MediaReferenceKind, MediaTaskReceipt, VideoGenerationReferenceInput, VideoModelCapability } from '../../../types/aiTypes';
@@ -37,6 +38,9 @@ function splitVideoReferences(input: VideoGenerationReferenceInput, capability: 
   const videoUrls = getMediaReferenceUrls(references, 'video');
   const audioUrls = getMediaReferenceUrls(references, 'audio');
   const ordinary = { imageUrls, videoUrls: videoUrls.length ? videoUrls : input.videoUrls, audioUrls: audioUrls.length ? audioUrls : input.audioUrls };
+  if (frames.length && capability.allowFrameAndReferenceMix === false && ordinary.videoUrls.length) {
+    throw new Error(`GRSAI ${model} 的首尾帧与参考视频互斥`);
+  }
   if (frames.length && (ordinary.imageUrls.length || ordinary.audioUrls.length)) {
     throw new Error(`GRSAI ${model} 的首尾帧与普通参考图、参考音频互斥`);
   }
@@ -138,7 +142,8 @@ export const grsaiMediaProviderAdapter: MediaProviderAdapter = {
       }
       const mediaVariables = references ? await prepareVideoReferences(input, references, capability, model, signal)
         : await prepareH3References(input, signal);
-      const variables = { model, prompt: input.prompt, ...output, ...mediaVariables };
+      const variables = { model, prompt: input.prompt, ...output, ...mediaVariables,
+        ...(capability.supportsAudio && params.generateAudio !== undefined ? { generateAudio: params.generateAudio } : {}) };
       if (nativeContext?.modelGeneration === 1 || isNativeVideoSubmissionGuard(beforeSubmit)) {
         await beforeSubmit?.();
         if (nativeContext?.modelGeneration !== 1) throw new Error('原生视频画布已切换，未提交请求');
@@ -174,16 +179,16 @@ export const grsaiMediaProviderAdapter: MediaProviderAdapter = {
       if (nativeTask) {
         if (!isSafeNativeProtocolTaskId(submitted.taskId, [provider.apiKey])) throw new Error('原视频任务身份包含不安全字段，原提交已保留供核对');
         nativeRemoteId = submitted.taskId;
-        await recordNativeMediaSubmission(nativeTask.operationId, nativeTask.lease, { taskId: nativeRemoteId });
+        await recordNativeMediaSubmission(nativeTask, nativeTask.lease, { taskId: nativeRemoteId });
         return await continueNativeMediaTask(nativeTask, signal);
       }
-      if (params.nodeId) receipt = updatePendingTask(params.nodeId, { taskId: submitted.taskId,
-        protocolPoll: submitted.poll, submitted: true }, receipt?.taskId, receipt?.attemptId) ?? receipt;
+      if (receipt) receipt = advanceMediaReceipt(receipt, { taskId: submitted.taskId,
+        protocolPoll: submitted.poll, submitted: true });
       const result = await pollResolvedModelProtocol(submitted.poll, provider.apiKey, signal, baseUrl,
         (payload) => assertGrsaiVideoQueryIdentity(payload, submitted.taskId!));
       const url = result.urls?.[0];
       if (!url) throw new Error(`${modelLabel} 完成但没有返回视频`);
-      if (receipt) receipt = updatePendingTask(receipt.nodeId, { mediaRecoveryState: 'delivery_pending' }, receipt.taskId, receipt.attemptId) ?? receipt;
+      if (receipt) receipt = advanceMediaReceipt(receipt, { mediaRecoveryState: 'delivery_pending' });
       return { url, ...(receipt ? { taskReceipt: receipt } : {}) };
     } catch (error) {
       if (error instanceof Error && ['NativeMediaTaskPending', 'NativeMediaTaskDelivered', 'NativeMediaTaskFailed'].includes(error.name)) throw error;

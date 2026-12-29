@@ -6,6 +6,7 @@ import { useAppVersion } from '../hooks/useAppVersion';
 import { createPortal } from 'react-dom';
 import type { JSX } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
+import { fadeFast } from '../utils/motion';
 import { Icon } from '@iconify/react';
 import { useShallow } from 'zustand/react/shallow';
 import { useAppStore, generateId } from '../store/useAppStore';
@@ -35,6 +36,15 @@ const HelpCenterDialog = lazy(() => import('./HelpCenterDialog'));
 /** 「关于」弹窗里连点 logo 打开样式预览窗口：阈值与连点重置间隔 */
 const STYLE_GUIDE_LOGO_TAPS = 4;
 const STYLE_GUIDE_LOGO_RESET_MS = 1200;
+
+/** 侧栏弹出菜单（节点选择器、头像菜单）向右侧展开；只由 framer 驱动，CSS 不再叠加关键帧。 */
+const SIDEBAR_MENU_HIDDEN = { opacity: 0, transform: 'translate3d(-8px, 0, 0) scale(0.96)' };
+const SIDEBAR_MENU_MOTION = {
+  initial: SIDEBAR_MENU_HIDDEN,
+  animate: { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+  exit: SIDEBAR_MENU_HIDDEN,
+  transition: fadeFast,
+};
 
 /**
  * Sidebar 侧边栏面板 — 左侧节点类型列表、上传入口、项目切换、拖拽添加节点
@@ -86,6 +96,12 @@ const generationItems: {
     icon: <Icon icon={NODE_TYPE_CONFIG['ai-animation'].icon} width="18" height="18" />,
   },
   {
+    type: 'ai-3d',
+    label: '3D 模型',
+    sub: '导入模型 · 取景出图',
+    icon: <Icon icon={NODE_TYPE_CONFIG['ai-3d'].icon} width="18" height="18" />,
+  },
+  {
     type: 'ai-director',
     label: '3D 导演台',
     sub: '运镜预演 · 截图供生视频',
@@ -94,6 +110,12 @@ const generationItems: {
 ];
 
 const resourceItems = [
+  {
+    key: 'web-preview',
+    label: '网页预览',
+    sub: '离线目录 · HTTPS 网站',
+    icon: <Icon icon={NODE_TYPE_CONFIG['web-preview'].icon} width="18" height="18" />,
+  },
   {
     key: 'upload',
     label: '上传文件',
@@ -136,13 +158,14 @@ function NodePicker({
     const isPanorama = type === 'ai-panorama';
     const isAnimation = type === 'ai-animation';
     const isDirector = type === 'ai-director';
-    const nodeData = {
-      ...createUiNodeData(type, t(NODE_TYPE_CONFIG[type]?.label || generationItems.find((m) => m.type === type)?.label || '节点')),
+    const initial = createUiNodeData(type, t(NODE_TYPE_CONFIG[type]?.label || generationItems.find((m) => m.type === type)?.label || '节点'));
+    const nodeData = type === 'web-preview' || type === 'ai-3d' ? initial : {
+      ...initial,
       nodeWidth: isAnimation || isDirector ? 320 : isPanorama ? 300 : 280,
       nodeHeight: isDirector ? 240 : isImage ? 158 : isAnimation ? 358 : isPanorama ? 200 : 160,
       ...(isPanorama ? { previewMode: 'image' as const } : {}),
     };
-    if (!isDirector) Object.assign(nodeData, getPreferredNodeModel(type, useAppStore.getState()));
+    if (!isDirector && type !== 'web-preview' && type !== 'ai-3d') Object.assign(nodeData, getPreferredNodeModel(type, useAppStore.getState()));
     const pos = getCanvasPointerPosition();
     addNode({
       id: `node-${generateId()}`,
@@ -176,10 +199,7 @@ function NodePicker({
           className="node-picker"
           onMouseEnter={onEnter}
           onMouseLeave={onLeave}
-          initial={{ opacity: 0, scale: 0.95, y: -4 }}
-          animate={{ opacity: 1, scale: 1, y: 0 }}
-          exit={{ opacity: 0, scale: 0.95, y: -4 }}
-          transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+          {...SIDEBAR_MENU_MOTION}
         >
       <div className="menu-section">
         <span className="menu-title">{t('画布自由生成')}</span>
@@ -232,6 +252,7 @@ function NodePicker({
       {resourceItems.map(({ key, label, sub, icon }) => (
         <AnimatedButton key={key} scale={1.02} className="menu-row has-desc"
           onClick={async () => {
+            if (key === 'web-preview') return handleAddNode('web-preview');
             if (key === 'upload') return handleUploadFile();
           }}
         >
@@ -348,10 +369,7 @@ function AvatarMenu() {
         <motion.div
           ref={menuRef}
           className="avatar-menu"
-          initial={{ opacity: 0, scale: 0.95, y: -4 }}
-          animate={{ opacity: 1, scale: 1, y: 0 }}
-          exit={{ opacity: 0, scale: 0.95, y: -4 }}
-          transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+          {...SIDEBAR_MENU_MOTION}
         >
           <AnimatedButton
             type="button"

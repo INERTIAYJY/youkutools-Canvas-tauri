@@ -13,7 +13,6 @@ import {
   registerNodePolling,
   removeFailedMediaTask,
   savePendingTask,
-  updatePendingTask,
 } from '../pollManager';
 import {
   collectModelProtocolForEachVariables,
@@ -37,6 +36,7 @@ import { assertImageOutputCount, assertModelProtocolResult, isImageOutputCountRa
 import { getProviderPolicy, resolveProviderCatalogId } from './providerPolicies';
 import { getProviderDefinition } from './providerCatalogService';
 import { RELAYON_VIDEO_RESULT_URL_PATHS, usesRelayonModelProtocol, resolveRelayonVideoExecutionProfile } from './providers/relayonModelManifest';
+import { nextRouterPollOptions } from './providers/nextRouterVideoManifest';
 import { normalizeRelayonVideoSubmitResponse } from './providers/relayonTaskIdentity';
 import { withVideoDownloadAlternates } from './modelProtocolPoll';
 import { CCC_VIDEO_REFERENCE_ORIGIN, type PreparedRelayonVideoUpload } from './providers/relayonVideoUpload';
@@ -44,6 +44,7 @@ import { assertCccMetasoV2Receipt, cccMetasoV2Protocol, usesCccMetasoV2Model, CC
   CCC_VIDEO_H3_MODEL_ID, CCC_VIDEO_MODEL_MANIFEST, CCC_METASO_REFERENCES_SERVER, cccReferenceContent, prepareCccMetasoV2Request,
   readCccMetasoV2Capability, readCccMetasoV2OriginalOperation, usesCccVideoProtocol } from './providers/cccVideoModelManifest';
 import { isRelayonOfficialBaseUrl, resolveRelayonImageBaseUrl } from './relayonProviderGroups';
+import { advanceMediaReceipt, retainLegacyMediaResults } from './legacyMediaSubmission';
 import { createMediaDownloadAccess, sanitizeMediaResultUrls } from './mediaDownloadAccess';
 import { assertMinimaxQueryResponse, assertMinimaxResponse, getMinimaxErrorCodeMessage, getMinimaxMediaAccessHint,
   resolveMinimaxBaseUrl, usesMinimaxImageModelProtocol, usesMinimaxModelProtocol } from './providers/minimaxModelManifest';
@@ -391,7 +392,7 @@ export function retainCompletedMediaResults(
       ...(category === 'video' ? { videoGeneration: captureVideoTaskGeneration(nodeId) } : {}),
     });
   } else if (receipt) {
-    updatePendingTask(receipt.nodeId, { mediaDownloadAccess: access }, receipt.taskId, receipt.attemptId);
+    receipt = advanceMediaReceipt(receipt, { mediaDownloadAccess: access });
   }
   return Object.assign(urls, { mediaDownloadAccess: access, ...(receipt ? { taskReceipt: receipt } : {}) });
 }
@@ -593,8 +594,10 @@ export async function runConfiguredModelProtocol(
         signal?.throwIfAborted();
         const baseline = await captureNativeVideoSubmissionBaseline(nativeContext!, options.nodeId!, undefined, scheme, { preparedReferences: true, preparation: nativePreparation });
         const queryDigest = await nativeProtocolQueryDigest(options.model.modelId, protocol);
+        const allowQueryContract = catalogId !== 'relayonapi' || (usesRelayonProtocol && isRelayonOfficialBaseUrl(baseUrl));
         const serverId = cccExtended ? CCC_METASO_REFERENCES_SERVER : cccMetasoV2 ? CCC_METASO_V2_SERVER
-          : protocol.mode === 'async' ? await captureNativeQueryContractId(catalogId, options.category, options.model.modelId, queryDigest) : undefined;
+          : protocol.mode === 'async' && allowQueryContract
+            ? await captureNativeQueryContractId(catalogId, options.category, options.model.modelId, queryDigest) : undefined;
         if (fixedMagi && !serverId) throw new Error('MAGI-2 原生查询合同未登记，未提交请求');
         const operationId = cccOperationId ?? crypto.randomUUID();
         const credentialProof = serverId ? await nativeQueryCredentialProof(operationId, options.model.providerConfigId, provider.apiKey) : undefined;
@@ -621,18 +624,20 @@ export async function runConfiguredModelProtocol(
         await options.beforeSubmit?.();
         await assertNativeVideoSubmissionInput(nativeTask, nativeContext!);
         // 进程在收到远端 ID 前退出时，已有耐久记录会阻止将原请求当作未发送。
-        nativeTask = await recordNativeMediaSubmission(nativeTask.operationId, nativeTask.lease, { unknown: true });
+        nativeTask = await recordNativeMediaSubmission(nativeTask, nativeTask.lease, { unknown: true });
         const finalConfig = useAppStore.getState().config;
         if (finalConfig.providers[options.model.providerConfigId] !== provider || sourceModel && finalConfig.generalModels?.find((model) => model.id === options.model.id) !== sourceModel) throw new Error('原模型配置已变化');
         options.assertConnectionCurrent?.();
         signal?.throwIfAborted(); nativePreparation.assertCurrent(); nativeSent = true; nativePreparation.release();
-      } else if ((protocol.mode === 'async' || usesMinimaxProtocol && options.category === 'audio') && options.nodeId && projectId) {
+      } else {
         const attemptId = fixedMagi ? crypto.randomUUID() : undefined;
         const credentialProof = attemptId
           ? await nativeQueryCredentialProof(attemptId, options.model.providerConfigId, provider.apiKey) : undefined;
-        if (fixedMagi) await options.beforeSubmit?.();
+        await options.beforeSubmit?.();
         signal?.throwIfAborted();
         options.assertConnectionCurrent?.();
+        if (!options.nodeId || !projectId) return;
+        if (useAppStore.getState().currentProjectId !== projectId) throw new Error('原项目已切换，未提交请求');
         receipt = savePendingTask({ nodeId: options.nodeId, projectId,
           nodeType: NODE_TYPE_BY_CATEGORY[options.category], provider: 'general', providerConfigId: options.model.providerConfigId,
           taskId: '', taskType: 'custom-protocol', submitted: false, videoGeneration,
@@ -673,40 +678,29 @@ export async function runConfiguredModelProtocol(
       }
       nativeRemoteId = submitted.taskId;
       if (!nativeRemoteId || !submitted.poll) throw new Error('原调用没有返回可确认的远端任务 ID，请到平台核对');
-      nativeTask = await recordNativeMediaSubmission(nativeTask.operationId, nativeTask.lease, { taskId: nativeRemoteId, pollContext: submitted.recoveryContext });
+      nativeTask = await recordNativeMediaSubmission(nativeTask, nativeTask.lease, { taskId: nativeRemoteId, pollContext: submitted.recoveryContext });
       return await continueNativeMediaTask(nativeTask, signal);
     }
     if (submitted.urls) {
       assertModelProtocolResult(options.category, submitted);
       assertImageOutputCount(range, submitted.urls.length);
       const outputIdentity = range ? { expectedImageOutputs: submitted.urls.length, ...imageOutputBounds } : fixedImageOutputs;
-      const resultUrls = sanitizeMediaResultUrls(submitted.urls, provider.apiKey);
-      // 同步接口已交付结果，不需要也不能重新提交生成来重试本地保存。
-      if (resultUrls && options.nodeId && projectId) {
-        const taskId = receipt?.taskId || `result-${crypto.randomUUID()}`;
-        receipt = receipt ? updatePendingTask(receipt.nodeId, { taskId, submitted: true, resultUrls,
-          mediaDownloadAccess, mediaRecoveryState: 'delivery_pending', ...outputIdentity }, receipt.taskId, receipt.attemptId)
-          : savePendingTask({ nodeId: options.nodeId, projectId, nodeType: NODE_TYPE_BY_CATEGORY[options.category],
-            provider: 'general', providerConfigId: options.model.providerConfigId, taskType: 'custom-protocol',
-            taskId, submitted: true, resultUrls, mediaDownloadAccess, videoGeneration,
-            mediaRecoveryState: 'delivery_pending', batchCount: expectedOutputCount, ...outputIdentity });
-      }
+      if (receipt) receipt = await retainLegacyMediaResults(receipt, { urls: submitted.urls }, mediaDownloadAccess, outputIdentity);
       return Object.assign(submitted.urls, { mediaDownloadAccess, ...(receipt ? { taskReceipt: receipt } : {}) });
     }
     if (!submitted.poll || !submitted.taskId) throw new Error('异步调用协议未返回轮询配置');
     const poll = { ...submitted.poll, maxDurationMs: submitted.poll.maxDurationMs ?? MEDIA_POLL_MAX_DURATION_MS,
       ...(usesVolcengineTos ? { sensitive: true } : {}),
-      ...(catalogId === 'relayonapi' && options.category === 'video'
-        && usesRelayonModelProtocol(options.model.modelId, options.model.executionProfile)
-        ? { resultUrlFallbackPaths: [...new Set(RELAYON_VIDEO_RESULT_URL_PATHS)] } : {}),
+      ...nextRouterPollOptions(catalogId, options.model.modelId),
+      ...(usesRelayonProtocol ? { resultUrlFallbackPaths: [...RELAYON_VIDEO_RESULT_URL_PATHS] } : {}),
     };
     if (usesVolcengineTos) {
       // 上游也可能回显素材；只保留安全任务身份，签名输入不能随 resolved poll 落盘。
       assertPrivatePoll(submitted.taskId);
-      if (receipt) receipt = updatePendingTask(receipt.nodeId, { taskId: submitted.taskId, submitted: true }, receipt.taskId, receipt.attemptId);
+      if (receipt) receipt = advanceMediaReceipt(receipt, { taskId: submitted.taskId, submitted: true });
       assertPrivatePoll(poll);
     }
-    if (receipt) receipt = updatePendingTask(receipt.nodeId, { taskId: submitted.taskId, protocolPoll: poll, submitted: true }, receipt.taskId, receipt.attemptId);
+    if (receipt) receipt = advanceMediaReceipt(receipt, { taskId: submitted.taskId, protocolPoll: poll, submitted: true });
 
     // Old chat/transition adapters can serialize an unsaved result URL. Opt in only for an ordinary canvas receipt.
     const ordinaryVideoReceipt = receipt && projectId && options.category === 'video'
@@ -736,8 +730,8 @@ export async function runConfiguredModelProtocol(
     assertModelProtocolResult(options.category, result);
     if (!result.urls) throw new Error('媒体模型任务完成但未返回结果 URL');
     assertImageOutputCount(range, result.urls.length);
-    if (receipt) updatePendingTask(receipt.nodeId, { mediaRecoveryState: 'delivery_pending',
-      ...(range ? { expectedImageOutputs: result.urls.length } : {}) }, receipt.taskId, receipt.attemptId);
+    if (receipt) receipt = advanceMediaReceipt(receipt, { mediaRecoveryState: 'delivery_pending',
+      ...(range ? { expectedImageOutputs: result.urls.length } : {}) });
     // 每类媒体都在本地保存和目标回填后确认，数组携带当次身份而非读取最新节点任务。
     return Object.assign(result.urls, {
       mediaDownloadAccess: ordinaryVideoReceipt ? withVideoDownloadAlternates(mediaDownloadAccess, result.videoDownloadAlternates) : mediaDownloadAccess,
@@ -772,7 +766,7 @@ export async function runConfiguredModelProtocol(
           }
         } catch { /* The durable unknown receipt stays intact. No re-POST. */ }
       }
-      const retained = await recordNativeMediaSubmission(prepared.operationId, prepared.lease, nativeRemoteId ? { taskId: nativeRemoteId }
+      const retained = await recordNativeMediaSubmission(prepared, prepared.lease, nativeRemoteId ? { taskId: nativeRemoteId }
         : !nativeSent || httpError?.definitiveFailure ? { notStarted: true } : { unknown: true }).catch(() => prepared);
       if (recovered && retained.status === 'submitted' && retained.remoteTaskId === nativeRemoteId) {
         return await continueNativeMediaTask(retained, signal);
@@ -789,7 +783,12 @@ export async function runConfiguredModelProtocol(
     if (receipt && !(failure instanceof PollTaskFailedError) && !rejected) {
       const paused = pauseMediaTask(receipt, failure, !receipt.taskId ? 'submit_unknown'
         : isPollTimeoutError(failure) ? 'query_timeout' : 'query_interrupted');
-      if (paused) throw paused;
+      if (paused) {
+        if (protocol.mode === 'sync' && protocol.response.type === 'binary' && !httpError) {
+          Object.defineProperty(paused, 'cause', { value: failure });
+        }
+        throw paused;
+      }
     }
     if (receipt && (failure instanceof PollTaskFailedError || rejected)) removeFailedMediaTask(receipt);
     throw failure;

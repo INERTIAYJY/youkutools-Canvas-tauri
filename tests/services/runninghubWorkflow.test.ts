@@ -173,6 +173,32 @@ beforeEach(() => {
 afterEach(() => { cancelNodePolling('n1'); cancelNodePolling('runninghub-message-m1'); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe('RunningHub 云任务生命周期', () => {
+  it('新项目隔离损坏的旧队列，缺少原生守卫仍在提交前拒绝', async () => {
+    useAppStore.setState({ projectExecutionContext: { kind: 'canvas', schemaVersion: 2, modelGeneration: 1,
+      runtimeEpoch: 'new', projectId: 'owner', projectEpoch: 1, canvasId: 'p1', canvasEpoch: 1, canvasRevision: 0, episodeId: null } });
+    localStorage.setItem('ai_canvas_pending_tasks', '{invalid-json');
+    try {
+      await expect(generate()).rejects.toThrow('工作流缺少原生画布提交守卫');
+      expect(submitCalls()).toHaveLength(0);
+      expect(localStorage.getItem('ai_canvas_pending_tasks')).toBe('{invalid-json');
+    } finally { localStorage.removeItem('ai_canvas_pending_tasks'); }
+  });
+
+  it.each(['status', 'outputs'])('视频工作流 %s 断连只续查同站原任务', async (stage) => {
+    setup('video');
+    const original = mocks.fetch.getMockImplementation()!;
+    mocks.fetch.mockImplementationOnce(original);
+    if (stage === 'outputs') mocks.fetch.mockImplementationOnce(original);
+    mocks.fetch.mockRejectedValueOnce(new Error('请求失败：发送请求或等待响应时连接失败。未收到有效 HTTP 响应，提交结果尚未确认，请先检查服务商任务记录。'));
+    const result = generate('video').catch((error) => error);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(await result).toMatchObject([{ kind: 'video' }]);
+    expect(submitCalls()).toHaveLength(1);
+    const endpoints = stage === 'outputs' ? ['status', 'outputs', 'status', 'outputs'] : ['status', 'status', 'outputs'];
+    expect(mocks.fetch.mock.calls.slice(1).map(([url, init]) => [url, init.method, JSON.parse(init.body).taskId]))
+      .toEqual(endpoints.map((path) => [`${connection.baseUrl}/task/openapi/${path}`, 'POST', taskId]));
+  });
+
   it('历史重新下载只续取原任务，成功更新同一条历史；旧回执不能操作新尝试', async () => {
     mocks.persist.mockRejectedValueOnce(Object.assign(new Error('生成媒体未能写入项目目录：下载媒体失败'), { name: 'MediaPersistenceError' }));
     await expect(generate()).rejects.toThrow('下载媒体失败');
@@ -256,7 +282,7 @@ describe('RunningHub 云任务生命周期', () => {
     expect(body).toMatchObject({ workflowId: manifest.remoteId, apiKey: connection.apiKey, nodeInfoList: [{ fieldValue: '猫' }, { fieldValue: 0 }, { fieldValue: false }] });
     expect(pending()[0]).toMatchObject({ taskId, runninghubSite: 'cn', runninghubRecoveryState: 'save_pending' });
     expect(JSON.stringify(pending())).not.toContain(connection.apiKey);
-    completeRunningHubNodeTask('n1'); expect(pending()).toEqual([]);
+    completeRunningHubNodeTask('n1', pending()[0]); expect(pending()).toEqual([]);
   });
   it('音频工作流按返回顺序保存 Opus 和 PCM，跳过同批的视频', async () => {
     setup('audio');
@@ -272,6 +298,22 @@ describe('RunningHub 云任务生命周期', () => {
     expect(mocks.persist.mock.calls.map(([url]) => url)).toEqual([outputs[0].fileUrl, outputs[2].fileUrl]);
     expect(submitCalls()).toHaveLength(1);
   });
+  it.each(['删除占位', '重启时占位已丢失'])('%s，原云任务只保存到原对话，不创建新画布结果或付费任务', async (phase) => {
+    const receipt = savePendingTask({ nodeId: 'n1', projectId: 'p1', taskId, taskType: 'runninghub-workflow',
+      provider: 'runninghubwf', nodeType: 'ai-image', submitted: true, runninghubWorkflowId: 'wf1',
+      runninghubMessage: { projectId: 'p1', conversationId: 'c1', messageId: 'm1', deliveryMode: 'both' } });
+    if (phase === '删除占位') cancelNodePolling('n1', { deletedFrom: 'p1' });
+    useAppStore.setState({ nodes: [], messages: [{ id: 'm1', conversationId: 'c1', role: 'assistant',
+      content: '', timestamp: 1, status: 'done', canvasNodeId: 'n1', canvasStatus: 'pending' }] });
+    await resumePendingTasks('p1');
+    await vi.waitFor(() => expect(pending()).toEqual([]));
+    expect(useAppStore.getState().nodes).toEqual([]);
+    expect(useAppStore.getState().messages[0]).toMatchObject({ mediaStatus: 'succeeded', canvasStatus: 'none',
+      canvasNodeId: undefined, mediaResult: { deliveryMode: 'chat', taskReceipt: receipt } });
+    expect(mocks.persist).toHaveBeenCalledOnce();
+    expect(submitCalls()).toHaveLength(0);
+  });
+
   it('画布先恢复、原对话后加载时同步同一产物，不重复保存或写入其他会话', async () => {
     savePendingTask({ nodeId: 'n1', projectId: 'p1', taskId, taskType: 'runninghub-workflow', provider: 'runninghubwf', nodeType: 'ai-image', submitted: true, runninghubWorkflowId: 'wf1', runninghubMessage: { projectId: 'p1', conversationId: 'c1', messageId: 'm1', deliveryMode: 'both' } });
     await resumeRunningHubNodeTask('n1');
@@ -297,7 +339,7 @@ describe('RunningHub 云任务生命周期', () => {
     await expect(generate()).resolves.toHaveLength(1);
     expect(pending()[0]).toMatchObject({ taskId, runninghubRecoveryState: 'save_pending' });
 
-    completeRunningHubNodeTask('n1');
+    completeRunningHubNodeTask('n1', pending()[0]);
     mocks.fetch.mockImplementation(async (url: string, init?: RequestInit) =>
       String(url).endsWith('/ai-app/run') ? json({ code: 200, data: {} }) : originalFetch(url, init));
     await expect(generate()).rejects.toThrow('未返回有效任务 ID');

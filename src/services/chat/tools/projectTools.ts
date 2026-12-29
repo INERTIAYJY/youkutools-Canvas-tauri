@@ -5,7 +5,14 @@ import { useAppStore } from '../../../store/useAppStore';
 import { resolveOpenTargetId, seriesOwnerId } from '../../../store/store.utils';
 import { needsNativeEpisodeContent } from '../../../store/nativeProjectView';
 import type { CanvasProject, ProjectSettings } from '../../../types';
+import type { ProjectExecutionContextState } from '../../../types/projectExecutionContext';
+import { captureLegacyCanvasContext, captureLegacyEpisodeContext, isProjectExpectedContextCurrent } from '../../projectExecutionContext';
 import { isMcpGlobalToolContext } from '../../mcp/mcpSettingsScope';
+import { resolveProjectModelSettings } from '../../projectModelSettings';
+import {
+  PROJECT_IMAGE_ASPECT_RATIOS, PROJECT_IMAGE_SIZES, PROJECT_VIDEO_ASPECT_RATIOS,
+  PROJECT_VIDEO_DURATION_RANGE, PROJECT_VIDEO_RESOLUTIONS,
+} from '../../projectSettingsService';
 import type { AgentToolSchema } from '../agentToolSchemas';
 import {
   registerAgentTool,
@@ -115,11 +122,11 @@ const projectSettingsSchema: AgentToolSchema = {
       type: 'object',
       additionalProperties: false,
       properties: {
-        imageAspectRatio: { type: 'string', maxLength: 32 },
-        imageSize: { type: 'string', maxLength: 32 },
-        videoAspectRatio: { type: 'string', maxLength: 32 },
-        videoResolution: { type: 'string', enum: ['480p', '720p', '1080p', '4k'] },
-        videoDuration: { type: 'integer', minimum: 1, maximum: 600 },
+        imageAspectRatio: { type: 'string', enum: [...PROJECT_IMAGE_ASPECT_RATIOS, ''] },
+        imageSize: { type: 'string', enum: [...PROJECT_IMAGE_SIZES, ''] },
+        videoAspectRatio: { type: 'string', enum: [...PROJECT_VIDEO_ASPECT_RATIOS, ''] },
+        videoResolution: { type: 'string', enum: [...PROJECT_VIDEO_RESOLUTIONS] },
+        videoDuration: { type: 'integer', ...PROJECT_VIDEO_DURATION_RANGE },
       },
     },
   },
@@ -175,6 +182,11 @@ function safeProjectSummary(project: CanvasProject, projects: CanvasProject[], c
   };
 }
 
+function projectPromptSuffixes(settings?: ProjectSettings) {
+  if (settings?.promptSuffixes !== undefined || !settings?.promptSuffix) return settings?.promptSuffixes;
+  return resolveProjectModelSettings({ promptSuffix: settings.promptSuffix }).promptSuffixes;
+}
+
 function safeProjectSettings(settings: ProjectSettings | undefined) {
   if (!settings) return undefined;
   return {
@@ -192,7 +204,7 @@ function safeProjectSettings(settings: ProjectSettings | undefined) {
             : undefined,
         }
       : undefined,
-    promptSuffixes: settings.promptSuffixes,
+    promptSuffixes: projectPromptSuffixes(settings),
     defaultModels: settings.defaultModels,
     visionModelId: settings.visionModelId,
     modelAutoRouting: settings.modelAutoRouting,
@@ -278,8 +290,8 @@ function mergeProjectSettings(
     ...(patch.visualStyle
       ? { visualStyle: { ...current?.visualStyle, ...patch.visualStyle } }
       : {}),
-    ...(patch.promptSuffixes
-      ? { promptSuffixes: { ...current?.promptSuffixes, ...patch.promptSuffixes } }
+    ...(patch.promptSuffixes && Object.keys(patch.promptSuffixes).length
+      ? { promptSuffixes: { ...projectPromptSuffixes(current), ...patch.promptSuffixes } }
       : {}),
     ...(patch.defaultModels
       ? { defaultModels: { ...current?.defaultModels, ...patch.defaultModels } }
@@ -288,6 +300,29 @@ function mergeProjectSettings(
       ? { generation: { ...current?.generation, ...patch.generation } }
       : {}),
   };
+}
+
+function settingsDeliveryCanvas(context: AgentToolContext, before: ProjectExecutionContextState, after: ProjectExecutionContextState) {
+  if (!context.mcpSessionId || !isMcpControlContext(context) || !context.projectScope) return;
+  // tools_call 可能用作品或分集作为前置条件。另取写入前的活动画布，原条件仍须逐项成立。
+  const scope = captureLegacyCanvasContext(before);
+  if (scope?.modelGeneration !== 1 || !scope.runtimeEpoch || scope.canvasId !== context.projectId) return;
+  for (const expected of [context.projectScope, context.executionContext]) {
+    if (expected && (expected.kind === 'global' || !isProjectExpectedContextCurrent(expected, before)
+      || (expected.kind === 'episode' && expected.episodeId !== scope.episodeId))) return;
+  }
+
+  const current = captureLegacyCanvasContext(after);
+  if (!current?.runtimeEpoch || current.runtimeEpoch === scope.runtimeEpoch) return;
+  // 普通工程推进工程版本，分集只推进本集元数据版本。画布和正文不能随设置写入而变化。
+  const next = { ...scope, runtimeEpoch: current.runtimeEpoch, projectEpoch: scope.projectEpoch + (scope.episodeId ? 0 : 1) };
+  if (!isProjectExpectedContextCurrent(next, current)) return;
+  if (scope.episodeId) {
+    const episode = captureLegacyEpisodeContext(before, scope.episodeId, { includeContentRevision: true });
+    if (!episode || !isProjectExpectedContextCurrent({ ...episode, runtimeEpoch: current.runtimeEpoch,
+      episodeRevision: episode.episodeRevision + 1 }, after)) return;
+  }
+  return current;
 }
 
 export function registerProjectAgentTools(): Array<() => void> {
@@ -482,12 +517,17 @@ export function registerProjectAgentTools(): Array<() => void> {
         if (!project) return failure('当前项目不存在', 'PROJECT_NOT_FOUND');
         const settings = mergeProjectSettings(project.settings, input.settings);
         const updated = await store.updateProjectSettings(settings);
-        return updated
-          ? success(`已更新项目“${project.name}”的设置`, {
-              projectId: project.id,
-              settings: safeProjectSettings(settings),
-            })
-          : failure('项目设置保存失败', 'PROJECT_SETTINGS_UPDATE_FAILED');
+        if (!updated) return failure('项目设置保存失败', 'PROJECT_SETTINGS_UPDATE_FAILED');
+        const current = useAppStore.getState();
+        const saved = current.projects.find((candidate) => candidate.id === project.id);
+        if (!saved) return failure('当前项目不存在', 'PROJECT_NOT_FOUND');
+        const result = success(`已更新项目“${saved.name}”的设置`, {
+          projectId: saved.id,
+          settings: safeProjectSettings(saved.settings),
+        });
+        const canvas = settingsDeliveryCanvas(context, store, current);
+        if (canvas) result.projectSettingsDeliveryCanvas = canvas;
+        return result;
       },
     }),
     registerAgentTool<Record<string, never>>({

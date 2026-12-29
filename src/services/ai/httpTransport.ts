@@ -366,6 +366,8 @@ function normalizeTransportError(error: unknown): Error {
 export async function corsSafeFetch(url: string, init: RequestInit = {}, options: {
   sensitive?: boolean;
   magiGateway?: boolean;
+  /** 仅用于禁止结果下载的自动跳转。浏览器端也不带环境凭据。 */
+  noRedirect?: boolean;
   debug?: AiRequestLogPreview;
   uploadDiagnostics?: UploadDiagnosticContext;
 } = {}): Promise<Response> {
@@ -373,7 +375,7 @@ export async function corsSafeFetch(url: string, init: RequestInit = {}, options
   const signal = init.signal ?? undefined;
   if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) {
     if (options.uploadDiagnostics) logUploadTransport(options.uploadDiagnostics, { transport: 'browser-fetch', headers: init.headers });
-    return fetch(url, init);
+    return fetch(url, options.noRedirect ? { ...init, redirect: 'error', credentials: 'omit' } : init);
   }
   if (signal?.aborted) throw createAbortError();
 
@@ -402,6 +404,7 @@ export async function corsSafeFetch(url: string, init: RequestInit = {}, options
   return new Promise<Response>((resolve, reject) => {
     let controller: ReadableStreamDefaultController<Uint8Array>;
     let responseResolved = false;
+    let omitBody = method.toUpperCase() === 'HEAD';
     let finished = false;
     let errorStatus = 0;
     let errorContentType = '';
@@ -500,23 +503,27 @@ export async function corsSafeFetch(url: string, init: RequestInit = {}, options
             fail(new Error('原生 HTTP 响应重复返回状态信息'));
             return;
           }
-          responseResolved = true;
           releaseBody();
+          // 禁止带正文的状态不能传空流。构造失败时仍须由 fail 拒绝等待响应的调用。
+          omitBody ||= event.status === 204 || event.status === 205 || event.status === 304;
+          const response = new Response(omitBody ? null : stream, {
+            status: event.status,
+            headers: event.headers,
+          });
           if (options.uploadDiagnostics) logUploadTransport(options.uploadDiagnostics, {
             transport: 'tauri-stream', requestId, headers: requestHeaders,
             contentType: requestHeaders.get('Content-Type') ?? undefined, native: event.uploadDiagnostics,
           });
           if (!options.sensitive && import.meta.env.DEV && event.status >= 400) {
             errorStatus = event.status;
-            errorContentType = new Headers(event.headers).get('content-type') || '';
+            errorContentType = response.headers.get('content-type') || '';
           }
-          resolve(new Response(stream, {
-            status: event.status,
-            headers: new Headers(event.headers),
-          }));
+          responseResolved = true;
+          resolve(response);
           return;
         }
         if (event.event === 'chunk') {
+          if (omitBody) return;
           const bytes = decodeBase64Body(event.body);
           if (errorStatus) {
             errorBytes += bytes.byteLength;
@@ -548,6 +555,7 @@ export async function corsSafeFetch(url: string, init: RequestInit = {}, options
         body: encodedBody.body,
         textBody: encodedBody.textBody,
         ...(options.magiGateway ? { magiGateway: true } : {}),
+        ...(options.noRedirect ? { noRedirect: true } : {}),
         ...(options.uploadDiagnostics ? { uploadDiagnosticId: options.uploadDiagnostics.id } : {}),
       },
       onEvent: channel,

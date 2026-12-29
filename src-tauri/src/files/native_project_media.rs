@@ -405,6 +405,22 @@ fn media_root<R: Runtime>(webview: &Webview<R>, project_id: &str, create: bool, 
     if webview.label() == "video-editor" { ensure_local_frontend_caller(webview).map_err(|_| ERROR)?; }
     else { ensure_trusted_caller(webview).map_err(|_| ERROR)?; }
     let app = webview.app_handle();
+    // 已登记的任意位置自包含项目（含导入自选目录预先创建的 FolderV1 根）按原位目录直接解析，绝不强绑全局 baseDataDir。
+    if let Some(registered_root) =
+        crate::project_store::registry::resolve_registered_project_root(app, project_id)
+            .map_err(|_| ERROR)?
+    {
+        let authorized = authorize_path(
+            app,
+            registered_root.to_str().ok_or(ERROR)?,
+            PathAccess::Write,
+        )
+        .map_err(|_| ERROR)?;
+        if authorized != registered_root {
+            return Err(ERROR.into());
+        }
+        return authorized.to_str().map(str::to_owned).ok_or_else(|| ERROR.into());
+    }
     let base = media_base(app, create)?;
     let private = crate::project_model_safety::private_root(app)?;
     if create { private_directory(&private)?; }
@@ -428,29 +444,99 @@ pub async fn claim_native_project_media_root<R: Runtime>(webview: Webview<R>, pr
     }).await
 }
 
-/// 可重新选择已有绑定的物理根。预检只读原生登记与原目录标记。
+/// 可重新选择已有绑定的物理根。预检先核验新目录安全边界，再核对未升级旧项目的原生登记与原目录标记。
 #[tauri::command]
 pub async fn verify_native_project_storage_root<R: Runtime>(webview: Webview<R>, base_data_dir: Option<String>, project_ids: Vec<String>) -> Result<(), String> {
     ensure_trusted_caller(&webview).map_err(|_| ERROR)?;
     if webview.label() != "main" || project_ids.len() > 200_000 { return Err(ERROR.into()); }
     crate::io_queue::READ.tracked(webview.app_handle().clone(), "scan", None, ERROR, move || {
         ensure_trusted_caller(&webview).map_err(|_| ERROR)?;
-        if project_ids.is_empty() { return Ok(()); }
         let app = webview.app_handle();
-        let base = match base_data_dir.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
-            Some(path) => crate::path_policy::resolve_user_storage_root(app, path).ok_or(ERROR)?,
-            None => app.path().app_data_dir().map_err(|_| ERROR)?.join("data"),
+        let trimmed_base = base_data_dir.as_deref().map(str::trim).filter(|value| !value.is_empty());
+        // 只要用户显式选择了自定义保存根目录，即便当前尚无项目也先按目录工程安全规则校验，
+        // 避免将系统保留目录、磁盘根目录、安装目录或符号链接保存进配置导致后续新建必败。
+        let validated_custom_base = match trimmed_base {
+            Some(path) => Some(
+                crate::project_store::registry::validate_project_directory(app, Path::new(path))
+                    .map_err(|error| error.message)?,
+            ),
+            None => None,
+        };
+        if project_ids.is_empty() { return Ok(()); }
+        // 已升级为任意位置自包含文件夹的项目不绑定全局 baseDataDir，变更默认保存根时直接跳过。
+        let legacy_ids: Vec<String> = project_ids
+            .into_iter()
+            .filter(|id| {
+                !matches!(
+                    crate::project_store::registry::get_registered_entry(app, id),
+                    Ok(Some(entry))
+                        if entry.storage_format
+                            == crate::project_store::registry::ProjectStorageFormat::FolderV1
+                )
+            })
+            .collect();
+        if legacy_ids.is_empty() { return Ok(()); }
+        let base = match validated_custom_base {
+            Some(resolved) => resolved,
+            None => {
+                let default_base = app.path().app_data_dir().map_err(|_| ERROR)?.join("data");
+                plain_chain(&default_base)?;
+                canonicalize_simplified(&default_base).map_err(|_| ERROR)?
+            }
         };
         plain_chain(&base)?;
-        let base = canonicalize_simplified(&base).map_err(|_| ERROR)?;
         let registry = crate::project_model_safety::private_root(app)?.join(REGISTRY_DIR);
         plain_chain(&registry)?;
-        for id in project_ids {
+        let mut blocked_count = 0usize;
+        for id in legacy_ids {
             crate::file_job::checkpoint(0, 1)?;
-            bind_root(&base, &registry, &id, false, None)?;
+            if bind_root(&base, &registry, &id, false, None).is_err() {
+                blocked_count += 1;
+            }
+        }
+        if blocked_count > 0 {
+            return Err(format!(
+                "仍有 {blocked_count} 个旧版项目绑定在原目录，无法直接切换。请先使用下方「一键全部落盘」或「选择新目录并迁出升级」"
+            ));
         }
         Ok(())
     }).await
+}
+
+pub(crate) enum LegacyMediaRootLookup {
+    /// 旧项目在原生登记表中无素材目录绑定记录。
+    Unbound,
+    /// 旧项目已登记在当前旧根目录下的真实素材目录。
+    Bound(PathBuf),
+}
+
+/// 仅供 `project_store` 安全迁出升级调用：只读解析旧项目素材目录，不修改或删除原目录。
+pub(crate) fn inspect_legacy_project_media_root<R: Runtime>(
+    webview: &Webview<R>,
+    project_id: &str,
+) -> Result<LegacyMediaRootLookup, String> {
+    ensure_trusted_caller(webview).map_err(|_| ERROR)?;
+    if webview.label() != "main" || !valid_id(project_id, "p2") {
+        return Err(ERROR.into());
+    }
+    let app = webview.app_handle();
+    let private = crate::project_model_safety::private_root(app)?;
+    plain_chain(&private)?;
+    let registry = private.join(REGISTRY_DIR);
+    if matches!(fs::symlink_metadata(&registry), Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(LegacyMediaRootLookup::Unbound);
+    }
+    plain_chain(&registry)?;
+    let marker = registry.join(format!("{project_id}.json"));
+    if matches!(fs::symlink_metadata(&marker), Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(LegacyMediaRootLookup::Unbound);
+    }
+    let base = media_base(app, false)?;
+    let target = bind_root(&base, &registry, project_id, false, None)?;
+    if media_base(app, false)? != base {
+        return Err(ERROR.into());
+    }
+    Ok(LegacyMediaRootLookup::Bound(target))
 }
 
 pub(crate) fn resolve_native_project_media_root<R: Runtime>(webview: Webview<R>, project_id: String) -> Result<String, String> {
@@ -461,11 +547,16 @@ pub(crate) fn resolve_native_project_media_root<R: Runtime>(webview: Webview<R>,
 pub(crate) fn resolve_project_media_import_root<R: Runtime>(webview: &Webview<R>, owner_id: &str, raw: &str) -> Result<PathBuf, String> {
     let app = webview.app_handle();
     let target = crate::path_policy::authorize_existing_plain_directory(app, raw)?;
-    if target.parent() != Some(media_base(app, false)?.as_path()) { return Err(ERROR.into()); }
     if owner_id.starts_with("p2-") {
         if target != PathBuf::from(media_root(webview, owner_id, false, false, None)?) { return Err(ERROR.into()); }
-    } else if !matches!(fs::symlink_metadata(target.join(".ai-canvas-native-project.json")),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(target);
+    }
+    if target.parent() != Some(media_base(app, false)?.as_path()) { return Err(ERROR.into()); }
+    if !matches!(fs::symlink_metadata(target.join(".ai-canvas-native-project.json")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        || !matches!(fs::symlink_metadata(target.join("project.aicproj")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
         return Err(ERROR.into());
     }
     Ok(target)
@@ -500,6 +591,38 @@ pub(crate) fn recycle_native_project_media_root<R: Runtime>(webview: &Webview<R>
     if !root_caller_allowed(webview.label(), false, false) { return Err(ERROR.into()); }
     ensure_trusted_caller(webview).map_err(|_| ERROR)?;
     let app = webview.app_handle();
+    if let Some(target) =
+        crate::project_store::registry::resolve_registered_project_root(app, project_id)
+            .map_err(|_| ERROR)?
+    {
+        if let Some(store_state) = app.try_state::<crate::project_store::ProjectStoreState>() {
+            let _ = store_state.sessions.close_project(Some(project_id));
+        }
+        let roots = app.try_state::<NativeProjectRecycleRoots>().ok_or(ERROR)?;
+        let protected = roots.0.lock().map_err(|_| ERROR)?;
+        crate::file_job::commit_after(|| {
+            ensure_trusted_caller(webview).map_err(|_| ERROR)?;
+            check_protected_recycle_roots(&target, protected.as_deref().ok_or(ERROR)?)?;
+            if crate::project_store::registry::resolve_registered_project_root(app, project_id)
+                .map_err(|_| ERROR)?
+                .as_ref()
+                != Some(&target)
+            {
+                return Err(ERROR.into());
+            }
+            let authorized = authorize_path(app, expected_path, PathAccess::Write).map_err(|_| ERROR)?;
+            check_recycle_root(&target, &authorized, expected_path)?;
+            Ok(())
+        })?;
+        move_owned_root_to_recycle_bin(&target)?;
+        return match fs::symlink_metadata(&target) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let _ = crate::project_store::registry::unregister_project(app, project_id);
+                Ok(())
+            }
+            _ => Err(RECYCLE_ERROR.into()),
+        };
+    }
     let base = media_base(app, false)?;
     let registry = crate::project_model_safety::private_root(app)?.join(REGISTRY_DIR);
     with_bound_root(&base, &registry, project_id, false, None, |target| {
@@ -585,6 +708,19 @@ fn query_storage<R: Runtime, T>(
     Ok(value)
 }
 
+fn query_project_storage<R: Runtime, T>(
+    webview: &Webview<R>,
+    project_id: &str,
+    query: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let app = webview.app_handle();
+    if let Ok(Some(entry)) = crate::project_store::registry::get_registered_entry(app, project_id) {
+        crate::storage_probe::check(Path::new(&entry.root_path))?;
+        return query();
+    }
+    query_storage(webview, query)
+}
+
 #[tauri::command]
 pub async fn resolve_asset_search_native_project_root<R: Runtime>(webview: Webview<R>, project_id: String) -> Result<String, String> {
     ensure_trusted_caller(&webview).map_err(|_| ERROR)?;
@@ -596,7 +732,7 @@ pub async fn resolve_asset_search_native_project_root<R: Runtime>(webview: Webvi
             search_root_allowed(webview.label(), &project_id, &allowed).then_some(()).ok_or(ERROR)
         };
         check()?;
-        let root = query_storage(&webview, || media_root(&webview, &project_id, false, true, None))?;
+        let root = query_project_storage(&webview, &project_id, || media_root(&webview, &project_id, false, true, None))?;
         check()?;
         Ok(root)
     }).await
@@ -612,7 +748,7 @@ pub async fn bind_video_editor_native_root<R: Runtime>(webview: Webview<R>, proj
     let pending = std::sync::Arc::new(VideoEditorLease { project_id: project_id.clone(), canvas_id, session_id });
     state.0.lock().map_err(|_| ERROR)?.pending = Some(pending.clone());
     let caller = webview.clone();
-    let checked = crate::io_queue::ROOT_PROBE.probe(ERROR, move || query_storage(&caller, || media_root(&caller, &project_id, false, false, None))).await;
+    let checked = crate::io_queue::ROOT_PROBE.probe(ERROR, move || query_project_storage(&caller, &project_id, || media_root(&caller, &project_id, false, false, None))).await;
     let mut bindings = state.0.lock().map_err(|_| ERROR)?;
     bindings.finish(&pending, checked)
 }
@@ -639,7 +775,7 @@ pub async fn resolve_video_editor_native_root<R: Runtime>(webview: Webview<R>, p
                 .then_some(()).ok_or(ERROR)
         };
         check()?;
-        let root = query_storage(&webview, || media_root(&webview, &project_id, false, true, None))?;
+        let root = query_project_storage(&webview, &project_id, || media_root(&webview, &project_id, false, true, None))?;
         check()?;
         Ok(root)
     }).await
@@ -651,7 +787,7 @@ pub async fn resolve_native_project_media_subroot<R: Runtime>(webview: Webview<R
     let resolve = move || {
         if !valid_id(&root_ref, "r2") { return Err(ERROR.into()); }
         let lookup = || media_root(&webview, &project_id, false, false, None);
-        let root = PathBuf::from(if create { lookup()? } else { query_storage(&webview, lookup)? });
+        let root = PathBuf::from(if create { lookup()? } else { query_project_storage(&webview, &project_id, lookup)? });
         let parent = root.join("roots");
         if create { directory(&parent)?; }
         plain_dir(&parent)?;
@@ -761,20 +897,21 @@ pub(crate) fn rename_windows_media_file(file: &File, destination: &Path) -> Resu
 }
 
 
+fn safe_named_media_component(part: &str) -> bool {
+    let lower = part.to_ascii_lowercase();
+    let first = lower.split('.').next().unwrap_or_default();
+    !part.is_empty() && !part.starts_with(['.', ' ']) && !part.ends_with(['.', ' '])
+        && !part.chars().any(|c| c.is_control() || matches!(c,'/'|'\\'|':'|'*'|'?'|'"'|'<'|'>'|'|'))
+        && !matches!(first,"con"|"prn"|"aux"|"nul"|"conin$"|"conout$")
+        && !(first.len()==4 && (first.starts_with("com") || first.starts_with("lpt")) && first.as_bytes()[3].is_ascii_digit())
+        && !matches!(lower.as_str(),"archive-assets"|"imports"|"roots"|"media"|"appdata"|"agent-private"|
+            "plugin-private"|"blender-private"|"secrets"|"library"|"manuscripts")
+}
+
 fn safe_named_image_placement(path: &str) -> bool {
     let parts: Vec<_> = path.split('/').collect();
     if !(1..=2).contains(&parts.len()) || path.len() > 512 { return false; }
-    let safe = |part: &str| {
-        let lower = part.to_ascii_lowercase();
-        let first = lower.split('.').next().unwrap_or_default();
-        !part.is_empty() && !part.starts_with(['.', ' ']) && !part.ends_with(['.', ' '])
-            && !part.chars().any(|c| c.is_control() || matches!(c,'\\'|':'|'*'|'?'|'"'|'<'|'>'|'|'))
-            && !matches!(first,"con"|"prn"|"aux"|"nul"|"conin$"|"conout$")
-            && !(first.len()==4 && (first.starts_with("com") || first.starts_with("lpt")) && first.as_bytes()[3].is_ascii_digit())
-            && !matches!(lower.as_str(),"archive-assets"|"imports"|"roots"|"media"|"appdata"|"agent-private"|
-                "plugin-private"|"blender-private"|"secrets"|"library"|"manuscripts")
-    };
-    if !parts.iter().all(|part| safe(part)) { return false; }
+    if !parts.iter().all(|part| safe_named_media_component(part)) { return false; }
     parts.last().and_then(|name| name.rsplit_once('.')).is_some_and(|(_,extension)|
         matches!(extension.to_ascii_lowercase().as_str(),"png"|"jpg"|"jpeg"|"webp"|"gif"|"svg"|"avif"|"bmp"|"tif"|"tiff"|"heic"|"heif"))
 }
@@ -788,30 +925,53 @@ fn safe_named_image_recycle_path(path: &str) -> bool {
             && matches!(extension, "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "avif" | "bmp" | "tif" | "tiff" | "heic" | "heif"))
 }
 
+fn safe_named_media_recycle_pair(original: &str, staged: &str) -> bool {
+    let Some((stem, extension)) = staged.rsplit_once('.') else { return false; };
+    if !original.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(extension)) { return false; }
+    // 视频只接受主根的单个文件和独立暂存名称，不允许随图片分组搬移。
+    if let Some(id) = stem.strip_prefix(".trash/native-video-") {
+        return matches!(extension, "mp4" | "mov" | "mkv" | "webm") && valid_id(&format!("p2-{id}"), "p2")
+            && original.encode_utf16().count() <= 255 && safe_named_media_component(original) && !reserved_device_name(original);
+    }
+    safe_named_image_placement(original) && safe_named_image_recycle_path(staged)
+}
+
 fn safe_named_image_move_pair(action: &str, source: &str, target: &str) -> bool {
-    let same_extension = source.rsplit_once('.').zip(target.rsplit_once('.'))
-        .is_some_and(|((_, left), (_, right))| left.eq_ignore_ascii_case(right));
     match action {
         "move" => safe_named_image_placement(source) && safe_named_image_placement(target),
-        "trash" => same_extension && safe_named_image_placement(source) && safe_named_image_recycle_path(target),
-        "restore" | "verify-trash" => same_extension && safe_named_image_recycle_path(source) && safe_named_image_placement(target),
+        "trash" | "prepare-trash" => safe_named_media_recycle_pair(source, target),
+        "restore" | "verify-trash" | "inspect-trash" => safe_named_media_recycle_pair(target, source),
         _ => false,
     }
 }
 
-#[cfg(windows)]
+fn valid_named_media_request(action: &str, source: &str, target: &str, bytes: u64, sha256: &str) -> bool {
+    safe_named_image_move_pair(action, source, target) && !source.eq_ignore_ascii_case(target)
+        && (1..=512 << 20).contains(&bytes) && sha256.len() == 64
+        && sha256.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 fn move_verified_named_image(root: &Path, action: &str, source: &str, target: &str, bytes: u64, sha256: &str,
     verify_owner: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_READ};
-    if !safe_named_image_move_pair(action, source, target) ||
-        source.eq_ignore_ascii_case(target) || bytes == 0 || bytes > (512 << 20) ||
-        sha256.len() != 64 || !sha256.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
+    if !matches!(action, "move" | "trash" | "restore" | "verify-trash")
+        || !valid_named_media_request(action, source, target, bytes, sha256) {
         return Err(ERROR.into());
     }
     let join = |path: &str| path.split('/').fold(root.to_owned(), |folder, leaf| folder.join(leaf));
     let from = join(source);
     let to = join(target);
+    #[cfg(windows)]
+    { move_windows_named_file(root, &from, &to, action == "verify-trash", bytes, sha256, verify_owner) }
+    #[cfg(unix)]
+    { unix_io::move_named_file(&from, &to, action == "verify-trash", bytes, sha256, verify_owner) }
+}
+
+#[cfg(windows)]
+fn move_windows_named_file(root: &Path, from: &Path, to: &Path, verify_only: bool, bytes: u64, sha256: &str,
+    verify_owner: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_READ};
     let from_folder = from.parent().ok_or(ERROR)?;
     let to_folder = to.parent().ok_or(ERROR)?;
     let mut leases = Vec::new();
@@ -823,8 +983,17 @@ fn move_verified_named_image(root: &Path, action: &str, source: &str, target: &s
     verify_owner()?;
     let mut file = OpenOptions::new().read(true).access_mode(FILE_GENERIC_READ.0 | DELETE.0)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).share_mode(FILE_SHARE_READ.0)
-        .open(&from).map_err(|_| ERROR)?;
+        .open(from).map_err(|_| ERROR)?;
     if windows_staging_metadata(&file, bytes)?.len() != bytes { return Err(ERROR.into()); }
+    verify_named_media_bytes(&mut file, bytes, sha256)?;
+    if verify_only { return Ok(()); }
+    // The DELETE handle and leased roots identify the exact checked file;
+    // the Windows helper refuses an existing target and never copies.
+    rename_windows_media_file(&file, to)
+}
+
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+fn verify_named_media_bytes(file: &mut fs::File, bytes: u64, sha256: &str) -> Result<(), String> {
     let mut verifier = Sha256::new();
     let mut actual = 0u64;
     let mut buffer = [0u8; 64 * 1024];
@@ -836,19 +1005,16 @@ fn move_verified_named_image(root: &Path, action: &str, source: &str, target: &s
         verifier.update(&buffer[..n]);
     }
     if actual != bytes || format!("{:x}",verifier.finalize()) != sha256 {return Err(ERROR.into());}
-    if action == "verify-trash" { return Ok(()); }
-    // The DELETE handle and leased roots identify the exact checked file;
-    // the Windows helper refuses an existing target and never copies.
-    rename_windows_media_file(&file, &to)
+    Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 type NamedImageMoveClaims = std::collections::HashMap<String, (String, bool)>;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 static NAMED_IMAGE_MOVES: std::sync::LazyLock<Mutex<NamedImageMoveClaims>> =
     std::sync::LazyLock::new(|| Mutex::new(NamedImageMoveClaims::new()));
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 fn change_named_image_move_claim(claims: &mut NamedImageMoveClaims, project: &str, nonce: Option<&str>) -> Result<(), String> {
     if claims.get(project).is_some_and(|(_, running)| *running) { return Err(ERROR.into()); }
     if let Some(nonce) = nonce { claims.insert(project.to_owned(), (nonce.to_owned(), false)); }
@@ -856,7 +1022,7 @@ fn change_named_image_move_claim(claims: &mut NamedImageMoveClaims, project: &st
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 fn start_named_image_move_claim(claims: &mut NamedImageMoveClaims, project: &str, nonce: &str) -> Result<(), String> {
     let (claimed, running) = claims.get_mut(project).ok_or(ERROR)?;
     if *running || claimed != nonce { return Err(ERROR.into()); }
@@ -864,9 +1030,9 @@ fn start_named_image_move_claim(claims: &mut NamedImageMoveClaims, project: &str
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 struct NamedImageMoveWorker { project: String, nonce: String }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 impl Drop for NamedImageMoveWorker {
     fn drop(&mut self) {
         if let Ok(mut claims) = NAMED_IMAGE_MOVES.lock() {
@@ -880,11 +1046,11 @@ impl Drop for NamedImageMoveWorker {
 #[tauri::command]
 pub async fn relocate_native_named_image<R: Runtime>(webview: Webview<R>, project_id: String,
     action: String, nonce: Option<String>, source: Option<String>, target: Option<String>,
-    bytes: Option<u64>, sha256: Option<String>) -> Result<(), String> {
+    bytes: Option<u64>, sha256: Option<String>) -> Result<Option<bool>, String> {
     ensure_trusted_caller(&webview)?;
     if webview.label() != "main" || !valid_id(&project_id, "p2")
         || nonce.as_ref().is_some_and(|n| !valid_id(&format!("p2-{n}"), "p2")) { return Err(ERROR.into()); }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
         if action == "claim" || action == "recover" {
             if source.is_some() || target.is_some() || bytes.is_some() || sha256.is_some()
@@ -892,14 +1058,29 @@ pub async fn relocate_native_named_image<R: Runtime>(webview: Webview<R>, projec
             return crate::io_queue::NATIVE_WRITE.run(ERROR, move || {
                 media_root(&webview, &project_id, false, false, None)?;
                 let mut claims = NAMED_IMAGE_MOVES.lock().map_err(|_| ERROR)?;
-                change_named_image_move_claim(&mut claims, &project_id, nonce.as_deref())
+                change_named_image_move_claim(&mut claims, &project_id, nonce.as_deref()).map(|_| None)
             }).await;
         }
-        if !matches!(action.as_str(), "move" | "trash" | "restore" | "verify-trash") { return Err(ERROR.into()); }
-        let (source, target, bytes, sha256, nonce) = (
-            source.ok_or(ERROR)?, target.ok_or(ERROR)?, bytes.ok_or(ERROR)?, sha256.ok_or(ERROR)?, nonce.ok_or(ERROR)?,
+        let (source, target, bytes, sha256) = (
+            source.ok_or(ERROR)?, target.ok_or(ERROR)?, bytes.ok_or(ERROR)?, sha256.ok_or(ERROR)?,
         );
-        if !safe_named_image_move_pair(&action, &source, &target) { return Err(ERROR.into()); }
+        if !valid_named_media_request(&action, &source, &target, bytes, &sha256) { return Err(ERROR.into()); }
+        // Unix glob grants intentionally omit dot directories. Only this typed,
+        // project-bound status read may run without a live renderer move claim.
+        #[cfg(unix)]
+        if action == "inspect-trash" {
+            if nonce.is_some() { return Err(ERROR.into()); }
+            return crate::io_queue::NATIVE_WRITE.run(ERROR, move || {
+                let root = media_root(&webview, &project_id, false, false, None)?;
+                unix_io::inspect_named_trash(Path::new(&root), &source, bytes, || {
+                    if media_root(&webview, &project_id, false, false, None)? != root { return Err(ERROR.into()); }
+                    Ok(())
+                }).map(Some)
+            }).await;
+        }
+        #[cfg(windows)]
+        if matches!(action.as_str(), "prepare-trash" | "inspect-trash") { return Err(ERROR.into()); }
+        let nonce = nonce.ok_or(ERROR)?;
         let worker = {
             let mut claims = NAMED_IMAGE_MOVES.lock().map_err(|_| ERROR)?;
             start_named_image_move_claim(&mut claims, &project_id, &nonce)?;
@@ -909,14 +1090,139 @@ pub async fn relocate_native_named_image<R: Runtime>(webview: Webview<R>, projec
             // This guard survives a caller disconnect/WebView reload.
             let worker = worker;
             let root = media_root(&webview, &worker.project, false, false, None)?;
-            move_verified_named_image(Path::new(&root), &action, &source, &target, bytes, &sha256, || {
+            let verify_owner = || {
                 if media_root(&webview, &worker.project, false, false, None)? != root { return Err(ERROR.into()); }
                 Ok(())
-            })
+            };
+            #[cfg(unix)]
+            if action == "prepare-trash" {
+                return unix_io::prepare_named_trash(Path::new(&root), verify_owner).map(|_| None);
+            }
+            move_verified_named_image(Path::new(&root), &action, &source, &target, bytes, &sha256, verify_owner)
+                .map(|_| None)
         }).await;
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))))]
     { let _ = (action, source, target, bytes, sha256); Err(ERROR.into()) }
+}
+
+// 普通节点附件没有生成任务的回执。只接收项目相对路径，原生计算凭据，
+// 让暂存名同时绑定作品、原位置和内容。不能用它恢复其他记录或移动目录。
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NodeTrashProof {
+    staged_name: String,
+    bytes: u64,
+    sha256: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
+pub enum NodeTrashRequest {
+    Prepare {},
+    Stage { proof: NodeTrashProof },
+    Restore { proof: NodeTrashProof },
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum NodeTrashResult {
+    Prepared { proof: NodeTrashProof },
+    Staged,
+    Restored,
+    Untracked,
+    Occupied,
+}
+
+fn safe_node_attachment(path: &str) -> bool {
+    const EXTENSIONS: &[&str] = &[
+        "png", "jpg", "jpeg", "webp", "gif", "svg", "avif", "bmp", "tif", "tiff", "heic", "heif",
+        "mp4", "mov", "mkv", "webm", "m4v", "avi", "mp3", "wav", "m4a", "ogg", "opus", "aac",
+        "flac", "pcm", "txt", "md", "srt", "vtt",
+    ];
+    if path.len() > 512 || path.split('/').count() > 2 {
+        return false;
+    }
+    if !path.split('/').all(|part| {
+        safe_named_media_component(part)
+            && !reserved_device_name(part)
+            && !matches!(
+                part.to_ascii_lowercase().as_str(),
+                "director"
+                    | "agent-results"
+                    | "agent-teams"
+                    | "asset-image-references"
+                    | "project.aicproj"
+            )
+    }) {
+        return false;
+    }
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+#[tauri::command]
+pub async fn recycle_native_node_file<R: Runtime>(
+    webview: Webview<R>,
+    project_id: String,
+    original_relative_path: String,
+    request: NodeTrashRequest,
+) -> Result<NodeTrashResult, String> {
+    ensure_trusted_caller(&webview).map_err(|_| ERROR)?;
+    if webview.label() != "main"
+        || !valid_id(&project_id, "p2")
+        || !safe_node_attachment(&original_relative_path)
+    {
+        return Err(ERROR.into());
+    }
+    #[cfg(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    ))]
+    {
+        crate::io_queue::NATIVE_WRITE
+            .run(ERROR, move || {
+                let root = media_root(&webview, &project_id, false, false, None)?;
+                let parent = Path::new(&root);
+                let original = parent.join(&original_relative_path);
+                let verify = || {
+                    if media_root(&webview, &project_id, false, false, None)? != root
+                        || authorize_path(
+                            webview.app_handle(),
+                            original.to_str().ok_or(ERROR)?,
+                            PathAccess::Write,
+                        )
+                        .map_err(|_| ERROR)?
+                            != original
+                    {
+                        return Err(ERROR.into());
+                    }
+                    Ok(())
+                };
+                unix_io::recycle_node_file(
+                    parent,
+                    &project_id,
+                    &original_relative_path,
+                    request,
+                    verify,
+                )
+            })
+            .await
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )))]
+    {
+        let _ = request;
+        Err(ERROR.into())
+    }
 }
 
 /// Old builds could leave a short write under the final digest. Preserve only a verified
@@ -1050,7 +1356,7 @@ mod unix_io {
         Ok(unsafe { File::from_raw_fd(descriptor) })
     }
 
-    fn same_file(left: &File, right: &File) -> Result<bool, String> {
+    pub(super) fn same_file(left: &File, right: &File) -> Result<bool, String> {
         let left = left.metadata().map_err(|_| ERROR)?;
         let right = right.metadata().map_err(|_| ERROR)?;
         Ok(left.dev() == right.dev() && left.ino() == right.ino())
@@ -1089,6 +1395,24 @@ mod unix_io {
             Ok(Self { path: path.to_owned(), chain: open_chain(path)? })
         }
 
+        pub(super) fn workspace_child(&self, name: &OsStr, create: bool) -> Result<Self, String> {
+            let child = component(name)?;
+            self.verify()?;
+            if create {
+                // SAFETY: name is a single checked component and the parent stays open.
+                let status = unsafe { mkdirat(self.directory().as_raw_fd(), child.as_ptr(), 0o700) };
+                if status != 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(ERROR.into());
+                }
+                if status == 0 { self.sync().map_err(|_| ERROR)?; }
+            }
+            let handle = open_at(self.directory(), name, DIRECTORY, false).map_err(|_| ERROR)?;
+            let folder = Self::open(&self.path.join(name))?;
+            self.verify()?;
+            if !same_file(&handle, folder.directory())? { return Err(ERROR.into()); }
+            Ok(folder)
+        }
+
         fn directory(&self) -> &File {
             self.chain.last().expect("open_chain always retains the root directory")
         }
@@ -1120,14 +1444,19 @@ mod unix_io {
         }
 
         pub(crate) fn rename_file(&self, from: &OsStr, to: &OsStr, exchange: bool) -> Result<(), String> {
+            self.rename_to(from, self, to, exchange)
+        }
+
+        fn rename_to(&self, from: &OsStr, target: &Self, to: &OsStr, exchange: bool) -> Result<(), String> {
             let from = component(from)?;
             let to = component(to)?;
             let directory = self.directory().as_raw_fd();
-            // SAFETY: Both names are validated and relative to the same live directory.
+            let destination = target.directory().as_raw_fd();
+            // SAFETY: Both names are validated single components and both directories remain open.
             #[cfg(target_os = "macos")]
-            let result = unsafe { renameatx_np(directory, from.as_ptr(), directory, to.as_ptr(), if exchange { 0x2 } else { 0x4 }) };
+            let result = unsafe { renameatx_np(directory, from.as_ptr(), destination, to.as_ptr(), if exchange { 0x2 } else { 0x4 }) };
             #[cfg(target_os = "linux")]
-            let result = unsafe { renameat2(directory, from.as_ptr(), directory, to.as_ptr(), if exchange { 2 } else { 1 }) };
+            let result = unsafe { renameat2(directory, from.as_ptr(), destination, to.as_ptr(), if exchange { 2 } else { 1 }) };
             if result != 0 { return Err(ERROR.into()); }
             Ok(())
         }
@@ -1221,10 +1550,228 @@ mod unix_io {
         result
     }
 
-    fn regular_metadata(file: &File, limit: u64) -> Result<fs::Metadata, String> {
+    pub(super) fn regular_metadata(file: &File, limit: u64) -> Result<fs::Metadata, String> {
         let metadata = file.metadata().map_err(|_| ERROR)?;
         if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() > limit { return Err(ERROR.into()); }
         Ok(metadata)
+    }
+
+    pub(super) fn prepare_named_trash(root: &Path, verify_owner: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        let parent = AnchoredDirectory::open(root)?;
+        verify_owner()?;
+        parent.verify()?;
+        let name = OsStr::new(".trash");
+        let component = component(name)?;
+        // SAFETY: the parent stays open and the only name accepted here is the fixed child ".trash".
+        if unsafe { mkdirat(parent.directory().as_raw_fd(), component.as_ptr(), 0o700) } != 0
+            && std::io::Error::last_os_error().kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(ERROR.into());
+        }
+        let folder = open_at(parent.directory(), name, DIRECTORY, false).map_err(|_| ERROR)?;
+        parent.sync().map_err(|_| ERROR)?;
+        parent.verify()?;
+        let current = open_at(parent.directory(), name, DIRECTORY, false).map_err(|_| ERROR)?;
+        if !same_file(&folder, &current)? { return Err(ERROR.into()); }
+        Ok(())
+    }
+
+    fn optional_trash_entry(folder: &File, name: &OsStr, flags: c_int) -> Result<Option<File>, String> {
+        match open_at(folder, name, flags, false) {
+            Ok(file) => Ok(Some(file)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(ERROR.into()),
+        }
+    }
+
+    // History needs the same presence and size information as lstat. The move,
+    // restore and lost-reply verification paths separately check the full digest.
+    pub(super) fn inspect_named_trash(root: &Path, staged: &str, bytes: u64,
+        verify_owner: impl FnOnce() -> Result<(), String>) -> Result<bool, String> {
+        let parent = AnchoredDirectory::open(root)?;
+        let trash = OsStr::new(".trash");
+        let name = OsStr::new(staged.strip_prefix(".trash/").ok_or(ERROR)?);
+        let folder = optional_trash_entry(parent.directory(), trash, DIRECTORY)?;
+        let opened = folder.as_ref().map(|f| optional_trash_entry(f, name, 0)).transpose()?.flatten();
+        verify_owner()?;
+        parent.verify()?;
+        let current = optional_trash_entry(parent.directory(), trash, DIRECTORY)?;
+        match (&folder, &current) {
+            (None, None) => return Ok(false),
+            (Some(before), Some(after)) if same_file(before, after)? => {}
+            _ => return Err(ERROR.into()),
+        }
+        let found = optional_trash_entry(current.as_ref().ok_or(ERROR)?, name, 0)?;
+        match (opened, found) {
+            (None, None) => Ok(false),
+            (Some(before), Some(after)) if same_file(&before, &after)? && regular_metadata(&after, bytes)?.len() == bytes => Ok(true),
+            _ => Err(ERROR.into()),
+        }
+    }
+
+    pub(super) fn move_named_file(from: &Path, to: &Path, verify_only: bool, bytes: u64, sha256: &str,
+        verify_owner: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        let source = AnchoredDirectory::open(from.parent().ok_or(ERROR)?)?;
+        let target = AnchoredDirectory::open(to.parent().ok_or(ERROR)?)?;
+        let original = from.file_name().ok_or(ERROR)?;
+        let destination = to.file_name().ok_or(ERROR)?;
+        let mut file = source.open_file(original).map_err(|_| ERROR)?;
+        let before = regular_metadata(&file, bytes)?;
+        if before.len() != bytes { return Err(ERROR.into()); }
+        FileExt::try_lock_exclusive(&file).map_err(|_| ERROR)?;
+        verify_named_media_bytes(&mut file, bytes, sha256)?;
+
+        // Unix locks are advisory. Recheck every directory and the pinned inode at
+        // both names around the exclusive rename. Only the rename may change ctime.
+        let verify_entry = |folder: &AnchoredDirectory, name: &OsStr, renamed: bool| -> Result<(), String> {
+            source.verify()?;
+            target.verify()?;
+            let current = folder.open_file(name).map_err(|_| ERROR)?;
+            let now = regular_metadata(&current, bytes)?;
+            if !same_file(&file, &current)? || now.len() != bytes
+                || (now.mtime(), now.mtime_nsec()) != (before.mtime(), before.mtime_nsec())
+                || (!renamed && (now.ctime(), now.ctime_nsec()) != (before.ctime(), before.ctime_nsec())) {
+                return Err(ERROR.into());
+            }
+            Ok(())
+        };
+        verify_owner()?;
+        verify_entry(&source, original, false)?;
+        if verify_only { return Ok(()); }
+        source.rename_to(original, &target, destination, false)?;
+        target.sync().map_err(|_| ERROR)?;
+        if source.path != target.path { source.sync().map_err(|_| ERROR)?; }
+        verify_entry(&target, destination, true)
+    }
+
+    const NODE_FILE_LIMIT: u64 = 512 << 20;
+
+    fn node_trash_name(
+        id: &str,
+        project: &str,
+        relative: &str,
+        bytes: u64,
+        digest: &str,
+    ) -> String {
+        let binding = Sha256::digest(format!(
+            "node-v1\0{id}\0{project}\0{relative}\0{bytes}\0{digest}"
+        ));
+        format!("native-node-{id}-{binding:x}")
+    }
+
+    fn verify_node_proof(
+        proof: &NodeTrashProof,
+        project: &str,
+        relative: &str,
+    ) -> Result<(), String> {
+        let hex = |s: &str| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        let (id, _) = proof
+            .staged_name
+            .strip_prefix("native-node-")
+            .and_then(|s| s.rsplit_once('-'))
+            .ok_or(ERROR)?;
+        let (stamp, nonce) = id.split_once('-').ok_or(ERROR)?;
+        if !(1..=16).contains(&stamp.len())
+            || !stamp.bytes().all(|b| b.is_ascii_digit())
+            || !hex(nonce)
+            || !hex(&proof.sha256)
+            || !(1..=NODE_FILE_LIMIT).contains(&proof.bytes)
+            || proof.staged_name
+                != node_trash_name(id, project, relative, proof.bytes, &proof.sha256)
+        {
+            return Err(ERROR.into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn recycle_node_file(
+        root: &Path,
+        project: &str,
+        relative: &str,
+        request: NodeTrashRequest,
+        verify_owner: impl Fn() -> Result<(), String>,
+    ) -> Result<NodeTrashResult, String> {
+        if !valid_id(project, "p2") || !safe_node_attachment(relative) {
+            return Err(ERROR.into());
+        }
+        verify_owner()?;
+        let original = root.join(relative);
+        match request {
+            NodeTrashRequest::Prepare {} => {
+                let source = AnchoredDirectory::open(original.parent().ok_or(ERROR)?)?;
+                let file = source
+                    .open_file(original.file_name().ok_or(ERROR)?)
+                    .map_err(|_| ERROR)?;
+                let bytes = regular_metadata(&file, NODE_FILE_LIMIT)?.len();
+                if bytes == 0 {
+                    return Err(ERROR.into());
+                }
+                let mut digest = Sha256::new();
+                let read =
+                    std::io::copy(&mut file.take(bytes + 1), &mut digest).map_err(|_| ERROR)?;
+                if read != bytes {
+                    return Err(ERROR.into());
+                }
+                source.verify()?;
+                verify_owner()?;
+                let sha256 = format!("{:x}", digest.finalize());
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|_| ERROR)?
+                    .as_millis();
+                let nonce = crate::comfyui::media_source::new_id().map_err(|_| ERROR)?;
+                let staged_name = node_trash_name(
+                    &format!("{stamp}-{nonce}"),
+                    project,
+                    relative,
+                    bytes,
+                    &sha256,
+                );
+                Ok(NodeTrashResult::Prepared {
+                    proof: NodeTrashProof {
+                        staged_name,
+                        bytes,
+                        sha256,
+                    },
+                })
+            }
+            NodeTrashRequest::Stage { proof } => {
+                verify_node_proof(&proof, project, relative)?;
+                prepare_named_trash(root, &verify_owner)?;
+                let staged = root.join(".trash").join(&proof.staged_name);
+                move_named_file(
+                    &original,
+                    &staged,
+                    false,
+                    proof.bytes,
+                    &proof.sha256,
+                    verify_owner,
+                )?;
+                Ok(NodeTrashResult::Staged)
+            }
+            NodeTrashRequest::Restore { proof } => {
+                verify_node_proof(&proof, project, relative)?;
+                let staged = format!(".trash/{}", proof.staged_name);
+                if !inspect_named_trash(root, &staged, proof.bytes, &verify_owner)? {
+                    return Ok(NodeTrashResult::Untracked);
+                }
+                if original.try_exists().map_err(|_| ERROR)? {
+                    return Ok(NodeTrashResult::Occupied);
+                }
+                move_named_file(
+                    &root.join(staged),
+                    &original,
+                    false,
+                    proof.bytes,
+                    &proof.sha256,
+                    verify_owner,
+                )?;
+                Ok(NodeTrashResult::Restored)
+            }
+        }
     }
 
     fn read_binding_file(file: &mut File) -> Result<Binding, String> {
@@ -1236,20 +1783,53 @@ mod unix_io {
         serde_json::from_slice(&bytes).map_err(|_| ERROR.into())
     }
 
+    enum AnchoredMarker {
+        Legacy(Binding),
+        FolderManifest(String),
+    }
+
+    fn read_folder_manifest_project_id(file: &mut File) -> Result<String, String> {
+        let before = regular_metadata(file, 64 * 1024)?;
+        if before.len() == 0 { return Err(ERROR.into()); }
+        file.seek(SeekFrom::Start(0)).map_err(|_| ERROR)?;
+        let mut bytes = Vec::new();
+        (&mut *file).take(64 * 1024 + 1).read_to_end(&mut bytes).map_err(|_| ERROR)?;
+        if bytes.len() as u64 != before.len() || regular_metadata(file, 64 * 1024)?.len() != before.len() {
+            return Err(ERROR.into());
+        }
+        let manifest: crate::project_store::manifest::ProjectManifest =
+            serde_json::from_slice(&bytes).map_err(|_| ERROR)?;
+        manifest.validate().map_err(|_| ERROR)?;
+        Ok(manifest.project_id)
+    }
+
     pub(super) struct Directory {
         path: PathBuf,
         chain: Vec<File>,
         media: File,
         marker: File,
-        binding: Binding,
+        marker_name: &'static str,
+        binding: AnchoredMarker,
     }
 
     impl Directory {
         pub(super) fn open(path: &Path, create: bool) -> Result<Self, String> {
             let chain = open_chain(path)?;
             let root = chain.last().ok_or(ERROR)?;
-            let mut marker = open_at(root, OsStr::new(".ai-canvas-native-project.json"), 0, false).map_err(|_| ERROR)?;
-            let binding = read_binding_file(&mut marker)?;
+            let (marker, marker_name, binding) =
+                match open_at(root, OsStr::new("project.aicproj"), 0, false) {
+                    Ok(mut file) => {
+                        let pid = read_folder_manifest_project_id(&mut file)?;
+                        (file, "project.aicproj", AnchoredMarker::FolderManifest(pid))
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        let mut file = open_at(root, OsStr::new(".ai-canvas-native-project.json"), 0, false)
+                            .map_err(|_| ERROR)?;
+                        let legacy = read_binding_file(&mut file)?;
+                        (file, ".ai-canvas-native-project.json", AnchoredMarker::Legacy(legacy))
+                    }
+                    Err(_) => return Err(ERROR.into()),
+                };
             if create {
                 let name = component(OsStr::new("media"))?;
                 // SAFETY: root remains owned by chain and name is one validated component.
@@ -1257,7 +1837,7 @@ mod unix_io {
                     && std::io::Error::last_os_error().kind() != std::io::ErrorKind::AlreadyExists { return Err(ERROR.into()); }
             }
             let media = open_at(root, OsStr::new("media"), DIRECTORY, false).map_err(|_| ERROR)?;
-            let directory = Self { path: path.to_owned(), chain, media, marker, binding };
+            let directory = Self { path: path.to_owned(), chain, media, marker, marker_name, binding };
             directory.verify()?;
             if create { directory.chain.last().ok_or(ERROR)?.sync_all().map_err(|_| ERROR)?; }
             Ok(directory)
@@ -1270,8 +1850,18 @@ mod unix_io {
             let root = self.chain.last().ok_or(ERROR)?;
             let current_media = open_at(root, OsStr::new("media"), DIRECTORY, false).map_err(|_| ERROR)?;
             if !same_file(&self.media, &current_media)? { return Err(ERROR.into()); }
-            let mut marker = open_at(root, OsStr::new(".ai-canvas-native-project.json"), 0, false).map_err(|_| ERROR)?;
-            if !same_file(&self.marker, &marker)? || read_binding_file(&mut marker)? != self.binding { return Err(ERROR.into()); }
+            let mut marker = open_at(root, OsStr::new(self.marker_name), 0, false).map_err(|_| ERROR)?;
+            if !same_file(&self.marker, &marker)? { return Err(ERROR.into()); }
+            match &self.binding {
+                AnchoredMarker::Legacy(expected) => {
+                    if read_binding_file(&mut marker)? != *expected { return Err(ERROR.into()); }
+                }
+                AnchoredMarker::FolderManifest(expected_pid) => {
+                    if read_folder_manifest_project_id(&mut marker)? != *expected_pid {
+                        return Err(ERROR.into());
+                    }
+                }
+            }
             Ok(())
         }
 
@@ -1338,17 +1928,34 @@ mod unix_io {
         }
     }
 
-    pub(super) fn with_directory<R: Runtime, T>(webview: &Webview<R>, project_id: &str, create: bool,
-        work: impl FnOnce(&Directory) -> Result<T, String>) -> Result<T, String> {
-        let root = PathBuf::from(media_root(webview, project_id, false, false, None)?);
-        let directory = Directory::open(&root, create)?;
-        if media_root(webview, project_id, false, false, None)? != root.to_str().ok_or(ERROR)? { return Err(ERROR.into()); }
+    pub(super) fn with_verified_directory<T>(
+        root: &Path,
+        create: bool,
+        verify_owner: impl Fn() -> Result<(), String>,
+        work: impl FnOnce(&Directory) -> Result<T, String>,
+    ) -> Result<T, String> {
+        // 保持清单身份稳定直到最后一次归属复核。外部替换仍由原有文件和目录校验拒绝。
+        let gate = crate::project_store::manifest::manifest_gate(root).map_err(|_| ERROR)?;
+        let _guard = gate.read().map_err(|_| ERROR)?;
+        let directory = Directory::open(root, create)?;
+        verify_owner()?;
         directory.verify()?;
         let result = work(&directory)?;
         directory.verify()?;
-        if media_root(webview, project_id, false, false, None)? != root.to_str().ok_or(ERROR)? { return Err(ERROR.into()); }
+        verify_owner()?;
         directory.verify()?;
         Ok(result)
+    }
+
+    pub(super) fn with_directory<R: Runtime, T>(webview: &Webview<R>, project_id: &str, create: bool,
+        work: impl FnOnce(&Directory) -> Result<T, String>) -> Result<T, String> {
+        let root = PathBuf::from(media_root(webview, project_id, false, false, None)?);
+        with_verified_directory(&root, create, || {
+            if media_root(webview, project_id, false, false, None)? != root.to_str().ok_or(ERROR)? {
+                return Err(ERROR.into());
+            }
+            Ok(())
+        }, work)
     }
 }
 
@@ -1377,6 +1984,9 @@ pub(crate) fn write_native_project_media<R: Runtime>(webview: Webview<R>, projec
     #[cfg(not(any(windows, target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))))]
     { let _ = (webview, project_id, name, reference); Err(ERROR.into()) }
 }
+
+#[path = "native_project_media/agent_workspace.rs"]
+pub mod agent_workspace;
 
 #[path = "native_project_media/transport.rs"]
 mod transport;
@@ -1408,7 +2018,7 @@ pub(crate) mod ipc {
     #[tauri::command]
     pub async fn resolve_native_project_media_root<R: Runtime>(webview: Webview<R>, project_id: String) -> Result<String, String> {
         ensure_trusted_caller(&webview).map_err(|_| ERROR)?;
-        crate::io_queue::ROOT_PROBE.probe(ERROR, move || query_storage(&webview, || super::resolve_native_project_media_root(webview.clone(), project_id))).await
+        crate::io_queue::ROOT_PROBE.probe(ERROR, move || query_project_storage(&webview, &project_id, || super::resolve_native_project_media_root(webview.clone(), project_id.clone()))).await
     }
 
     #[tauri::command]

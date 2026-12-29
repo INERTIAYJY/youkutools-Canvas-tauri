@@ -51,7 +51,7 @@ async function save() {
 function savedVideoCatalog(cacheMissingSelected = false) {
   const id = 'relay-saved-video';
   const catalogModels = structuredClone(props.presetModels.filter((model) => model.category === 'video'
-    && !['sd-2.5-c2', 'sd-2.5-c3'].includes(model.id))).map((model) => ({ ...model, provider: id }));
+    && !['sd-2.5-c2', 'sd-2.5-c3', 'sd-2.6-c3'].includes(model.id))).map((model) => ({ ...model, provider: id }));
   expect(catalogModels).toHaveLength(11);
   const cached = catalogModels.find((model) => model.id === 'sd-2.0-A')!;
   cached.name = '缓存自定义 A'; cached.categoryManual = true;
@@ -76,6 +76,19 @@ beforeEach(() => {
 });
 
 describe('万象分组连接', () => {
+  it('只改合并系统提示词时也保留分组草稿和原启用模型', async () => {
+    const original = { name: 'Claude', catalogId: 'relayonapi', relayonGroup: 'Claudekiro号池',
+      apiKey: 'saved-key', mergeSystemMessages: true };
+    props.providerConfigs = { 'relay-text': original };
+    render();
+    const control = field('合并系统提示词 Claudekiro号池');
+    expect(control.props['aria-checked']).toBe(true);
+    (control.props.onClick as () => void)(); render();
+    expect(field('编辑模型参数 relay-text').props.disabled).toBe(true);
+    await save();
+    expect(props.onSave).toHaveBeenCalledExactlyOnceWith({ 'relay-text': { ...original, mergeSystemMessages: false } });
+  });
+
   it('旧 Claude 分组可在当前分组下拉取，保存时保留原连接 ID、Key 和已选配置', async () => {
     const id = 'relayon-legacy-claude';
     const selected = { id: 'claude-opus-5-5', name: '手工 Claude 名称', category: 'text' as const, provider: id,
@@ -163,7 +176,7 @@ describe('万象分组连接', () => {
     const { original, before } = savedVideoCatalog();
     render();
     for (const model of original.selectedModels) expect(field(`启用 video ${model.id}`).props.checked).toBe(true);
-    for (const id of ['sd-2.5-c2', 'sd-2.5-c3']) expect(field(`启用 video ${id}`).props.checked).toBe(false);
+    for (const id of ['sd-2.5-c2', 'sd-2.5-c3', 'sd-2.6-c3']) expect(field(`启用 video ${id}`).props.checked).toBe(false);
     expect(driver.catalog).not.toHaveBeenCalled();
     expect(props.onSave).not.toHaveBeenCalled();
     const cancel = elements(tree).find((item) => item.type === AnimatedButton && item.props.children === '取消')!;

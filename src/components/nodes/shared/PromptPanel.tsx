@@ -56,7 +56,7 @@ import type { AudioGenerationPurpose } from '../../../types/media';
 import { useT } from '../../../i18n';
 import CloudWorkflowParamSelector from './CloudWorkflowParamSelector';
 import { DREAMINA_IMAGE_RATIOS, getDreaminaImageModel } from '../../../services/ai/dreaminaModels';
-import { resolveAudioParameterCapability, resolveImageOutputsPerJob, resolveImageParameterCapability } from '../../../services/ai/mediaModelCapabilities';
+import { imageSizeRequiresFixedRatio, resolveAudioParameterCapability, resolveImageOutputsPerJob, resolveImageParameterCapability } from '../../../services/ai/mediaModelCapabilities';
 import { getProviderDefinition } from '../../../services/ai/providerCatalogService';
 import { getPromptSubmitShortcutHint, normalizePromptSubmitShortcut } from '../../../utils/promptSubmitShortcut';
 
@@ -617,6 +617,7 @@ export default function PromptPanel({
   const effectivePlaceholder = `${placeholderText}\n${getPromptSubmitShortcutHint(submitShortcut)}`;
   const [focused, setFocused] = useState(false);
   const [slashOpen, setSlashOpen] = useState(false);
+  const [slashViaKeyboard, setSlashViaKeyboard] = useState(false);
   const [skillManagerOpen, setSkillManagerOpen] = useState(false);
   const [slashAnchor, setSlashAnchor] = useState<HTMLElement | null>(null);
   const slashBtnRef = useRef<HTMLButtonElement>(null);
@@ -664,7 +665,10 @@ export default function PromptPanel({
   const imageRatioValues = dreaminaImageModel
     ? DREAMINA_IMAGE_RATIOS
     : imageCapability?.ratios?.filter((ratio) => ratio !== 'auto');
-  const imageSupportsAdaptive = !dreaminaImageModel && (
+  const requiresFixedRatio = !!imageCapability?.autoRatioResolution
+    && imageSizeRequiresFixedRatio(imageCapability.autoRatioResolution, imageSize);
+  const useSquareRatio = requiresFixedRatio && (!aspectRatio || aspectRatio === 'auto' || aspectRatio === '自适应');
+  const imageSupportsAdaptive = !dreaminaImageModel && !requiresFixedRatio && (
     !imageCapability
     || imageCapability.defaultRatio === 'auto'
     || imageCapability.ratios?.includes('auto') === true
@@ -681,6 +685,8 @@ export default function PromptPanel({
         ?? imageResolutions.find((size) => size.toLowerCase() === '2k')
         ?? imageResolutions[0];
       onChangeImageSize?.(fallback);
+    } else if (useSquareRatio) {
+      onChangeAspectRatio?.('1:1');
     }
     const qualities = selectedWorkflowId ? undefined : imageCapability?.qualities;
     const selectedQuality = qualities?.find((quality) => quality.toLowerCase() === imageQuality?.toLowerCase())
@@ -705,6 +711,8 @@ export default function PromptPanel({
     imageQuality,
     imageBackground,
     selectedWorkflowId,
+    useSquareRatio,
+    onChangeAspectRatio,
     onChangeImageSize,
     onChangeImageQuality,
     onChangeImageBackground,
@@ -891,12 +899,14 @@ export default function PromptPanel({
 
   const handleEditorSlash = useCallback(() => {
     setSlashAnchor(promptInputRef.current);
+    setSlashViaKeyboard(true);
     setSlashOpen(true);
   }, []);
 
   const handleButtonSlash = useCallback((e: React.MouseEvent) => {
     e.stopPropagation();
     setSlashAnchor(slashBtnRef.current);
+    setSlashViaKeyboard(false);
     setSlashOpen((open) => !open);
   }, []);
 
@@ -997,7 +1007,8 @@ export default function PromptPanel({
   const cloudWorkflow = runninghubWorkflow ?? (workflowApi?.workflowApi?.version === 2 ? workflowApi : undefined);
   const parameterWorkflow = cloudWorkflow ?? workflows.find((workflow) => workflow.id === selectedWorkflowId
     && (!workflow.adapterType || workflow.adapterType === 'comfyui'));
-  const usesComfyVideoParameters = nodeType === 'ai-video' && Boolean(parameterWorkflow && !cloudWorkflow && onWorkflowInputsChange);
+  const usesComfyParameters = Boolean(parameterWorkflow && !cloudWorkflow && onWorkflowInputsChange);
+  const usesComfyVideoParameters = nodeType === 'ai-video' && usesComfyParameters;
   const renderVideoParameters = (inlineFields?: ComfyVideoParameterFields) => (
     <VideoParamSelector
       provider={selectedProvider}
@@ -1198,7 +1209,7 @@ export default function PromptPanel({
               } : undefined} />
           )}
 
-          {nodeType === 'ai-image' && !runninghubWorkflow && !runninghubModel && !workflowApi && (
+          {nodeType === 'ai-image' && !usesComfyParameters && !runninghubWorkflow && !runninghubModel && !workflowApi && (
             imageNeedsParameterSettings && imageSettingsModel ? (
               <AnimatedButton type="button" className="img-pill-btn" disabled={isGenerating}
                 aria-label={t('打开 {name} 图片参数设置', { name: imageSettingsModel.name })}
@@ -1222,7 +1233,7 @@ export default function PromptPanel({
                 imageOutputParameters={imageOutputParameters}
                 imageOutputCapability={selectedWorkflowId ? undefined : imageCapability}
                 onChangeImageOutputParameters={onChangeImageOutputParameters}
-                aspectRatio={imageRatioValues?.length === 0 && !imageSupportsAdaptive ? t('比例待确认') : aspectRatio}
+                aspectRatio={useSquareRatio ? '1:1' : imageRatioValues?.length === 0 && !imageSupportsAdaptive ? t('比例待确认') : aspectRatio}
                 onChangeImageSize={onChangeImageSize || (() => {})}
                 onChangeImageQuality={onChangeImageQuality}
                 onChangeImageBackground={onChangeImageBackground}
@@ -1454,6 +1465,7 @@ export default function PromptPanel({
         onManageSkills={handleManageSkills}
         onClose={() => setSlashOpen(false)}
         onManagePresets={handleManagePresets}
+        openedByKeyboard={slashViaKeyboard}
       />
     )}
     <SkillManager open={skillManagerOpen} onClose={() => setSkillManagerOpen(false)} />

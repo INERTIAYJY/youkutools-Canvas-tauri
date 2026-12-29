@@ -37,6 +37,43 @@ describe('shared image request dimensions', () => {
 });
 
 describe('真实连接的音频参数能力', () => {
+  it.each(['suno', 'suno-v6', 'suno-v6-wild', 'suno-v6-mini'])('APIMart %s 的标题和时长依赖自定义歌词，不展示 BPM 或分步写词', (id) => {
+    const config = { providers: {}, generalModels: [] };
+    const required = { title: true, lyrics: true, bpm: false, duration: true, autoGenerateLyrics: false,
+      allowDisableLegacyAutoLyrics: true, titleAndDurationRequireLyrics: true, titleMaxLength: 80, durationRange: { min: 10, max: 240 } };
+    for (const model of [id, `apimart/${id}`]) {
+      expect(resolveAudioParameterCapability(model, 'apimart', config)).toEqual({
+        kind: 'music', supportsVoiceReference: false, musicControls: required,
+      });
+      expect(resolveAudioParameterCapability(model, 'general', config)).toBeUndefined();
+    }
+    expect(resolveAudioParameterCapability(`other/${id}`, 'apimart', config)).toBeUndefined();
+    expect(resolveAudioParameterCapability(`${id}-other`, 'apimart', config)).toBeUndefined();
+  });
+
+  it('Lyria 保留 Flow Music 的 BPM 和时长，只有原版 Flow Music 可以先生成歌词', () => {
+    const config = { providers: {}, generalModels: [] };
+    const controls = { title: true, lyrics: true, bpm: true, duration: true };
+    expect(resolveAudioParameterCapability('apimart/flowmusic-lyria-3.5', 'apimart', config)?.musicControls)
+      .toEqual({ ...controls, autoGenerateLyrics: false, allowDisableLegacyAutoLyrics: true });
+    expect(resolveAudioParameterCapability('apimart/flowmusic', 'apimart', config)?.musicControls)
+      .toEqual({ ...controls, autoGenerateLyrics: true });
+  });
+
+  it.each(['gpt-4o-mini-tts', 'apimart/gpt-4o-mini-tts'])('仅 APIMart 语音 %s 沿用面板的六种音色和五种格式', (model) => {
+    const config = { providers: { apimart: { name: 'APIMart', apiKey: 'key' } }, generalModels: [] };
+    expect(resolveAudioParameterCapability(model, 'apimart', config)).toEqual({
+      kind: 'speech', voiceInput: 'select', supportsVoiceReference: false,
+      voices: ['alloy', 'echo', 'fable', 'onyx', 'nova', 'shimmer'], defaultVoice: 'alloy',
+      formats: ['wav', 'opus', 'aac', 'flac', 'pcm'], defaultFormat: 'wav',
+      speed: { min: 0.25, max: 4, step: 0.05, default: 1 },
+    });
+    expect(resolveAudioParameterCapability(model, 'general', config)).toBeUndefined();
+    expect(resolveAudioParameterCapability(model, 'other', config)).toBeUndefined();
+    expect(resolveAudioParameterCapability('other/gpt-4o-mini-tts', 'apimart', config)).toBeUndefined();
+    expect(resolveAudioParameterCapability(model + '-custom', 'apimart', config)).toBeUndefined();
+  });
+
   it.each(['speech-2.8-hd', 'speech-2.8-turbo'])('%s 的声音、格式与语速来自官方精确合同且不修改保存配置', (modelId) => {
     const config: Pick<AppConfig, 'providers' | 'generalModels'> = {
       providers: { official: { name: '自用 MiniMax', catalogId: 'minimax', apiKey: '' } },
@@ -320,7 +357,7 @@ describe('CCC 当前香蕉分辨率', () => {
     };
   }
 
-  it.each(['Nano-Banana-pro', 'Nano-Banana-2', 'Nano-Banana-2.1', 'nano-banana-pro', 'gemini-3-pro-image-preview'])(
+  it.each(['Nano-Banana-pro', 'Nano-Banana-2', 'Nano-Banana-2.1', 'Nano-Banana-3', 'nano-banana-pro', 'gemini-3-pro-image-preview'])(
     '%s 的 prompt-only 自定义协议不继承目录档位或比例，通用及直连一致', (modelId) => {
       const config = customCccConfig(modelId, { prompt: '{{prompt}}' });
       const saved = structuredClone(config);
@@ -387,9 +424,10 @@ describe('CCC 当前香蕉分辨率', () => {
     }
   });
 
-  it.each(['Nano-Banana-pro', 'Nano-Banana-2', 'Nano-Banana-2.1'])(
+  it.each(['Nano-Banana-pro', 'Nano-Banana-2', 'Nano-Banana-2.1', 'Nano-Banana-3'])(
     '%s 的通用与旧直连节点均从真实 CCC 目录显示三档', (modelId) => {
       const native = getProviderDefinition('cccapi')!.models!.find((model) => model.id === modelId)!;
+      expect(native, modelId).toBeDefined();
       const config: Pick<AppConfig, 'providers' | 'generalModels'> = {
         providers: { banana: { name: 'CCC 香蕉', apiKey: '', catalogId: 'cccapi', cccGroup: '🍌香蕉（官k）',
           selectedModels: [{ id: modelId, name: modelId, category: 'image', provider: 'banana',
@@ -412,7 +450,7 @@ describe('CCC 当前香蕉分辨率', () => {
   );
 
   it('显式自定义连接同名型号不继承 CCC 档位，包括连接名为 cccapi', () => {
-    for (const modelId of ['Nano-Banana-pro', 'Nano-Banana-2', 'Nano-Banana-2.1']) {
+    for (const modelId of ['Nano-Banana-pro', 'Nano-Banana-2', 'Nano-Banana-2.1', 'Nano-Banana-3']) {
       const config: Pick<AppConfig, 'providers' | 'generalModels'> = {
         providers: { cccapi: { name: '自己的接口', apiKey: '', catalogId: 'custom-openai' } },
         generalModels: [{ id: 'custom-banana', name: modelId, modelId, category: 'image', providerConfigId: 'cccapi' }],

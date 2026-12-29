@@ -1,12 +1,16 @@
 /**
  * AI 执行层共享类型，覆盖生成参数、模型协议、轮询映射以及各媒体结果结构。
  */
+import type { CodexTextScope } from '../services/ai/codexTextModel';
+
 export interface AIGenerateParams {
   prompt: string;
   model: string;      // model value (e.g. 'ppio/qwen/qwen3.5-397b-a17b')
   provider: string;   // provider id (e.g. 'ppio')
   /** 关联的节点 ID（用于中断恢复） */
   nodeId?: string;
+  /** 仅供本次 Codex 文字任务使用。指定节点只绑定上下文，不会追加未选中的连线素材。 */
+  codexScope?: CodexTextScope;
   /** 可选取消信号，仅用于当前调用，不持久化。 */
   signal?: AbortSignal;
   /** 追加到消息末尾的图片；文本/VLM 请求统一转换为受限 Base64 data URL。 */
@@ -252,8 +256,12 @@ export interface ReferenceAudioInputConstraints {
 
 /** 按视频操作或参考素材形态覆盖参数能力，避免把一个全局默认套给所有任务。 */
 export interface VideoParameterCapabilityOverride {
+  /** 当前输入模式或操作允许的分辨率子集。 */
+  resolutions?: string[];
   /** 当前输入模式允许的比例；缺省时继承模型级 ratios。 */
   ratios?: string[];
+  /** 指定分辨率下的完整比例列表，未列出的档位继续使用 ratios。 */
+  ratiosByResolution?: Record<string, string[]>;
   /** 当前输入模式未指定比例时的默认值；缺省时继承模型级 defaultRatio。 */
   defaultRatio?: string;
   /** 当前输入模式是否必须最终得到一个比例。 */
@@ -419,7 +427,19 @@ export interface AudioModelCapability {
   defaultFormat?: AudioOutputFormat;
   speed?: { min: number; max: number; step?: number; options?: number[]; default?: number };
   /** 明确声明普通音乐生成能接收哪些现有控件。 */
-  musicControls?: { title?: boolean; lyrics?: boolean; bpm?: boolean; duration?: boolean; autoGenerateLyrics?: boolean };
+  musicControls?: {
+    title?: boolean;
+    lyrics?: boolean;
+    bpm?: boolean;
+    duration?: boolean;
+    autoGenerateLyrics?: boolean;
+    /** 旧节点若仍开启分步写词，允许用户关闭并重新使用自己的歌词。 */
+    allowDisableLegacyAutoLyrics?: boolean;
+    /** 部分音乐模型只有自定义歌词模式才接受标题和时长。 */
+    titleAndDurationRequireLyrics?: boolean;
+    titleMaxLength?: number;
+    durationRange?: { min: number; max: number };
+  };
   /** 是否支持音色参考（连入的音频作为音色克隆）。当前 APIMart 两类均不支持。 */
   supportsVoiceReference?: boolean;
 }
@@ -491,6 +511,8 @@ export interface MediaTaskContext {
   deliveryMode?: 'node' | 'message' | 'node+message';
   canvasNodeId?: string;
   modelId?: string;
+  /** 插件宿主专用恢复身份。只保留目标节点和非敏感请求摘要，不授予画布写入权限。 */
+  pluginDelivery?: { anchorNodeId: string; requestId: string; pluginId?: string; toolId?: string };
   /** 剪辑转场使用独立跟踪 ID；锚点只供用户主动取回，不是画布写入授权。 */
   editorTransition?: {
     anchorNodeId: string;
@@ -534,6 +556,8 @@ export interface BatchImageResult {
   /** 固定多候选作业的图片交付总数；未声明时沿用 requestedCount。 */
   expectedOutputCount?: number;
   results: ImageGenerationResult[];
+  /** 独立子任务有缺口时，逐项指向原始零基位置。单任务多候选按返回次序。 */
+  outputIndexes?: number[];
   failedCount: number;
 }
 

@@ -15,6 +15,8 @@ const mocks = vi.hoisted(() => ({
     recordOutputHistory: vi.fn(), showToast: vi.fn(), mergeDramaExtract: vi.fn(),
     normalizeNativeMediaGenerationInputs: vi.fn(), projectExecutionContext: undefined as AppState['projectExecutionContext'] },
   generate: vi.fn(), persist: vi.fn(), guardFresh: true, completeGuard: vi.fn(),
+  scheduleLegacy: vi.fn(),
+  recordVideoSaveDiagnostic: vi.fn(),
   image: vi.fn(), imageBatch: vi.fn(), audio: vi.fn(), text: vi.fn(), textResult: vi.fn(), processText: vi.fn(), shotlist: vi.fn(), director: vi.fn(),
   prepareBatch: vi.fn(), applyBatch: vi.fn(), persistAudio: vi.fn(), completeComfy: vi.fn(), pauseComfy: vi.fn(),
   completeMedia: vi.fn(), pauseMedia: vi.fn(() => new Error('任务已保留')), endOperation: vi.fn(), registerOperation: vi.fn(), prepareMedia: vi.fn(),
@@ -51,7 +53,7 @@ vi.mock('../../src/services/onnxService', () => ({ createCharacterDirectionGrid:
 vi.mock('../../src/services/ai/videoRequestResolver', () => ({ resolveVideoSubmissionControls: (options: { seedanceDuration?: number }) => ({ seedanceDuration: options.seedanceDuration }) }));
 vi.mock('../../src/services/shotlistService', () => ({ generateShotlistRows: mocks.shotlist }));
 vi.mock('../../src/services/director/directorPrevisService', () => ({ generateDirectorPrevis: mocks.director }));
-vi.mock('../../src/services/workflowExecutionService', () => ({ isCloudWorkflow: () => false, getCloudWorkflowPersistedOutput: () => undefined }));
+vi.mock('../../src/services/workflowExecutionService', () => ({ isCloudWorkflow: () => false, savedWorkflowMedia: () => undefined }));
 vi.mock('../../src/services/workflowApi/workflowApiAdapter', () => ({ completeWorkflowApiNodeTask: vi.fn() }));
 vi.mock('../../src/services/ai/providers/runninghubWorkflow', () => ({ completeRunningHubNodeTask: vi.fn() }));
 vi.mock('../../src/services/canvasDerivationGuard', () => ({ registerCanvasDerivation: () => ({ key: 'guard' }),
@@ -59,6 +61,8 @@ vi.mock('../../src/services/canvasDerivationGuard', () => ({ registerCanvasDeriv
 vi.mock('../../src/services/videoBatchPlanning', () => ({ videoInputFingerprint: () => 'video-fingerprint',
   videoInputFingerprintMaterial: (node: { data: BaseNodeData }) => JSON.stringify([node.data.prompt, node.data.videoReferences]) }));
 vi.mock('../../src/services/pollManager', () => ({
+  updatePendingTask: (nodeId: string, _patch: unknown, taskId: string, attemptId: string, projectId: string) =>
+    ({ projectId, nodeId, taskId, attemptId }),
   prepareMediaNodeGeneration: mocks.prepareMedia, completeMediaNodeTask: mocks.completeMedia, pauseMediaTask: mocks.pauseMedia,
   registerMediaNodeOperation: mocks.registerOperation,
   isNativeMediaNodeBusy: () => false,
@@ -80,12 +84,15 @@ vi.mock('../../src/services/pollManager', () => ({
   prepareVideoNodeGeneration: vi.fn(), completeVideoNodeTask: vi.fn(), pauseVideoNodeTask: vi.fn(),
   beginComfyNodeDelivery: vi.fn(), completeComfyNodeTask: mocks.completeComfy, pauseComfyNodeDelivery: mocks.pauseComfy,
   getPendingTasksForProject: () => mocks.tasks,
+  scheduleLegacyVideoResume: mocks.scheduleLegacy,
+  recordVideoSaveDiagnostic: mocks.recordVideoSaveDiagnostic,
   VideoPollingPausedError: class extends Error {
     constructor() { super('视频查询已暂停'); }
   },
 }));
 
 import { executeGeneration, type GenerationLease } from '../../src/services/generationService';
+import { PollTaskFailedError } from '../../src/services/pollTask';
 import { cleanupNodePolling, registerNodePolling, trackNativeMediaNodeRun, VideoPollingPausedError } from '../../src/services/pollManager';
 import * as pendingTasks from '../../src/services/ai/polling/pendingTaskLedger';
 import { readNativeMediaOperationObserver } from '../../src/services/ai/nativeMedia/nativeMediaOrigin';
@@ -120,6 +127,9 @@ beforeEach(() => {
   mocks.persist.mockReset().mockResolvedValue({ mediaUrl: 'saved.mp4', sourceUrl: 'generated.mp4', filePath: 'saved.mp4' });
   mocks.store.recordOutputHistory.mockReset().mockResolvedValue(undefined);
   mocks.store.updateNodeDataTransient.mockReset();
+  mocks.store.updateNodeData.mockReset().mockImplementation((id: string, patch: Partial<BaseNodeData>) => {
+    mocks.store.nodes = mocks.store.nodes.map((node) => node.id === id ? { ...node, data: { ...node.data, ...patch } } : node);
+  });
   mocks.registerOperation.mockReset().mockReturnValue(Object.assign(mocks.endOperation, { isCurrent: () => true }));
   mocks.prepareBatch.mockReset().mockReturnValue({ nodeIds: ['video', 'copy'], batchGroupId: 'batch' });
   mocks.applyBatch.mockReset().mockResolvedValue(true);
@@ -228,6 +238,85 @@ describe('原生角色八向宫格', () => {
     mocks.createDirectionGrid.mockReset().mockResolvedValue(grid);
     mocks.convertFileSrc.mockReset().mockReturnValue('asset://localhost/project/media/character-grid.png');
     mocks.moveToTrash.mockReset().mockResolvedValue(undefined);
+  });
+
+  it.each(['', 'opaque'])('八向临时选透明，原有背景选择 %j 和 GIF 设置不回写', async (imageBackground) => {
+    const capabilities = await import('../../src/services/ai/mediaModelCapabilities');
+    vi.spyOn(capabilities, 'resolveImageParameterCapability').mockReturnValue({
+      modelId: 'image', resolutionStyle: 'K', resolutions: ['2K'], ratios: ['9:16'], supportsBatch: false,
+      backgrounds: ['opaque', 'transparent'], defaultBackground: 'opaque',
+      outputFormats: ['png', 'gif'], defaultOutputFormat: 'gif', supportsGifTransparency: true,
+    });
+    const saved = { imageBackground, imageOutputFormat: 'gif' as const, imageTransparent: false };
+    Object.assign(mocks.store.nodes[0].data, saved);
+    mocks.imageBatch.mockImplementationOnce(async () => deliver());
+    const marker = process.env.GALLERY_CHECK || 'character';
+    expect(await executeGeneration(nodeId, prompt + marker, 'character-8-direction-grid')).toEqual({ success: true });
+    const request = mocks.imageBatch.mock.calls[0][0];
+    expect(request.imageBackground).toBe('transparent');
+    expect(request.imageOutputFormat).toBe('png');
+    expect(request.imageTransparent).toBeUndefined();
+    expect(request.prompt).toContain(marker);
+    expect(request.prompt).not.toContain('#00B140');
+    expect(mocks.createDirectionGrid.mock.calls).toEqual([[filePath, true]]);
+    expect(mocks.store.nodes[0].data).toMatchObject(saved);
+    expectNoCommit();
+    if (process.env.GALLERY_CHECK) console.info('AC-1 AC-2 native', request.prompt, request.imageBackground,
+      request.imageOutputFormat, mocks.createDirectionGrid.mock.calls[0]);
+  });
+
+  it('透明任务派生失败提示原片已保存，不自动重投或回落到绿幕', async () => {
+    const source = mocks.store.nodes[0];
+    Object.assign(source.data, { provider: 'apimart', model: 'apimart/seedream-5-5' });
+    mocks.imageBatch.mockImplementationOnce(async () => deliver());
+    mocks.createDirectionGrid.mockRejectedValueOnce(new Error('源图第 3 块缺少透明背景'));
+    expect(await generate()).toEqual({ success: true });
+    expect(mocks.imageBatch).toHaveBeenCalledOnce();
+    expect(mocks.imageBatch.mock.calls[0][0].imageBackground).toBe('transparent');
+    expect(mocks.createDirectionGrid.mock.calls).toEqual([[filePath, true]]);
+    expect(mocks.store.nodes[0].data).toMatchObject({ status: 'success', filePath, artifactId });
+    expect(mocks.store.showToast).toHaveBeenCalledWith('原图已生成，8 向宫格处理失败', 'error');
+    expect(mocks.store.addNode).not.toHaveBeenCalled();
+    expect(mocks.moveToTrash).not.toHaveBeenCalled();
+    expectNoCommit();
+  });
+
+  it('旧项目生图的原片和历史记录使用同一临时透明选项', async () => {
+    mocks.store.projectExecutionContext = undefined;
+    Object.assign(mocks.store.nodes[0].data, { provider: 'apimart', model: 'apimart/seedream-5-5', imageBackground: 'opaque' });
+    mocks.image.mockResolvedValueOnce({ url: 'generated.png' });
+    mocks.persist.mockResolvedValueOnce({ filePath, sourceUrl: 'generated.png', mediaUrl: 'saved.png' });
+    expect(await generate()).toEqual({ success: true });
+    expect(mocks.image.mock.calls[0][0].imageBackground).toBe('transparent');
+    expect(mocks.store.recordOutputHistory.mock.calls[0][1].params.imageBackground).toBe('transparent');
+    expect(mocks.createDirectionGrid.mock.calls).toEqual([[filePath, true]]);
+    expect(mocks.store.nodes[0].data.imageBackground).toBe('opaque');
+  });
+
+  it.each(['', 'opaque'])('普通生图保留节点选择 %j 和原提示，不触发八向处理', async (imageBackground) => {
+    Object.assign(mocks.store.nodes[0].data, { provider: 'apimart', model: 'apimart/seedream-5-5', imageBackground });
+    mocks.imageBatch.mockImplementationOnce(async () => deliver());
+    expect(await executeGeneration(nodeId, prompt)).toEqual({ success: true });
+    expect(mocks.imageBatch.mock.calls[0][0]).toMatchObject({ imageBackground, prompt });
+    expect(mocks.createDirectionGrid).not.toHaveBeenCalled();
+  });
+
+  it('切回不支持透明的模型后，长提示的原文核对和用户选定的缩写同时切回兼容背景', async () => {
+    const { getSlashCommands, fillTemplate } = await import('../../src/components/nodes/shared/slashCommands');
+    const preset = getSlashCommands('ai-image').flatMap((entry) => entry.children ?? [])
+      .find((entry) => entry.id === 'char-8dir-walk')!;
+    const original = fillTemplate(preset.promptTemplate!, '一件红色外套');
+    const replacement = fillTemplate(preset.promptTemplate!, '红外套');
+    mocks.imageBatch.mockImplementationOnce(async () => deliver());
+    expect(await executeGeneration(nodeId, original, preset.postProcess, undefined, undefined,
+      { imagePromptResolution: { original, replacement } })).toEqual({ success: true });
+    const request = mocks.imageBatch.mock.calls[0][0];
+    expect(request.imagePromptResolution.original).toBe(request.prompt);
+    expect(request.prompt).toContain('#00B140');
+    expect(request.imagePromptResolution.replacement).toContain('红外套');
+    expect(request.imagePromptResolution.replacement).toContain('#00B140');
+    expect(request.imagePromptResolution.replacement).not.toContain('transparent');
+    expect(mocks.createDirectionGrid).toHaveBeenCalledExactlyOnceWith(filePath);
   });
 
   it('沿用单个原生生成任务并从已落盘的本轮原图派生一个 3×3 分镜节点', async () => {
@@ -540,7 +629,7 @@ describe('节点视频生成的宿主任务租约', () => {
     mocks.imageBatch.mockResolvedValueOnce({ requestedCount: 1, expectedOutputCount: 4, failedCount: 0, taskReceipt: receipt,
       results: [1, 2, 3, 4].map((index) => ({ url: `https://cdn.example/${index}.png`, width: 1, height: 1, taskReceipt: receipt })) });
     expect(await run(undefined, input)).toEqual({ success: true });
-    expect(mocks.imageBatch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ collectCandidates: true }), 1);
+    expect(mocks.imageBatch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ collectCandidates: true }), 1, undefined, expect.any(Function));
     expect(mocks.prepareBatch).toHaveBeenCalledWith(expect.objectContaining({ count: 4, commitHistory: true }));
     expect(mocks.applyBatch).toHaveBeenCalledWith(expect.objectContaining({
       batch: expect.objectContaining({ requestedCount: 1, expectedOutputCount: 4 }),
@@ -735,6 +824,58 @@ describe('节点视频生成的宿主任务租约', () => {
     expect(mocks.store.showToast).not.toHaveBeenCalled();
   });
 
+  it.each(['disconnected', 'submit_unknown'] as const)('旧工作流视频 %s 仅对明确已提交的原任务安排续查', async (state) => {
+    mocks.tasks = [{ projectId: 'p', nodeId: 'video', taskId: 'remote-1', attemptId: 'attempt-1', provider: 'runninghubwf',
+      nodeType: 'ai-video', taskType: 'runninghub-workflow', submitted: true, runninghubRecoveryState: state }];
+    const error = new TypeError('Failed to fetch');
+    mocks.generate.mockRejectedValueOnce(error);
+    expect(await run()).toMatchObject({ success: false, recovery: { state: state === 'disconnected' ? 'paused' : 'unknown' } });
+    if (state === 'disconnected') expect(mocks.scheduleLegacy).toHaveBeenCalledExactlyOnceWith(mocks.tasks[0], error);
+    else expect(mocks.scheduleLegacy).not.toHaveBeenCalled();
+    expect(mocks.generate).toHaveBeenCalledOnce();
+    expect(mocks.store.recordOutputHistory).not.toHaveBeenCalled();
+  });
+
+  it.each([new PollTaskFailedError('private upstream message'),
+    Object.assign(new Error('private upstream message'), { name: 'NativeMediaTaskFailed' })])(
+    '首次查询明确视频失败时清除恢复状态，不回显 $name 原文', async (error) => {
+      mocks.generate.mockRejectedValueOnce(error);
+      expect(await run()).toEqual({ success: false, message: '生成失败' });
+      expect(mocks.store.updateNodeDataTransient).toHaveBeenCalledWith('video', expect.objectContaining({
+        status: 'error', error: '生成失败', mediaTaskState: undefined, videoTaskState: undefined, mediaTaskStage: undefined,
+        runninghubStage: undefined, workflowApiStage: undefined,
+      }));
+      expect(mocks.generate).toHaveBeenCalledOnce();
+      expect(mocks.scheduleLegacy).not.toHaveBeenCalled();
+    });
+
+  it('云视频首次查询失败时人工诊断挂载到原节点，清除旧错误且不重新提交', async () => {
+    mocks.tasks = [{ projectId: 'p', nodeId: 'video', taskId: 'remote-1', attemptId: 'attempt-1', provider: 'runninghubwf',
+      nodeType: 'ai-video', taskType: 'runninghub-workflow', submitted: true, runninghubRecoveryState: 'disconnected' }];
+    const failure = new Error('凭据失效');
+    mocks.generate.mockRejectedValueOnce(failure);
+    expect(await run()).toMatchObject({ success: false, recovery: { state: 'paused' } });
+    expect(mocks.store.updateNodeDataTransient).toHaveBeenCalledWith('video', expect.objectContaining({
+      status: 'idle', mediaTaskState: 'paused', error: undefined, mediaTaskStage: undefined,
+    }));
+    expect(mocks.scheduleLegacy).toHaveBeenCalledExactlyOnceWith(mocks.tasks[0], failure);
+    expect(mocks.generate).toHaveBeenCalledOnce();
+  });
+
+  it('云视频首次保存失败时人工诊断绑定原回执，不进入提交或续查', async () => {
+    mocks.tasks = [{ projectId: 'p', nodeId: 'video', taskId: 'remote-1', attemptId: 'attempt-1', provider: 'runninghubwf',
+      nodeType: 'ai-video', taskType: 'runninghub-workflow', submitted: true, runninghubRecoveryState: 'save_pending' }];
+    const failure = Object.assign(new Error('生成媒体未能写入项目目录：下载媒体失败'), { name: 'MediaPersistenceError' });
+    mocks.generate.mockRejectedValueOnce(failure);
+    expect(await run()).toMatchObject({ success: false, recovery: { state: 'delivery_pending' } });
+    expect(mocks.recordVideoSaveDiagnostic).toHaveBeenCalledExactlyOnceWith(mocks.tasks[0], failure);
+    expect(mocks.store.updateNodeDataTransient).toHaveBeenCalledWith('video', expect.objectContaining({
+      status: 'idle', mediaTaskState: 'delivery_pending', error: undefined, mediaTaskStage: undefined,
+    }));
+    expect(mocks.scheduleLegacy).not.toHaveBeenCalled();
+    expect(mocks.generate).toHaveBeenCalledOnce();
+  });
+
   it('已完成任务的下载失败记为待下载，不写成生成失败，也不重新提交', async () => {
     mocks.tasks = [{ projectId: 'p', nodeId: 'video', taskId: 'remote-1', attemptId: 'attempt-1', provider: 'runninghubwf',
       nodeType: 'ai-video', taskType: 'runninghub-workflow', submitted: true, runninghubRecoveryState: 'save_pending' }];
@@ -824,10 +965,10 @@ describe('节点视频生成的宿主任务租约', () => {
     current = false; response.reject(new Error('upstream error'));
     expect(await pending).toEqual(cancelledAfterExecution); expectNoCommit();
   });
-  it('keeps ordinary generation behavior and the original single-argument model call without a lease', async () => {
+  it('checks the original target before ordinary model submission even without an external lease', async () => {
     expect(await run()).toEqual({ success: true });
-    expect(mocks.generate).toHaveBeenCalledWith(expect.objectContaining({ model: 'general/video-model', seedanceDuration: 15 }));
-    expect(mocks.generate.mock.calls[0]).toHaveLength(1);
+    expect(mocks.generate).toHaveBeenCalledWith(expect.objectContaining({ model: 'general/video-model', seedanceDuration: 15 }), undefined, expect.any(Function));
+    expect(mocks.generate.mock.calls[0]).toHaveLength(3);
     expect(mocks.store.updateNodeData).toHaveBeenCalledWith('video', expect.objectContaining({ videoUrl: 'saved.mp4', status: 'success' }));
     expect(mocks.store.recordOutputHistory).toHaveBeenCalledWith('video', expect.objectContaining({ status: 'success' }), true);
   });
@@ -954,9 +1095,27 @@ describe('跨媒体异步任务交付确认', () => {
     const mediaDownloadAccess = { providerConfigId: 'relay-video', origin: 'https://relayonapi.com', auth: { type: 'bearer' as const } };
     mocks.generate.mockResolvedValueOnce({ url: 'https://relayonapi.com/video', taskReceipt: receipt, mediaDownloadAccess });
     expect(await run()).toEqual({ success: true });
-    expect(mocks.persist).toHaveBeenCalledWith('https://relayonapi.com/video', 'p', 'ai-video', '复刻分段', { mediaDownloadAccess, signal: expect.any(AbortSignal) });
+    expect(mocks.persist).toHaveBeenCalledWith('https://relayonapi.com/video', 'p', 'ai-video', '复刻分段',
+      { mediaDownloadAccess, signal: expect.any(AbortSignal), assertCurrent: expect.any(Function), retryVideoDownload: true });
     expect(JSON.stringify(mocks.store.updateNodeData.mock.calls)).not.toContain('mediaDownloadAccess');
     expect(JSON.stringify(mocks.store.recordOutputHistory.mock.calls)).not.toContain('mediaDownloadAccess');
+  });
+
+  it('普通视频续取前复核原画布，节点变更时不重提或投递', async () => {
+    mocks.generate.mockResolvedValueOnce({ url: 'https://video.test/result.mp4', taskReceipt: receipt });
+    const current = vi.fn();
+    mocks.persist.mockImplementationOnce(async (_url, _id, _kind, _label, options) => {
+      await options.assertCurrent();
+      current();
+      mocks.guardFresh = false;
+      await options.assertCurrent();
+      current();
+    });
+    expect((await run()).success).toBe(false);
+    expect(current).toHaveBeenCalledOnce();
+    expect(mocks.generate).toHaveBeenCalledOnce();
+    expect(mocks.store.updateNodeData).not.toHaveBeenCalled();
+    expect(mocks.completeMedia).not.toHaveBeenCalled();
   });
 
   it('保存和节点写入完成之后，才确认当次返回的任务身份', async () => {
@@ -1108,6 +1267,27 @@ describe('宿主租约覆盖所有节点生成分支', () => {
     expectNoCommit();
   });
 
+  it.each([
+    { type: 'ai-text', edit: { output: '手工补写' }, failed: false },
+    { type: 'source-text', edit: { output: '手工补写' }, failed: true },
+    { type: 'ai-markdown', edit: { prompt: '下一稿提示词' }, failed: false },
+  ] as const)('$type 请求晚于手工补写时保留编辑，结束本轮 loading 且不写历史', async ({ type, edit, failed }) => {
+    const response = deferred<string>();
+    mocks.store.nodes = [{ id: 'video', data: { ...data(), type, output: '初稿' } }];
+    mocks.store.updateNodeDataTransient.mockImplementation((nodeId: string, patch: Partial<BaseNodeData>) => {
+      mocks.store.nodes = mocks.store.nodes.map((node) => node.id === nodeId ? { ...node, data: { ...node.data, ...patch } } : node);
+    });
+    mocks.text.mockReset().mockReturnValueOnce(response.promise);
+    const pending = run();
+    await vi.waitFor(() => expect(mocks.text).toHaveBeenCalledOnce());
+    mocks.store.updateNodeDataTransient('video', edit);
+    if (failed) response.reject(new Error('过期错误'));
+    else response.resolve('过期回复');
+    expect((await pending).success).toBe(false);
+    expect(mocks.store.nodes[0].data).toMatchObject({ type, output: '初稿', ...edit, status: 'idle', error: undefined });
+    expectNoCommit();
+  });
+
   it('文本请求取消也结束本轮 loading，不写失败历史', async () => {
     const controller = new AbortController();
     const response = deferred<string>();
@@ -1125,7 +1305,7 @@ describe('宿主租约覆盖所有节点生成分支', () => {
     expectNoCommit();
   });
 
-  it('旧请求取消收尾不清掉新请求拥有的 loading', async () => {
+  it('旧请求取消期间同项目拒绝重发，收尾不清掉另一项目同名节点拥有的 loading', async () => {
     const controller = new AbortController();
     const oldResponse = deferred<{ url: string }>();
     const newResponse = deferred<{ url: string }>();
@@ -1143,6 +1323,10 @@ describe('宿主租约覆盖所有节点生成分支', () => {
     const oldPending = run({ signal: controller.signal, assertFresh: vi.fn() });
     await vi.waitFor(() => expect(mocks.generate).toHaveBeenCalledTimes(1));
     controller.abort();
+    expect(await run({ signal: new AbortController().signal, assertFresh: vi.fn() }))
+      .toMatchObject({ success: false, message: expect.stringContaining('已有活动调用') });
+    expect(mocks.generate).toHaveBeenCalledOnce();
+    mocks.store.currentProjectId = 'second-project';
     const newPending = run({ signal: new AbortController().signal, assertFresh: vi.fn() });
     await vi.waitFor(() => expect(mocks.generate).toHaveBeenCalledTimes(2));
     mocks.store.updateNodeDataTransient.mockClear();

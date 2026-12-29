@@ -58,6 +58,29 @@ describe('CORS-safe AI HTTP transport', () => {
     id: 'upload-fixture-id', source: 'custom', endpoint: 'https://host.example/upload', startedAt: 1, secrets: [],
   };
 
+  it('仅在指定的浏览器请求上拒绝跳转并排除环境凭据', async () => {
+    vi.stubGlobal('window', {});
+    const fetchMock = vi.fn().mockResolvedValue(new Response('ok'));
+    vi.stubGlobal('fetch', fetchMock);
+    const init: RequestInit = { headers: { Authorization: 'test-only' }, redirect: 'follow', credentials: 'include' };
+    const url = 'https://host.example/result';
+    await corsSafeFetch(url, init, { sensitive: true, noRedirect: true });
+    expect(fetchMock).toHaveBeenCalledWith(url, { ...init, redirect: 'error', credentials: 'omit' });
+    await corsSafeFetch(url, init, { sensitive: true });
+    expect(fetchMock).toHaveBeenLastCalledWith(url, { headers: init.headers, redirect: 'follow', credentials: 'include' });
+  });
+
+  it('原生请求仅按需携带禁止跳转标记，后续请求沿用原策略', async () => {
+    vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
+    mockNativeStream([new TextEncoder().encode('ok')]);
+    const url = 'https://host.example/result';
+    const response = await corsSafeFetch(url, {}, { sensitive: true, noRedirect: true });
+    expect(await response.text()).toBe('ok');
+    expect(invokeMock.mock.calls[0][1].req).toMatchObject({ url, method: 'GET', noRedirect: true });
+    await corsSafeFetch(url, {}, { sensitive: true });
+    expect(invokeMock.mock.calls[1][1].req).not.toHaveProperty('noRedirect');
+  });
+
   it('敏感图床请求不记录自定义鉴权字段或上游回显的原文', async () => {
     vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
     const info = vi.spyOn(console, 'info').mockImplementation(() => {});
@@ -568,6 +591,35 @@ describe('CORS-safe AI HTTP transport', () => {
     expect(Buffer.from(multipartBody, 'latin1').toString('utf8')).toContain('参考图编辑');
     expect(multipartBody).toContain('name="image"; filename="reference.png"');
     expect(multipartBody).toContain('Content-Type: image/png');
+  });
+
+  it.each([
+    ['GET', 204], ['POST', 205], ['GET', 304], ['HEAD', 200], ['HEAD', 404],
+  ] as const)('resolves native %s %i responses without a body and preserves metadata', async (method, status) => {
+    vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
+    mockNativeStream([], { status, headers: [['X-Receipt', 'accepted']] });
+
+    const response = await corsSafeFetch('https://api.example/test', { method }, { sensitive: true });
+
+    expect(response.status).toBe(status);
+    expect(response.headers.get('x-receipt')).toBe('accepted');
+    expect(response.body).toBeNull();
+    expect(await response.text()).toBe('');
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { status: 600, headers: [] },
+    { status: 200, headers: [['invalid header name', 'value'] as [string, string]] },
+  ])('rejects malformed native metadata instead of leaving the request pending ($status)', async (metadata) => {
+    vi.stubGlobal('window', { __TAURI_INTERNALS__: {} });
+    mockNativeStream([], metadata);
+    await expect(corsSafeFetch('https://api.example/test')).rejects.toBeInstanceOf(Error);
+    expect(invokeMock).toHaveBeenCalledWith('cancel_proxy_fetch', { requestId: expect.any(String) });
+
+    mockNativeStream([new TextEncoder().encode('后续响应')]);
+    const next = await corsSafeFetch('https://api.example/test');
+    expect(await next.text()).toBe('后续响应');
   });
 
   it('exposes native response chunks before the Tauri command completes', async () => {

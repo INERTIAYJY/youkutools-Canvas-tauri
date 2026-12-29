@@ -18,12 +18,24 @@ use url::Url;
 mod agent_package;
 #[path = "agent/codex_contract.rs"]
 mod codex_contract;
+#[path = "agent/codex_oauth.rs"]
+mod codex_oauth;
+#[path = "agent/codex_chat.rs"]
+mod codex_chat;
 #[path = "agent/codex_process.rs"]
 mod codex_process;
 #[path = "agent/codex_protocol.rs"]
 mod codex_protocol;
 #[path = "agent/codex_runtime.rs"]
 mod codex_runtime;
+#[path = "agent/antigravity_contract.rs"]
+mod antigravity_contract;
+#[path = "agent/antigravity_process.rs"]
+mod antigravity_process;
+#[path = "agent/antigravity_protocol.rs"]
+mod antigravity_protocol;
+#[path = "agent/antigravity_runtime.rs"]
+mod antigravity_runtime;
 #[path = "agent/web.rs"]
 mod assistant_web;
 #[cfg_attr(not(windows), allow(dead_code, unused_imports))]
@@ -194,6 +206,7 @@ pub mod onnx {
     }
 }
 mod path_policy;
+mod web_preview;
 #[path = "platform/secure_random.rs"]
 mod secure_random;
 #[cfg(windows)]
@@ -218,6 +231,8 @@ mod plugin_ui;
 mod plugin_window;
 #[path = "files/project_archive.rs"]
 mod project_archive;
+#[path = "files/project_store/mod.rs"]
+mod project_store;
 #[path = "files/novelwriter_delivery.rs"]
 mod novelwriter_delivery;
 #[path = "files/project_model_safety.rs"]
@@ -490,7 +505,10 @@ async fn move_to_trash(
             if path_policy::authorize_path(&app, &path, path_policy::PathAccess::Read)? != target {
                 return Err("回收路径已变化，请重新核对".into());
             }
-            if target.is_dir() && std::fs::symlink_metadata(target.join(path_policy::NATIVE_PROJECT_BINDING_FILE)).is_ok() {
+            if target.is_dir()
+                && (std::fs::symlink_metadata(target.join(path_policy::NATIVE_PROJECT_BINDING_FILE)).is_ok()
+                    || std::fs::symlink_metadata(target.join("project.aicproj")).is_ok())
+            {
                 return Err("请从项目库回收原生项目目录".into());
             }
             Ok(())
@@ -637,6 +655,14 @@ fn valid_chat_window_session(session_id: &str) -> bool {
         && session_id.bytes().all(|value| value.is_ascii_alphanumeric() || value == b'_' || value == b'-')
 }
 
+fn chat_window_url(session_id: &str) -> Result<WebviewUrl, String> {
+    if !valid_chat_window_session(session_id) {
+        return Err("对话窗口会话无效".into());
+    }
+    // 由 Tauri 根据当前 devUrl 或打包资源解析，与主窗口保持同源。
+    Ok(WebviewUrl::App(format!("index.html?view=chat&session={session_id}").into()))
+}
+
 /// 同名窗口重建后旧请求不得关闭新实例；URL 由原生创建时绑定。
 fn chat_window_session_matches(url: &Url, session_id: &str) -> bool {
     if !valid_chat_window_session(session_id) { return false; }
@@ -656,9 +682,7 @@ fn ensure_chat_window_host(webview: &tauri::Webview) -> Result<(), String> {
 async fn open_chat_window(app: tauri::AppHandle, webview: tauri::Webview, session_id: String, reuse_existing: Option<bool>) -> Result<(), String> {
     ensure_chat_window_host(&webview)?;
     let _guard = CHAT_WINDOW_LIFECYCLE_LOCK.lock().await;
-    if !valid_chat_window_session(&session_id) {
-        return Err("对话窗口会话无效".to_string());
-    }
+    let url = chat_window_url(&session_id)?;
     // 复用当前窗口，保留输入、同步握手及位置锁；close 是异步事件，不能同名立即重建。
     if let Some(window) = app.get_webview_window("chat-assistant") {
         if !chat_window_session_matches(&window.url().map_err(|_| "无法核对对话窗口会话")?, &session_id) {
@@ -678,14 +702,6 @@ async fn open_chat_window(app: tauri::AppHandle, webview: tauri::Webview, sessio
     // Renderer 查询与原生命令之间旧窗口可能已释放；旧 nonce 只能复用，不能创建新实例。
     if reuse_existing.unwrap_or(false) { return Err("原对话窗口已关闭，请重新打开".into()); }
     CHAT_WINDOW_LOCKED.store(false, Ordering::Release);
-
-    #[cfg(debug_assertions)]
-    let url = WebviewUrl::External(
-        Url::parse(&format!("http://localhost:1420/?view=chat&session={session_id}"))
-            .map_err(|e| e.to_string())?,
-    );
-    #[cfg(not(debug_assertions))]
-    let url = WebviewUrl::App(format!("index.html?view=chat&session={session_id}").into());
 
     let main_window = app.get_webview_window("main");
     let (chat_width, chat_height) = load_chat_window_size(&app, main_window.as_ref());
@@ -783,8 +799,26 @@ async fn close_chat_window(app: tauri::AppHandle, webview: tauri::Webview, sessi
 
 #[cfg(test)]
 mod chat_window_session_tests {
-    use super::chat_window_session_matches;
+    use super::{chat_window_session_matches, chat_window_url, WebviewUrl};
     use url::Url;
+
+    #[test]
+    fn chat_window_uses_the_configured_app_origin_and_bound_session() {
+        let session = "session-1234";
+        let WebviewUrl::App(path) = chat_window_url(session).unwrap() else {
+            panic!("chat must use the configured app origin");
+        };
+        for base in ["http://localhost:1420/", "http://127.0.0.1:15527/", "tauri://localhost/"] {
+            let base = Url::parse(base).unwrap();
+            let resolved = base.join(path.to_str().unwrap()).unwrap();
+            assert_eq!(resolved.scheme(), base.scheme());
+            assert_eq!(resolved.host_str(), base.host_str());
+            assert_eq!(resolved.port(), base.port());
+            assert_eq!(resolved.path(), "/index.html");
+            assert!(chat_window_session_matches(&resolved, session));
+        }
+        assert!(chat_window_url("session-1234&view=main").is_err());
+    }
 
     #[test]
     fn only_bound_chat_instance_matches() {
@@ -884,10 +918,17 @@ pub fn run() {
         }
         #[cfg(target_os = "macos")]
         native_rendering::record_main_page_load(webview, payload);
+        native_rendering::apply_window_ui_scale(webview);
+        if webview.label() == "main" && matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+            web_preview::clear();
+        }
         comfyui::media_source::on_page_load(webview, payload);
     });
     #[cfg(target_os = "macos")]
     let builder = builder
+        .plugin(web_preview::scrollbar_plugin())
+        .menu(canvas_input::build_macos_menu)
+        .on_menu_event(canvas_input::handle_macos_menu_event)
         .on_web_content_process_terminate(native_rendering::recover_web_content);
 
     builder
@@ -907,6 +948,7 @@ pub fn run() {
         .manage(plugin_delivery::DeliveryState::default())
         .manage(mcp_client::McpClientState::default())
         .manage(codex_runtime::CodexRuntimeState::default())
+        .manage(antigravity_runtime::AntigravityRuntimeState::default())
         .manage(project_asset_storage::ObjectStorageState::default())
         .manage(path_policy::UserStorageRoot::default())
         .manage(native_project_media::AssetSearchNativeRoots::default())
@@ -914,16 +956,19 @@ pub fn run() {
         .manage(native_project_media::NativeProjectRecycleRoots::default())
         .manage(billing::BillingStoragePath::default())
         .manage(project_model_safety::ProjectModelMaintenanceState::default())
+        .manage(project_store::ProjectStoreState::default())
         .register_uri_scheme_protocol("project-model-maintenance", project_model_safety::handle_protocol)
         .register_uri_scheme_protocol("director-desk", director_desk_runtime::handle_protocol)
         .register_uri_scheme_protocol("plugin-ui", plugin_ui::handle_protocol)
         .register_uri_scheme_protocol("plugin-window", plugin_window::handle_protocol)
         .register_uri_scheme_protocol("theme-image", theme_assets::handle_protocol)
+        .register_uri_scheme_protocol("canvas-preview", web_preview::handle_protocol)
         .register_uri_scheme_protocol("xhs-reference-toolbar", xiaohongshu_reference::toolbar_protocol)
         .register_asynchronous_uri_scheme_protocol("comfy-media", comfyui::media_source::handle_protocol)
         .plugin(tauri_plugin_fs::init())
         .plugin(skill_storage::privacy_plugin())
         .plugin(comfyui::installation::privacy_plugin())
+        .plugin(project_store::privacy_plugin())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_shell::init())
@@ -936,6 +981,8 @@ pub fn run() {
             native_project_media::verify_native_project_storage_root,
             native_project_media::ipc::resolve_native_project_media_root,
             native_project_media::relocate_native_named_image,
+            native_project_media::recycle_native_node_file,
+            native_project_media::agent_workspace::access_native_agent_workspace,
             native_project_media::sync_native_asset_search_roots,
             native_project_media::resolve_asset_search_native_project_root,
             native_project_media::bind_video_editor_native_root,
@@ -953,6 +1000,7 @@ pub fn run() {
             project_model_safety::project_model_seal_backup,
             project_model_safety::project_model_verify_backup_seal,
             theme_assets::store_theme_image,
+            web_preview::web_preview_session,
             reference_image_upload::optimize_reference_png,
             reference_image_upload::optimize_reference_jpeg,
             volcengine_tos::upload_volcengine_tos_reference,
@@ -997,6 +1045,21 @@ pub fn run() {
             project_archive::pack_project_archive,
             project_archive::verify_project_archive_publication,
             project_archive::unpack_project_archive,
+            project_store::project_store_list,
+            project_store::project_store_probe_roots,
+            project_store::project_store_pick_directory,
+            project_store::project_store_pick_file,
+            project_store::project_store_inspect_candidate,
+            project_store::project_store_create,
+            project_store::project_store_register_open,
+            project_store::project_store_close,
+            project_store::project_store_unregister,
+            project_store::project_store_relocate,
+            project_store::project_store_read,
+            project_store::project_store_commit,
+            project_store::project_store_recover_backup,
+            project_store::project_store_write_cover,
+            project_store::project_store_read_cover,
             novelwriter_delivery::novelwriter_sync_publish_bindings,
             novelwriter_delivery::novelwriter_sync_list,
             novelwriter_delivery::novelwriter_sync_unpack,
@@ -1075,6 +1138,7 @@ pub fn run() {
             toggle_devtools,
             set_main_window_native_corners,
             native_rendering::sync_native_performance_mode,
+            native_rendering::set_app_ui_scale,
             native_rendering::consume_webview_recovery,
             sync_authorized_directories,
             comfyui::launch_comfyui,
@@ -1153,12 +1217,21 @@ pub fn run() {
             secret_store::secret_delete,
             secret_store::secret_store_available,
             codex_runtime::codex_runtime_status,
+            codex_runtime::codex_runtime_account,
             codex_runtime::codex_runtime_register,
             codex_runtime::codex_runtime_configure,
             codex_runtime::codex_runtime_remove,
             codex_runtime::codex_runtime_start,
             codex_runtime::codex_runtime_cancel,
             codex_runtime::codex_runtime_collect,
+            antigravity_runtime::antigravity_runtime_status,
+            antigravity_runtime::antigravity_runtime_account,
+            antigravity_runtime::antigravity_runtime_register,
+            antigravity_runtime::antigravity_runtime_configure,
+            antigravity_runtime::antigravity_runtime_remove,
+            antigravity_runtime::antigravity_runtime_start,
+            antigravity_runtime::antigravity_runtime_cancel,
+            antigravity_runtime::antigravity_runtime_collect,
             local_fonts::list_local_fonts,
             seedling::seedling_cli_status,
             seedling::seedling_install_cli,
@@ -1226,8 +1299,9 @@ pub fn run() {
                 }
                 return;
             }
-            #[cfg(windows)]
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                project_store::shutdown(window.app_handle());
+                #[cfg(windows)]
                 native_rendering::window_frame::shutdown();
             }
             if window.label() != "main" || !CHAT_WINDOW_LOCKED.load(Ordering::Acquire) {
@@ -1255,6 +1329,8 @@ pub fn run() {
             // Agent 外部来源的真实路径只保存在 Rust 私有注册表中，Renderer 仅持有 sourceId。
             // 拒绝失败只影响 Agent 子系统的诊断，不得阻断普通功能启动。
             agent_package::deny_agent_private_dir_access(_app.handle());
+            codex_runtime::protect_private_dir(_app.handle()).map_err(std::io::Error::other)?;
+            antigravity_runtime::protect_private_dir(_app.handle()).map_err(std::io::Error::other)?;
             // 插件入口源码与活动/回滚版本只保存在 Rust 私有注册表中。
             plugin_registry::deny_plugin_private_dir_access(_app.handle());
             project_model_safety::deny_private_access(_app.handle()).map_err(std::io::Error::other)?;
@@ -1268,6 +1344,8 @@ pub fn run() {
 
             #[cfg(windows)]
             {
+                // Keep WebView2's existing core initialization order, then attach the preview script.
+                _app.handle().plugin(web_preview::scrollbar_plugin())?;
                 native_rendering::create_main_window(_app, main_window_config)?;
                 if let Some(wake) = windows_plugin_wake {
                     wake.start(_app.handle());
@@ -1286,11 +1364,13 @@ pub fn run() {
                 }
             }
             if matches!(event, tauri::RunEvent::Exit) {
+                project_store::shutdown(app_handle);
                 #[cfg(windows)]
                 native_rendering::window_frame::shutdown();
                 #[cfg(windows)]
                 plugin_delivery::stop_windows_wake(app_handle);
                 codex_runtime::shutdown(app_handle);
+                antigravity_runtime::shutdown(app_handle);
                 comfyui::progress::shutdown_progress(app_handle);
                 comfyui::installer::shutdown_installation(app_handle);
                 comfyui::runtime_console::shutdown_runtime(app_handle);

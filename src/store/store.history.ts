@@ -9,12 +9,14 @@ import type { AppState } from './useAppStore';
 import type { BaseNodeData, NodeGroup } from '../types';
 import * as fileService from '../services/fileService';
 import { waitForPendingNodeExits } from '../utils/nodeAnimations';
+import { isInitialVideoFit } from '../utils/nodeBounds';
 import { hasPendingCanvasMediaImport, pendingNodeMediaImports } from '../services/canvasDerivationGuard';
 import { getHistoryGroupSize } from '../utils/historyOperationLabels';
 import { getGroupLayoutComparisonPosition, getGroupLayoutOffsetX, getGroupLayoutOffsetY,
   getGroupLayoutPosition, reconcileGroupLayoutOffsets } from '../utils/groupCollapseLayout';
 import { COLLAPSED_GROUP_SIZE } from './store.groups';
 import { createNodeFileDeletionContext } from './store.nodes';
+import { isGeneratedVideoForTrash, recycleDeletedGeneration } from './nodes/nodeLifecycle';
 import type { CharacterVisualReferenceChange } from '../services/characterVisualReferencePlan';
 import { isNativeMediaResultArtifact } from '../services/ai/nativeMedia/nativeMediaDisplay';
 
@@ -27,6 +29,8 @@ export interface HistoryEntry {
 }
 
 const MAX_HISTORY = 50;
+// 电影的手动同步、导出共用 filePath。撤销一次同时恢复导演输出与新建的视频节点。
+const CINEMA_MEDIA_KEYS = ['imageUrl', 'thumbnailUrl', 'directorCaptureUrls', 'directorCaptureFilePaths', 'videoUrl', 'filePath'] as const satisfies readonly (keyof BaseNodeData)[];
 const ANIMATION_MEDIA_KEYS = ['imageUrl', 'thumbnailUrl', 'sourceUrl', 'filePath', 'fileName', 'imageWidth', 'imageHeight'] as const satisfies readonly (keyof BaseNodeData)[];
 const STRUCTURAL_NODE_DATA_KEYS = [
   'groupId',
@@ -56,6 +60,11 @@ const STRUCTURAL_NODE_DATA_KEYS = [
   'animationLoop',
   'directorRuntimeKind',
   'directorPrevisScene',
+  'directorCinemaScene',
+  'webPreview',
+  'directorCinemaPrompt',
+  'directorCinemaModel',
+  'directorCinemaProvider',
   'directorPrevisPrompt',
   'directorPrevisModel',
   'directorPrevisProvider',
@@ -173,8 +182,9 @@ function isDeepEqual(
 
 function getStructuralNodeData(data: BaseNodeData): Partial<BaseNodeData> {
   const structuralData: Partial<BaseNodeData> = {};
-  if (data.type === 'ai-animation') {
-    for (const key of ANIMATION_MEDIA_KEYS) structuralData[key] = data[key] as never;
+  if (data.type === 'ai-animation' || (data.type === 'ai-director' && data.directorRuntimeKind === 'ai-cinema')) {
+    const keys = data.type === 'ai-animation' ? ANIMATION_MEDIA_KEYS : CINEMA_MEDIA_KEYS;
+    for (const key of keys) structuralData[key] = data[key] as never;
   }
   if ((data.type === 'ai-video' || data.type === 'source-video') && data.shotlistProductionSource?.kind === 'video') {
     structuralData.seedanceDuration = data.seedanceDuration;
@@ -246,8 +256,25 @@ function getStructuralSnapshot(entry: HistoryEntry, includeLayout = true): unkno
   return projection;
 }
 
-function isSameStructure(left: HistoryEntry, right: HistoryEntry): boolean {
-  return isDeepEqual(getStructuralSnapshot(left), getStructuralSnapshot(right));
+/** 第一个参数是检查点或等待前的状态。只容许同一视频初次加载时按原短边自动适配。 */
+function isSameStructure(before: HistoryEntry, current: HistoryEntry): boolean {
+  const target = getStructuralSnapshot(current);
+  if (isDeepEqual(getStructuralSnapshot(before), target)) return true;
+  if (before.nodes === current.nodes || before.nodes.length !== current.nodes.length) return false;
+
+  let fitted: HistoryEntry['nodes'] | undefined;
+  for (let i = 0; i < before.nodes.length; i++) {
+    const node = before.nodes[i];
+    const next = current.nodes[i];
+    if (node === next) continue;
+    if (node.id !== next.id || node.type !== next.type) return false;
+    const { nodeWidth, nodeHeight } = next.data;
+    if (node.data.nodeWidth === nodeWidth && node.data.nodeHeight === nodeHeight) continue;
+    if (!isInitialVideoFit(node.data, next.data)) return false;
+    fitted ??= before.nodes.slice();
+    fitted[i] = { ...node, data: { ...node.data, nodeWidth, nodeHeight } };
+  }
+  return !!fitted && isDeepEqual(getStructuralSnapshot({ ...before, nodes: fitted }), target);
 }
 
 function isSameStructureIgnoringLayout(left: HistoryEntry, right: HistoryEntry): boolean {
@@ -304,8 +331,10 @@ function restoreStructuralNode(
 
   const data = { ...current.data };
   if (target.data.type === 'ai-app') data.label = target.data.label;
-  if (target.data.type === 'ai-animation') {
-    for (const key of ANIMATION_MEDIA_KEYS) {
+  if (target.data.type === 'ai-animation' || (target.data.type === 'ai-director'
+    && target.data.directorRuntimeKind === 'ai-cinema' && current.data.directorRuntimeKind === 'ai-cinema')) {
+    const keys = target.data.type === 'ai-animation' ? ANIMATION_MEDIA_KEYS : CINEMA_MEDIA_KEYS;
+    for (const key of keys) {
       if (Object.prototype.hasOwnProperty.call(target.data, key)) data[key] = target.data[key] as never;
       else delete data[key];
     }
@@ -338,7 +367,9 @@ function restoreStructuralNode(
     }
   }
   if (restoreLayout) {
+    const keepVideoSize = isInitialVideoFit(target.data, current.data);
     for (const key of target.data.type === 'ai-image' ? IMAGE_LAYOUT_NODE_DATA_KEYS : LAYOUT_NODE_DATA_KEYS) {
+      if (keepVideoSize && (key === 'nodeWidth' || key === 'nodeHeight')) continue;
       // 旧快照未保存生成比例，不能把当前已确认的参数清空。
       if (key === 'aspectRatio' && !Object.hasOwn(target.data, key)) continue;
       if (Object.prototype.hasOwnProperty.call(target.data, key)) {
@@ -639,14 +670,15 @@ export const createHistorySlice: StateCreator<AppState, [], [], HistorySlice> = 
     for (const folder of revivedFolders) if (!await restorePath(folder)) return false;
     if (get().projectExecutionContext?.kind === 'canvas') {
       for (const node of entry.nodes) {
-        if (currentNodeIds.has(node.id) || node.type !== 'ai-image' || !isNativeMediaResultArtifact(node.data.artifactId)
+        if (currentNodeIds.has(node.id) || !(node.type === 'ai-image' || isGeneratedVideoForTrash(node)) || !isNativeMediaResultArtifact(node.data.artifactId)
           || typeof node.data.artifactId !== 'string') continue;
         try {
-          const { restoreNativeGeneratedImageFromTrash } = await import('../services/fs/trash');
-          await restoreNativeGeneratedImageFromTrash(get, node.data.artifactId, () => isCurrent() && options?.isCurrent?.() !== false
+          const { restoreNativeGeneratedMediaFromTrash } = await import('../services/fs/trash');
+          await restoreNativeGeneratedMediaFromTrash(get, node.data.artifactId, () => isCurrent() && options?.isCurrent?.() !== false
             && get().history === history && get().historyIndex === historyIndex, node.data.relativePath);
         } catch {
-          if (isCurrent()) get().showToast(t('无法恢复回收站中的生成图片，请检查原位置后重试'), 'error');
+          if (isCurrent()) get().showToast(node.type === 'ai-video' ? t('无法恢复回收站中的生成视频，请检查原位置后重试')
+            : t('无法恢复回收站中的生成图片，请检查原位置后重试'), 'error');
           return false;
         }
       }
@@ -671,7 +703,7 @@ export const createHistorySlice: StateCreator<AppState, [], [], HistorySlice> = 
     const latest = get();
     const latestSnapshot = createSnapshot(latest.nodes, latest.edges, latest.groups);
     if (!isCurrent() || options?.isCurrent?.() === false || latest.history !== history
-      || latest.historyIndex !== historyIndex || !isSameStructure(latestSnapshot, current)) return false;
+      || latest.historyIndex !== historyIndex || !isSameStructure(current, latestSnapshot)) return false;
 
     const restored = restoreStructuralSnapshot(entry, latestSnapshot);
     set({
@@ -724,17 +756,12 @@ export const createHistorySlice: StateCreator<AppState, [], [], HistorySlice> = 
     removedNodes.filter((node) => node.data.artifactId).forEach((node) => {
       fileService.collectNodeFileReferences(node.data).forEach((path) => keepReferences.add(path));
     });
-    await fileService.deleteNodeFiles(
-      removedNodes.filter((node) => !node.data.artifactId).map((node) => node.data), keepReferences, projectId,
-      fileService.deletedGroupFolderNames(groups, new Set(removedNodes.map((node) => node.id))),
-      createNodeFileDeletionContext(get, nodes, new Set(removedNodes.map((node) => node.id)), projectId, isCurrent),
-    );
-
     const latest = get();
     const latestSnapshot = createSnapshot(latest.nodes, latest.edges, latest.groups);
     if (!isCurrent() || latest.history !== history
-      || latest.historyIndex !== historyIndex || !isSameStructure(latestSnapshot, current)) return false;
+      || latest.historyIndex !== historyIndex || !isSameStructure(current, latestSnapshot)) return false;
 
+    // 先同步提交重做。文件移动后再因布局或历史变化放弃提交，会让仍在画布上的节点丢失原件。
     const restored = restoreStructuralSnapshot(entry, latestSnapshot);
     set({
       nodes: restored.nodes,
@@ -742,13 +769,17 @@ export const createHistorySlice: StateCreator<AppState, [], [], HistorySlice> = 
       groups: restored.groups,
       historyIndex: targetIndex - 1,
     });
-    if (get().projectExecutionContext?.kind === 'canvas' && removedNodes.length === 1 && removedNodes[0].type === 'ai-image'
-      && isNativeMediaResultArtifact(removedNodes[0].data.artifactId)) {
-      try {
-        const { stageDeletedNativeGeneratedImage } = await import('../services/fs/trash');
-        const moved = await stageDeletedNativeGeneratedImage(get, removedNodes[0], isCurrent);
-        if (isCurrent() && !moved) get().showToast(t('已删除节点，生成图片文件仍保留在项目中；可撤销恢复节点'), 'info');
-      } catch { if (isCurrent()) get().showToast(t('节点已删除，未能确认图片回收结果；请勿重复删除文件'), 'error'); }
+    const removedIds = new Set(removedNodes.map((node) => node.id));
+    const stillRemoved = () => isCurrent() && !get().nodes.some((node) => removedIds.has(node.id));
+    await fileService.deleteNodeFiles(
+      removedNodes.filter((node) => !node.data.artifactId).map((node) => node.data), keepReferences, projectId,
+      fileService.deletedGroupFolderNames(groups, removedIds),
+      createNodeFileDeletionContext(get, nodes, removedIds, projectId, stillRemoved),
+    );
+    if (removedNodes.length === 1 && stillRemoved() && get().projectExecutionContext?.kind === 'canvas'
+      && (isGeneratedVideoForTrash(removedNodes[0])
+        || removedNodes[0].type === 'ai-image' && isNativeMediaResultArtifact(removedNodes[0].data.artifactId))) {
+      await recycleDeletedGeneration(get, removedNodes[0], stillRemoved);
     }
     return true;
   }),

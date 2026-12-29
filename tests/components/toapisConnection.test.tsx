@@ -77,6 +77,56 @@ beforeEach(() => {
 });
 afterEach(() => vi.unstubAllGlobals());
 
+function clickHeaderLink(label = '前往厂商控制台') {
+  const header = elements(tree).find((element) => element.type === 'header');
+  const row = elements(header).find(({ props }) => Array.isArray(props.children) && props.children[0]?.type === 'h3');
+  const links = elements(row).filter((element) => element.props.className === 'provider-external-link');
+  expect(links).toHaveLength(1);
+  expect(links[0].props.children).toContain(label);
+  (links[0].props.onClick as () => void)();
+}
+
+describe('厂商标题后的控制台链接', () => {
+  it.each(['cccapi', 'relayonapi'])('新建 %s 时选择厂商后才显示链接', (id) => {
+    props = { ...props, connectionId: undefined, initialConfig: undefined };
+    render();
+    expect(elements(tree).some((item) => item.props.className === 'provider-external-link')).toBe(false);
+    const provider = getProviderDefinition(id)!;
+    const item = elements(tree).find(({ props }) => props.className === 'provider-picker-item'
+      && elements(props.children).some((child) => child.props.children === provider.name))!;
+    (item.props.onClick as () => void)();
+    render();
+    clickHeaderLink();
+    expect(driver.external).toHaveBeenCalledExactlyOnceWith(provider.externalUrl);
+  });
+
+  it.each(['cccapi', 'relayonapi', 'grsai'])('编辑 %s 时沿用原地址和文案', (id) => {
+    props.initialConfig = { name: id, catalogId: id, apiKey: '' };
+    render();
+    clickHeaderLink(id === 'grsai' ? '前往 API Key 页面' : '前往厂商控制台');
+    expect(driver.external).toHaveBeenCalledExactlyOnceWith(
+      id === 'grsai' ? 'https://grsai.com/zh/dashboard/api-keys' : getProviderDefinition(id)!.externalUrl,
+    );
+  });
+
+  it('RunningHub 标题链接跟随站点选择', () => {
+    props.initialConfig = { name: 'RunningHub', catalogId: 'runninghub-model', apiKey: '', baseUrl: 'https://www.runninghub.cn' };
+    render();
+    clickHeaderLink();
+    form().setBaseUrl('https://www.runninghub.ai/openapi/v2'); render();
+    clickHeaderLink();
+    expect(driver.external.mock.calls).toEqual([
+      ['https://www.runninghub.cn?inviteCode=iadc40jt'], ['https://www.runninghub.ai?inviteCode=17k4ifbi'],
+    ]);
+  });
+
+  it('自定义地址不能作为厂商链接', () => {
+    props.initialConfig = { name: 'Custom', catalogId: 'custom-openai', apiKey: '', baseUrl: 'https://example.test' };
+    render();
+    expect(elements(tree).some((item) => item.props.className === 'provider-external-link')).toBe(false);
+  });
+});
+
 describe('ToAPIs 国内与国际站共用凭据', () => {
   it('打开和切换站点保留同一份 Key 与已选自定义模型，邀请链接随站点改变', () => {
     render();
@@ -89,9 +139,7 @@ describe('ToAPIs 国内与国际站共用凭据', () => {
     expect(section().selectedModels).toEqual([expect.objectContaining({
       id: selected.id, executionProfile: selected.executionProfile, imageCapability: selected.imageCapability,
     })]);
-    const content = ProviderConnectionForm(form());
-    const external = elements(content).find((element) => element.props.className === 'provider-external-link')!;
-    (external.props.onClick as () => void)();
+    clickHeaderLink();
     expect(driver.external).toHaveBeenCalledExactlyOnceWith('https://toapis.com/login?aff=SnMr');
     click('保存更改');
     expect(props.onSave).toHaveBeenCalledWith('toapis-user', expect.objectContaining({
@@ -201,6 +249,25 @@ describe('Magpie 目录快照与手动配置', () => {
     }), undefined);
   });
 
+  it.each(['openai-compatible', 'openai-responses', 'anthropic-compatible'] as const)(
+    '保存 Magpie 的连接级协议 %s，重开时继续使用选择的协议', async (protocol) => {
+      setupMagpie();
+      render();
+      form().setChatApiProtocol(protocol);
+      render();
+      await click('保存更改');
+      expect(props.onSave).toHaveBeenCalledWith('magpie-user', expect.objectContaining({
+        chatApiProtocol: protocol,
+        selectedModels: [expect.objectContaining({ id: 'm', contextWindow: 64_000 })],
+      }), undefined);
+      const saved = vi.mocked(props.onSave).mock.calls[0][1];
+      props = { ...props, initialConfig: saved, providerConfigs: { 'magpie-user': saved } };
+      driver.scope = { values: [], index: 0 };
+      render();
+      expect(form().chatApiProtocol).toBe(protocol);
+    },
+  );
+
   it('编辑期间修改协议可取消查询，旧查询迟到时仍保留手动值', async () => {
     setupMagpie();
     let complete!: (value: unknown) => void;
@@ -272,9 +339,9 @@ describe('厂商目录策略保持已有交互', () => {
     (choice.props.onClick as () => void)();
     render();
     expect(section().models.map((model) => model.id)).toEqual(defaults.map((model) => model.id));
-    expect(section().models.filter((model) => model.category === 'text')).toHaveLength(71);
-    expect(section().models.filter((model) => model.category === 'image')).toHaveLength(28);
-    expect(section().models.filter((model) => model.category === 'video')).toHaveLength(33);
+    expect(section().models.filter((model) => model.category === 'text')).toHaveLength(76);
+    expect(section().models.filter((model) => model.category === 'image')).toHaveLength(31);
+    expect(section().models.filter((model) => model.category === 'video')).toHaveLength(44);
     expect(section().models.filter((model) => model.category === 'audio')).toHaveLength(7);
     expect(section().selectedModels).toEqual([]);
     expect(section().missingCredentials).toBe(true);

@@ -105,6 +105,14 @@ function PanoramaNode(props: { id: string; data: BaseNodeData; selected?: boolea
 }
 
 // 懒加载：3D 导演台节点按需连接本地 Tauri 独立窗口
+const Model3DNodeLazy = lazy(() => import('./nodes/Model3DNode'));
+function Model3DNode(props: { id: string; data: BaseNodeData; selected?: boolean }) {
+  return <Suspense fallback={null}><Model3DNodeLazy {...props} /></Suspense>;
+}
+const WebPreviewNodeLazy = lazy(() => import('./nodes/WebPreviewNode'));
+function WebPreviewNode(props: { id: string; data: BaseNodeData; selected?: boolean }) {
+  return <Suspense fallback={null}><WebPreviewNodeLazy {...props} /></Suspense>;
+}
 const DirectorDeskNodeLazy = lazy(() => import('./nodes/DirectorDeskNode'));
 function DirectorDeskNode(props: { id: string; data: BaseNodeData; selected?: boolean }) {
   return <Suspense fallback={null}><DirectorDeskNodeLazy {...props} /></Suspense>;
@@ -151,6 +159,8 @@ const nodeTypes: NodeTypes = withNodeRenderBoundaries({
   'ai-storyboard': StoryboardNode,
   'ai-shotlist': ShotlistNode,
   'ai-director': DirectorDeskNode,
+  'ai-3d': Model3DNode,
+  'web-preview': WebPreviewNode,
   'source-text': TextNode,
   'source-image': ImageNode,
   'source-video': VideoNode,
@@ -367,9 +377,9 @@ function CanvasInner({ onReady }: CanvasProps) {
     Math.max(0, parseInt(lightColor.slice(start, start + 2), 16) - 72)
   )).join(' ')})`;
   const appearanceCanvas = (appearancePreview ?? appearance)?.canvas;
-  const gridDotColor = appearanceCanvas?.gridColor ?? (canvasBackground === 'default'
+  const legacyGridColor = canvasBackground === 'default'
     ? `rgb(${darkShade + 68} ${darkShade + 68} ${darkShade + 84})`
-    : canvasBackground === 'off-white' ? lightDotColor : 'var(--theme-hover)');
+    : canvasBackground === 'off-white' ? lightDotColor : 'var(--theme-hover)';
   // 预设关闭网格时，保留工具栏上次的选择，换回其他预设后继续沿用。
   const gridState = appearanceCanvas?.gridVisible === false ? 'disabled' : showGrid ? 'visible' : 'hidden';
   const [edgeDisplayMode, setEdgeDisplayMode] = useState<CanvasEdgeDisplayMode>(() => {
@@ -697,6 +707,7 @@ function CanvasInner({ onReady }: CanvasProps) {
       const isNeverDialogNode =
         liveNode.type === 'group' ||
         liveNode.type === 'canvas-note' ||
+        liveNode.data?.type === 'ai-3d' ||
         liveNode.data?.type === 'ai-markdown' ||
         isWsagentSharedImagesNode(liveNode.data);
       if (isNeverDialogNode) {
@@ -1152,7 +1163,7 @@ function CanvasInner({ onReady }: CanvasProps) {
         {snapLines.length > 0 && <SnapLinesOverlay lines={snapLines} />}
 
         {/* Grid background */}
-        {gridState === 'visible' && <CanvasGrid color={gridDotColor} />}
+        {gridState === 'visible' && <CanvasGrid color={legacyGridColor} appearanceColor={appearanceCanvas?.gridColor} />}
 
         {/* 操作记录 — 撤销 / 还原 + 可回溯的操作列表 */}
         <Panel position="top-right" className="canvas-history-slot">

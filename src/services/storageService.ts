@@ -5,11 +5,7 @@
 import { isTauriAssetUrl, localMediaUrlToPath } from '../utils/mediaUrl';
 import type { Node } from '@xyflow/react';
 import {
-  saveProjectToDb,
-  getAllProjects,
-  getProjectById,
   getAssetIndexById,
-  deleteProjectFromDb,
   saveWorkflowToDb,
   getAllWorkflows,
   deleteWorkflowFromDb,
@@ -48,7 +44,7 @@ import {
   stripVerbatimPrefix,
 } from './fs/core';
 import { scanDirectoryFiles } from './fs/assetLibrary';
-import { collectNodeFileReferences, recoverUndoTrashReferences, waitForPendingNodeFileDeletions } from './fs/trash';
+import { collectNodeFileReferences, recoverUndoTrashReferences } from './fs/trash';
 import { isPathInsideDir } from './fs/undoTrashJournal';
 import { getRelativeAssetPath, identifyAsset, resolveIndexedAssetPath } from './fs/assetIndex';
 import { createNativeMediaDisplayResolver, isNativeMediaResultArtifact, isNativePlacedImageArtifact, nativeMediaContentDigest, nativeRootImageRenamePatch, type NativeMediaDisplayResolver } from './ai/nativeMedia/nativeMediaDisplay';
@@ -126,7 +122,8 @@ function nativeMediaDisplayContext(projectId: string, lookup: ProjectFileLookup)
     const owner = getNativeProjectOwner(projectId);
     if (!owner) throw new Error('原媒体作品归属不可用');
     const { readNativeProjectSelection, readNativeEpisodeContent } = await import('./indexedDb/nativeProjectRepository');
-    const selection = await readNativeProjectSelection(owner, projectId);
+    const { readFolderMediaSelection } = await import('./projectStore/mediaPreflight');
+    const selection = await readFolderMediaSelection(owner, projectId) ?? await readNativeProjectSelection(owner, projectId);
     if (!selection?.canvas || selection.canvas.id !== projectId || selection.project.id !== owner) throw new Error('原媒体画布归属不可用');
     const resolve = createNativeMediaDisplayResolver(selection.project);
     return { defaultRootRef: selection.canvas.storageRootRef, primaryRootRef: selection.project.storageRootRef,
@@ -1020,8 +1017,9 @@ async function recoverVideoReferenceIdentities(
   if (!hasLegacyReference) return nodes;
   if (!library && ownerId) {
     try {
-      const owner = await getProjectById(ownerId) as ProjectSaveData | undefined;
-      library = owner?.dramaAssets;
+      const { readNativeProjectContent } = await import('./indexedDb/nativeProjectRepository');
+      const owner = await readNativeProjectContent(ownerId);
+      library = owner?.content.dramaAssets;
     } catch {
       console.warn('[项目加载] 共享角色引用身份恢复失败，已保留原引用', { projectId: ownerId });
     }
@@ -1126,6 +1124,14 @@ async function restoreProjectNodes(nodes: unknown, projectId: string, lookup: Pr
           filePath: undefined, __nativeUnavailableMediaFields: [projection, 'output', 'sourceUrl', 'thumbnailUrl'] };
       }
     } else data = await restoreReference(node.data, projection);
+    // 生图交付和重开项目都经过这里。只从已恢复的项目原件补齐像素，不能用节点外框或预览图推算。
+    if ((type === 'ai-image' || (type === 'source-image' && isNativeMediaResultArtifact(data.artifactId)))
+      && data.imageUrl && data.filePath && data !== node.data && isPathInsideDir(data.filePath, projectDir)
+      && ![data.imageWidth, data.imageHeight].every(value => Number.isSafeInteger(value) && (value ?? 0) > 0)) {
+      const { tryReadImageDimensions } = await import('./fileService');
+      const dimensions = await tryReadImageDimensions(data.filePath);
+      if (dimensions) data = { ...data, imageWidth: dimensions.width, imageHeight: dimensions.height };
+    }
     if (getNativeProjectOwner(projectId) && data.relativePath && !data.filePath) {
       const missing = NODE_MEDIA_URL_KEYS.filter((key) => data[key] === data.relativePath || node.data?.[key] === data.relativePath);
       if (missing.length) {
@@ -1526,31 +1532,6 @@ export interface ProjectSaveData {
 
 export type ProjectSummaryData = Omit<ProjectSaveData, 'nodes' | 'edges' | 'groups' | 'dramaAssets'>;
 
-/** 保存项目到 IndexedDB */
-export async function saveProject(data: ProjectSaveData, signal?: AbortSignal): Promise<string> {
-  try {
-    signal?.throwIfAborted();
-    const payload = await serializeProjectRecord(data);
-    const saveOptions: [signal?: AbortSignal] = signal ? [signal] : [];
-    await saveProjectToDb(payload, ...saveOptions);
-    console.log('Project saved to IndexedDB:', data.id);
-    return data.id;
-  } catch (error) {
-    if (!signal?.aborted) console.error('Save project to IndexedDB failed:', error);
-    throw error;
-  }
-}
-
-/** 从 IndexedDB 加载所有项目元数据 */
-export async function loadProjectsList(): Promise<ProjectSummaryData[]> {
-  try {
-    return await getAllProjects();
-  } catch (error) {
-    console.error('Load projects list failed:', error);
-    throw error;
-  }
-}
-
 async function collectProjectTrashReferences(record: ProjectSaveData, root: string) {
   const references = new Set<string>();
   const add = (value: string) => {
@@ -1645,41 +1626,6 @@ export async function restoreProjectRecord(persistedRecord: ProjectSaveData, opt
         episodeAssetRoster: persistedRecord.parentId ? normalizeEpisodeAssetRoster(persistedRecord.episodeAssetRoster) : undefined,
       } : {}),
     };
-}
-
-/** 从 IndexedDB 加载单个旧项目完整数据 */
-export async function loadProjectData(id: string, options?: ProjectRestoreOptions): Promise<ProjectSaveData | null> {
-  try {
-    if (options?.recoverUndoTrash) await waitForPendingNodeFileDeletions();
-    const record = await getProjectById(id);
-    if (!record) return null;
-    options?.assertCurrent?.();
-    let persistedRecord = record as ProjectSaveData;
-    if (projectRecordContainsInlineMedia(persistedRecord)) {
-      try {
-        persistedRecord = await serializeProjectRecord(persistedRecord);
-        await saveProjectToDb(persistedRecord);
-        console.log('[项目加载] 已将旧的内嵌媒体迁移到项目目录:', id);
-      } catch (error) {
-        console.warn('[项目加载] 内嵌媒体迁移失败，未覆盖原项目数据', { projectId: id, error });
-      }
-    }
-    return await restoreProjectRecord(persistedRecord, options);
-  } catch (error) {
-    console.error('Load project data failed:', error);
-    return null;
-  }
-}
-
-/** 从 IndexedDB 删除项目 */
-export async function deleteProjectData(id: string): Promise<void> {
-  try {
-    await deleteProjectFromDb(id);
-    console.log('Project deleted from IndexedDB:', id);
-  } catch (error) {
-    console.error('Delete project from IndexedDB failed:', error);
-    throw error;
-  }
 }
 
 export async function saveWorkflow(record: WorkflowRecord): Promise<void> {

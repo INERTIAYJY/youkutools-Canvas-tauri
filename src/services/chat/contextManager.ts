@@ -12,7 +12,7 @@
  */
 import { useAppStore } from '../../store/useAppStore';
 import { projectMemoryOwnerId } from '../../store/store.utils';
-import { getConfiguredModelGroups } from '../ai/modelCatalog';
+import { getAssistantTextModelGroups } from '../ai/modelCatalog';
 import {
   resolveTextModelContextSpec,
   type TextModelContextSpec,
@@ -32,7 +32,7 @@ import {
 import { rankProjectMemories } from './memoryRetrieval';
 import { buildLearnedPromptContext } from './promptLearningService';
 import { estimateTokens } from './tokenEstimate';
-import { getAssistantTextModelCandidates } from '../projectSettingsService';
+import { getEffectiveAssistantModelId } from '../ai/assistantModelSelection';
 import { findHistoryCutIndex, historyMessageContent, messageContentWithSources } from './contextTranscript';
 
 export { estimateTokens };
@@ -93,21 +93,19 @@ export function resolveAssistantContextSpec(projectId?: string, modelId?: string
   const state = useAppStore.getState();
   const config = state.config;
   const project = state.projects.find((item) => item.id === (projectId ?? state.currentProjectId));
-  const candidates = modelId !== undefined ? [modelId] : getAssistantTextModelCandidates(
-    project?.settings,
-    config.assistantModelId,
-  );
-  const configuredModels = getConfiguredModelGroups(config, 'ai-text')
-    .flatMap((group) => group.models);
-  for (const candidate of candidates) {
+  const candidate = modelId ?? getEffectiveAssistantModelId(config, project?.settings);
+  if (candidate) {
     const selectedModelId = candidate.replace(/^general\//, '');
     const generalModel = config.generalModels?.find(
       (item) => item.id === selectedModelId && item.category === 'text',
     );
     if (generalModel) return toAssistantContextSpec(generalModel);
-    const configuredModel = configuredModels.find((item) => item.value === candidate);
+    const configuredModel = getAssistantTextModelGroups(config)
+      .flatMap((group) => group.models).find((item) => item.value === candidate);
     if (configuredModel) {
-      return toAssistantContextSpec({ modelId: configuredModel.value, name: configuredModel.label });
+      return toAssistantContextSpec({
+        modelId: configuredModel.value, name: configuredModel.label, contextWindow: configuredModel.contextWindow,
+      });
     }
   }
   return toAssistantContextSpec(null);
@@ -303,6 +301,15 @@ interface BuildResult {
   droppedHistoryCount: number;
 }
 
+function assertInputFits(tokens: number, inputBudget: number): void {
+  if (tokens > inputBudget) {
+    throw new ContextBudgetError(
+      'CONTEXT_INPUT_TOO_LARGE',
+      `当前消息与系统上下文估算约 ${tokens} token，超过模型输入预算 ${inputBudget}，请精简消息或更换更大上下文的模型`,
+    );
+  }
+}
+
 function buildMessages(
   systemPrompt: string,
   memoryBlock: string,
@@ -324,7 +331,10 @@ function buildMessages(
     ? PER_MESSAGE_OVERHEAD + estimateTokens(summaryContent)
     : 0;
   const userTokens = PER_MESSAGE_OVERHEAD + estimateTokens(userMessage);
-  const fixedTokens = systemTokens + memoryTokens + summaryTokens + userTokens;
+  // 压缩无法缩短系统规则、记忆和本轮输入。旧摘要仍可合并，留到压缩后再核对。
+  const requiredTokens = systemTokens + memoryTokens + userTokens;
+  assertInputFits(requiredTokens, inputBudget);
+  const fixedTokens = requiredTokens + summaryTokens;
 
   // 按完整轮次保留连续的最近历史，不跳过大消息后再塞入更早的小消息。
   let historyTokens = 0;
@@ -437,14 +447,7 @@ export async function assembleAgentContext(
     }).catch(() => { /* 预压缩失败不影响本次请求，下次达到 90% 时再强制压缩 */ });
   }
 
-  // 系统规则 + 记忆 + 摘要 + 用户消息本身超出预算：无法继续压缩，拒绝发送
-  const fixedOnly = buildMessages(systemPrompt, memoryBlock, summary, [], userMessage, spec.inputBudget);
-  if (fixedOnly.estimatedTokens > spec.inputBudget) {
-    throw new ContextBudgetError(
-      'CONTEXT_INPUT_TOO_LARGE',
-      `当前消息与系统上下文估算约 ${fixedOnly.estimatedTokens} token，超过模型输入预算 ${spec.inputBudget}，请精简消息或更换更大上下文的模型`,
-    );
-  }
+  assertInputFits(result.estimatedTokens, spec.inputBudget);
 
   return {
     messages: result.messages,

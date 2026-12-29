@@ -2,6 +2,9 @@
  * ai/generateText — 文本生成入口
  */
 import { useAppStore } from '../../store/useAppStore';
+import { t } from '../../i18n';
+import { CODEX_EXTERNAL_PROVIDER_ID } from '../../types/externalAgent';
+import { isCodexTextRef } from './codexTextModel';
 import { DEFAULT_BASE_URLS } from '../../constants/api';
 import type { AIGenerateParams, MediaReference, ProtocolJsonValue, TextGenerationResult } from '../../types/aiTypes';
 import {
@@ -17,18 +20,19 @@ import { resolvePromptToChatContent, resolvePromptWithMediaRefs } from './prompt
 import { parseWorkflowInputMentions } from './providers/runninghubWorkflowInputs';
 import { resolveChatContentImageDataUrls, resolveContentImageUrls, VLM_MAX_IMAGES } from './imageUtils';
 import { getProviderPolicy, resolveProviderCatalogId } from './providerPolicies';
+import { findSelectedTextModel, selectedTextInputModalities } from './modelCatalog';
 import { redactVolcengineError } from './providers/volcengineError';
 import { collectConnectedReferenceMedia, getMediaReferenceUrls, mergeMediaReferences } from './connectedReferenceMedia';
 import { executeModelProtocol, resolveModelExecutionProfile } from './modelProtocol';
 import {
   buildChatApiRequest,
-  getMagpieChatBudgetOptions,
+  getChatBudgetOptions,
   parseChatApiResponse,
   resolveChatApiProtocol,
   resolveNativeTextChatProtocol,
   type ChatApiMessage,
 } from './chatApiProtocol';
-import type { ChatApiProtocol } from '../../types';
+import type { ChatApiProtocol, ProviderModelSelection } from '../../types';
 import { resolvePluginModelProtocol } from './pluginModelProtocol';
 import { hasVisionInputCapability, resolveTextModelContextSpec } from './textModelCapabilities';
 import { expandMiniMaxH3Prompt } from './minimaxH3Prompt';
@@ -43,8 +47,57 @@ interface TextVideoInput {
   prepareFrameFallback: (signal: AbortSignal) => Promise<{ imageUrl: string; context: string }>;
 }
 
+function assertImageInputEnabled(modalities: ProviderModelSelection['inputModalities'], videoInput?: TextVideoInput) {
+  // 旧连接未声明输入能力时仍允许直接传图，只拦截明确的仅文本配置。
+  if (modalities === undefined || modalities.includes('image')) return;
+  const message = t('当前模型未启用图片输入，请移除图片或选择支持图片输入的文本模型');
+  if (videoInput) throw new TextVideoInputError(message);
+  throw new Error(message);
+}
+
 export async function generateText(params: AIGenerateParams, videoInput?: TextVideoInput): Promise<string> {
   return (await generateTextResult(params, videoInput)).text;
+}
+
+async function generateCodexText(params: AIGenerateParams, prompt: string, videoInput?: TextVideoInput) {
+  if (params.provider !== CODEX_EXTERNAL_PROVIDER_ID || !isCodexTextRef(params.model) || params.workflowId) {
+    throw new TextVideoInputError(t('请刷新 Codex 连接并重新选择模型'));
+  }
+  const source = useAppStore.getState();
+  const scope = params.codexScope ?? { projectId: source.currentProjectId };
+  const nodeId = scope.nodeId ?? params.nodeId;
+  const node = nodeId ? source.nodes.find((entry) => entry.id === nodeId) : undefined;
+  if (nodeId && (!node || (params.nodeId && params.nodeId !== nodeId) || scope.projectId !== source.currentProjectId)) {
+    throw new DOMException('画布或输入已变化', 'AbortError');
+  }
+  const revision = nodeId ? source.getCurrentRevision() : undefined;
+  const guard = new AbortController();
+  const signal = params.signal ? AbortSignal.any([params.signal, guard.signal]) : guard.signal;
+  // 排队或异步核验执行器时若切换项目或删除了目标节点，也要阻止旧请求启动。
+  const unsubscribe = useAppStore.subscribe((state, previous) => {
+    if (state.currentProjectId !== source.currentProjectId || (node && state.nodes !== previous.nodes
+      && !state.nodes.some((entry) => entry.id === node.id && entry.data.type === node.data.type))) guard.abort();
+  });
+  try {
+    const { assertCodexTextOnly, executeCodexText, resolveCodexTextPrompt } = await import('./codexTextExecution');
+    signal.throwIfAborted();
+    assertCodexTextOnly(!!videoInput || !!params.imageUrls?.length
+      || collectConnectedReferenceMedia(params.nodeId).references.length > 0);
+    // 分集、剧本等正文已由调用方冻结。字面标记不能引用当前打开的另一张画布。
+    const text = scope.objectType && !nodeId
+      ? prompt
+      : await resolveCodexTextPrompt(prompt, { signal, projectId: scope.projectId });
+    return await executeCodexText({
+      model: params.model, prompt: text, scope: { ...scope, nodeId }, signal,
+      assertCurrent: () => {
+        if (nodeId && useAppStore.getState().getCurrentRevision() !== revision) {
+          throw new DOMException('画布或输入已变化', 'AbortError');
+        }
+      },
+    });
+  } finally {
+    unsubscribe();
+  }
 }
 
 /** 节点交付入口保留 ComfyUI 回执；普通文本消费者仍使用 generateText。 */
@@ -53,6 +106,10 @@ export async function generateTextResult(params: AIGenerateParams, videoInput?: 
   const { model, provider } = params;
   const config = useAppStore.getState().config;
   const rawPrompt = expandMiniMaxH3Prompt(params.prompt);
+
+  if (provider === CODEX_EXTERNAL_PROVIDER_ID || isCodexTextRef(model)) {
+    return { text: await generateCodexText(params, rawPrompt, videoInput) };
+  }
 
   if (provider === 'muse') {
     const { MUSE_TEXT_MODEL } = await import('./museModels');
@@ -76,6 +133,9 @@ export async function generateTextResult(params: AIGenerateParams, videoInput?: 
     const references = mergeMediaReferences(media.references,
       videoInput ? connected.filter((reference) => reference.kind === 'image') : connected);
     if (references.some((reference) => reference.kind !== 'image')) throw new Error('Muse 文本问答仅支持文本与图片，不支持视频或音频引用');
+    if (references.length || params.imageUrls?.length || videoInput) {
+      assertImageInputEnabled(selectedTextInputModalities(config.providers.muse.selectedModels, provider, MUSE_TEXT_MODEL), videoInput);
+    }
     const frames = await videoInput?.prepareFrameFallback(params.signal ?? new AbortController().signal);
     const images = [...new Set([...getMediaReferenceUrls(references, 'image', 'local'), ...(params.imageUrls ?? []), ...(frames ? [frames.imageUrl] : [])])];
     videoInput?.assertCurrent();
@@ -145,7 +205,7 @@ export async function generateTextResult(params: AIGenerateParams, videoInput?: 
   // ── 通用模型 ──
   if (provider === 'general') {
     const gm = resolveGeneralModel(model);
-    if (!gm) throw new Error('未找到该通用模型配置\n请在「设置 → API Key」中检查');
+    if (!gm || gm.category !== 'text') throw new Error(t('文本模型配置已变化，请重新选择'));
     const connection = resolveGeneralModelConnection(model);
     if (!connection) throw new Error(`通用模型 "${gm.name}" 的连接配置不存在`);
     if (!connection.baseUrl) throw new Error(`通用模型 "${gm.name}" 未配置接口地址`);
@@ -175,6 +235,20 @@ export async function generateTextResult(params: AIGenerateParams, videoInput?: 
 
   if (provider !== 'general') {
     modelName = extractModelName(model, provider);
+  }
+
+  // 通用模型按连接中的原始 ID 核对，内置模型沿用目录别名和自动分类。隐藏节点菜单不撤销勾选。
+  const connection = config.providers[providerConfigId];
+  const selections = connection?.selectedModels;
+  const selected = generalModel
+    ? selections?.find((item) => item.id === modelName)
+    : findSelectedTextModel(selections, providerConfigId, modelName);
+  // 两个 ID 均在同一目录独立列出时，相近拼写不能替代旧节点的勾选，也不能借用其识图开关。
+  const selectedId = selected && extractModelName(selected.id, providerConfigId);
+  const listed = (id: string) => connection?.catalogModels?.some((item) => extractModelName(item.id, providerConfigId) === id);
+  const distinctAlias = !generalModel && selectedId !== undefined && selectedId !== modelName && listed(modelName) && listed(selectedId);
+  if (selections !== undefined && (!selected || distinctAlias || (selected.category !== 'text' && (generalModel || selected.categoryManual)))) {
+    throw new Error(t('文本模型配置已变化，请重新选择'));
   }
 
   const providerCatalogId = resolveProviderCatalogId(providerConfigId, config.providers[providerConfigId]);
@@ -213,7 +287,8 @@ export async function generateTextResult(params: AIGenerateParams, videoInput?: 
     if (videoInput && !nativeVideo && profile?.preset === 'custom') {
       throw new TextVideoInputError('请选择支持视频或图片输入的模型生成预演');
     }
-    if (videoInput && !nativeVideo && !hasVisionInputCapability(generalModel ?? { modelId: modelName })) {
+    const inputModalities = generalModel ? generalModel.inputModalities : selected?.inputModalities;
+    if (videoInput && !nativeVideo && !hasVisionInputCapability({ modelId: modelName, inputModalities })) {
       throw new TextVideoInputError('请选择支持视频或图片输入的模型生成预演');
     }
     assertVideoCurrent();
@@ -221,6 +296,9 @@ export async function generateTextResult(params: AIGenerateParams, videoInput?: 
     lease?.assertActive();
     signal.throwIfAborted();
     if (!resolvedPrompt.textContent.trim()) throw new Error('提示词不能为空');
+    if (params.imageUrls?.length || typeof resolvedPrompt.content !== 'string') {
+      assertImageInputEnabled(inputModalities, videoInput);
+    }
 
     if (videoInput && !nativeVideo && !usesVolcengineTos) {
       const attachedImages = typeof resolvedPrompt.content === 'string' ? 0
@@ -258,6 +336,7 @@ export async function generateTextResult(params: AIGenerateParams, videoInput?: 
       { type: 'video_url', video_url: { url: videoUrl } },
     ] : resolvedContent;
     const messages: ChatApiMessage[] = [{ role: 'user', content: messageContent }];
+    const mergeSystemMessages = config.providers[providerConfigId]?.mergeSystemMessages === true;
 
     if (generalModel?.executionProfile && generalModel.executionProfile.preset !== 'plugin' && !nativeTextProtocol && !nativeVideo) {
       const protocol = resolveModelExecutionProfile(generalModel.executionProfile);
@@ -267,6 +346,7 @@ export async function generateTextResult(params: AIGenerateParams, videoInput?: 
         apiKey,
         baseUrl,
         protocol,
+        mergeSystemMessages,
         ...(usesVolcengineTos || videoInput ? { sensitive: true } : {}),
         ...(videoInput ? { beforeSubmit: assertVideoCurrent } : {}),
         variables: {
@@ -281,17 +361,21 @@ export async function generateTextResult(params: AIGenerateParams, videoInput?: 
     }
 
     // 未配置模型级协议时按连接协议执行；旧连接缺省仍是 OpenAI Chat Completions。
-    const budget = generalModel && !lease && catalogId === 'magpie'
-      ? resolveTextModelContextSpec(generalModel) : undefined;
-    const catalogOutputDeclared = generalModel?.catalogMaxOutputTokens !== undefined;
+    const magpie = generalModel && catalogId === 'magpie' && !lease
+      ? { outputDeclared: generalModel.catalogMaxOutputTokens !== undefined } : undefined;
+    const budget = !lease && (magpie || chatApiProtocol === 'anthropic-compatible')
+      ? resolveTextModelContextSpec(generalModel ?? {
+        modelId: modelName, contextWindow: selected?.category === 'text' ? selected.contextWindow : undefined,
+      }) : undefined;
     const request = buildChatApiRequest({
       protocol: chatApiProtocol,
       apiKey,
       baseUrl,
       model: modelName,
       messages,
+      mergeSystemMessages,
       stream: false,
-      ...getMagpieChatBudgetOptions(chatApiProtocol, budget, catalogOutputDeclared),
+      ...getChatBudgetOptions(chatApiProtocol, budget, magpie),
       signal,
     });
     if (nativeVideo === 'gemini' && typeof request.init.body === 'string'

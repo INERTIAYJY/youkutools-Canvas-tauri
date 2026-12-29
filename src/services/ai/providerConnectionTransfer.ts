@@ -70,6 +70,7 @@ export function serializeConnection(config: ApiProviderConfig, workflows: Workfl
       ...(config.catalogId === 'relayonapi' ? { relayonGroup: config.relayonGroup } : {}),
       baseUrl: config.baseUrl,
       chatApiProtocol: resolveChatApiProtocol(config.chatApiProtocol),
+      ...(!customWorkflow && config.mergeSystemMessages === true ? { mergeSystemMessages: true } : {}),
       selectedModels: config.selectedModels,
       catalogModels: config.catalogId === 'magpie' ? undefined : config.catalogModels,
       visibleModelCategories: config.visibleModelCategories,
@@ -139,6 +140,10 @@ function parseModel(value: unknown, path: string, diagnostics: ConnectionImportD
   };
   const description = asString(value.description);
   if (description) model.description = description.slice(0, 500);
+  if (value.descriptionManual === true && typeof value.description === 'string') {
+    model.descriptionManual = true;
+    model.description ??= '';
+  }
   if (typeof value.contextWindow === 'number' && Number.isFinite(value.contextWindow)) {
     model.contextWindow = Math.max(0, Math.floor(value.contextWindow));
   }
@@ -146,6 +151,7 @@ function parseModel(value: unknown, path: string, diagnostics: ConnectionImportD
     model.inputModalities = value.inputModalities.filter(
       (item): item is 'text' | 'image' => item === 'text' || item === 'image',
     );
+    if (value.inputModalitiesManual === true && model.inputModalities.length > 0) model.inputModalitiesManual = true;
   }
   if (value.videoCapability !== undefined && !isRecord(value.videoCapability)) {
     diagnose('videoCapability', '视频能力必须是 JSON 对象，未确认的可选参数可以不声明');
@@ -286,6 +292,7 @@ export function parseConnectionShare(text: string): ParsedConnectionShare | null
       apiKey: '',
       baseUrl: customWorkflow ? normalizeWorkflowApiBaseUrl(asString(source.baseUrl), true) : normalizeBaseUrl(asString(source.baseUrl), chatApiProtocol) || undefined,
       chatApiProtocol,
+      ...(!customWorkflow && source.mergeSystemMessages === true ? { mergeSystemMessages: true } : {}),
       catalogId,
       ...(catalogId === 'cccapi' ? { cccGroup: asString(source.cccGroup)?.slice(0, 120) } : {}),
       ...(catalogId === 'relayonapi' ? { relayonGroup: asString(source.relayonGroup)?.slice(0, 120) } : {}),

@@ -1,4 +1,5 @@
 /** APIMart图片每个POST先写前意图；完成后只续查原任务集合。 */
+import { nativeMediaDelivered } from './nativeMediaRecoverySummary';
 import type { NativeMediaTaskRecord } from '../../indexedDb/nativeMediaTaskRepository';
 import { prepareNativeMediaTask, assertNativeMediaPrepared, listNativeMediaTasks } from '../../indexedDb/nativeMediaTaskRepository';
 import { beginNativeImageBatchSubmission, retainNativeImageBatchSubmission, sealNativeImageBatchSubmissions } from '../../indexedDb/nativeImageBatchRepository';
@@ -59,8 +60,12 @@ export async function submitNativeApimartImageBatch(input: { baseUrl: string; mo
       record = await beginNativeImageBatchSubmission(record, submissionId, { preparation });
       input.signal?.throwIfAborted(); await input.beforeSubmit?.(); await assertNativeVideoSubmissionInput(record, context);
       input.signal?.throwIfAborted(); preparation.assertCurrent(); preparation.release(); preparation = undefined; requestSent = true;
-      const taskIds = await input.submit(body, input.signal, submissionId);
+      const taskIds = [...new Set(await input.submit(body, input.signal, submissionId))];
+      const known = new Set(record.apimartImageBatch!.tasks.map((task) => task.taskId));
+      // 已有任务号不能充当另一笔独立 POST 的受理凭据，原提交保持 unknown，后续槽位不再发送。
+      if (!taskIds.some((id) => !known.has(id))) throw new Error('新提交没有返回独立任务号，请核对原图片批次');
       record = await retainNativeImageBatchSubmission(record, submissionId, { taskIds });
+      if (taskIds.some((id) => known.has(id))) break;
     } catch (error) {
       firstError = error;
       if (!requestSent || getHttpResponseError(error)?.definitiveFailure === true) {
@@ -80,10 +85,7 @@ export async function submitNativeApimartImageBatch(input: { baseUrl: string; mo
     let settled: NativeMediaTaskRecord | undefined;
     try { settled = (await listNativeMediaTasks(record.ownerProjectId, { canvasId: record.canvasId, operationId: record.operationId })).find((row) => row.operationId === record.operationId); }
     catch (error) { recoveryError ??= error; }
-    if (settled?.status === 'delivered') {
-      const delivered = new Error(`原图片候选已完整保存并交付（${record.operationId}）`);
-      delivered.name = 'NativeMediaTaskDelivered'; Object.assign(delivered, { nativeOperationId: record.operationId }); throw delivered;
-    }
+    if (settled?.status === 'delivered') throw nativeMediaDelivered(settled);
     if (settled?.status === 'failed') throw recoveryError ?? new Error('原图片任务均已确认失败，原回执保留');
     firstError = recoveryError ?? firstError;
   }

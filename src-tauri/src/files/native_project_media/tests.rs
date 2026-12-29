@@ -1,6 +1,246 @@
 use super::*;
 const PROJECT: &str = "p2-12345678-1234-4123-8123-123456789abc";
 
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+mod agent_files {
+    use super::{fixture, fs, Path, PathAccess, Sha256, Digest, PROJECT};
+    use super::agent_workspace::{execute, WorkspaceReference, WorkspaceRequest, WorkspaceResult};
+    use serde_json::{json, Value};
+
+    const RESULT: &str = "result-01234567-89ab-4cde-bfed-cba987654321";
+    const CANVAS: &str = "c2-01234567-89ab-4cde-bfed-cba987654321";
+    const EPISODE: &str = "e2-01234567-89ab-4cde-bfed-cba987654321";
+    const INPUT: &str = "agent-teams/team_1/input";
+
+    fn reference(prefix: &str, data: &str) -> Value {
+        let hash = format!("{:x}", Sha256::digest(data.as_bytes()));
+        json!({"relativePath":format!(".agent-workspace/{prefix}-{hash}.json"), "sha256":hash, "bytes":data.len()})
+    }
+
+    fn team() -> Value {
+        json!({"version":1, "runId":"team_1", "kind":"input", "parentArtifactIds":[], "text":"{\"主题\":\"海边\"}"})
+    }
+
+    fn result() -> Value {
+        json!({"version":1, "taskId":"t_1", "projectId":CANVAS, "conversationId":"对话一", "id":RESULT,
+            "toolId":"canvas_read", "text":"项目内容", "resultContext":{"executionContext":{"kind":"canvas",
+            "schemaVersion":2, "modelGeneration":1, "projectId":PROJECT, "projectEpoch":3,
+            "canvasId":CANVAS, "canvasRevision":2, "canvasEpoch":4, "episodeId":EPISODE}}})
+    }
+
+    fn access(root: &Path, raw: &Value, data: Option<&str>) -> Result<WorkspaceResult, String> {
+        let reference = serde_json::from_value(raw.clone()).unwrap();
+        let request = match data {
+            Some(data) => WorkspaceRequest::Write { data: data.into() },
+            None => WorkspaceRequest::Read {},
+        };
+        execute(root, PROJECT, &reference, request, |_,_| Ok(()))
+    }
+
+    #[test]
+    fn workspace_roundtrips_only_immutable_team_artifacts() {
+        let root = fixture();
+        for kind in ["input", "outline", "draft", "review", "decision", "revision", "original", "reader-verdict"] {
+            let mut doc = team();
+            doc["kind"] = json!(kind);
+            if kind == "reader-verdict" {
+                doc["roleId"] = json!("reader");
+                doc["stageId"] = json!("reader-1");
+                doc["text"] = json!("1");
+            }
+            if kind == "original" { doc["text"] = json!(""); }
+            let data = doc.to_string();
+            let raw = reference(&format!("agent-teams/team_1/{kind}"), &data);
+            let target = root.join(raw["relativePath"].as_str().unwrap());
+            assert!(access(&root, &raw, None).is_err());
+            assert!(!target.exists());
+            assert_eq!(access(&root, &raw, Some(&data)), Ok(WorkspaceResult::Created(true)));
+            assert_eq!(access(&root, &raw, Some(&data)), Ok(WorkspaceResult::Created(false)));
+            assert_eq!(access(&root, &raw, None), Ok(WorkspaceResult::Data(data.clone())));
+            let occupant = "x".repeat(data.len());
+            fs::write(&target, &occupant).unwrap();
+            assert!(access(&root, &raw, Some(&data)).is_err());
+            assert!(access(&root, &raw, None).is_err());
+            assert_eq!(fs::read_to_string(&target).unwrap(), occupant);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn workspace_checks_task_file_hash_size_and_document_before_creating_directories() {
+        let root = fixture();
+        let data = team().to_string();
+        for prefix in ["agent-teams/../input", "agent-results/team_1/input", "agent-teams/team_1/draft",
+            "agent-teams/team_1/depth/input", "agent-teams/team_1/bogus", "agent-teams/team_2/input",
+            "agent-teams/con/input", "agent-teams/one\\two/input", "agent-teams//input", "agent-teams/./input",
+            "agent-teams/a:1/input", "agent-teams/team_1/reader-verdict", "agent-private/team_1/input"] {
+            assert!(access(&root, &reference(prefix, &data), Some(&data)).is_err(), "{prefix}");
+        }
+        for invalid in ["", "hash", "[]", "{}", "{", "{\"kind\":\"input\",\"runId\":\"team_1\"}"] {
+            assert!(access(&root, &reference(INPUT, invalid), Some(invalid)).is_err());
+        }
+        let mut raw = reference(INPUT, &data);
+        let valid = raw["relativePath"].as_str().unwrap().to_owned();
+        for name in [format!("/{valid}"), format!("{valid}/"), valid.to_uppercase(), valid.replace(".agent-workspace/",""),
+            valid.replace(".json",".txt"), valid.replace(".json",".json/../other.json")] {
+            raw["relativePath"] = json!(name);
+            assert!(access(&root, &raw, Some(&data)).is_err());
+        }
+        let mut raw = reference(INPUT, &data);
+        assert!(access(&root, &raw, Some(&data.replace("海边","海上"))).is_err());
+        raw["sha256"] = json!("a".repeat(64));
+        assert!(access(&root, &raw, Some(&data)).is_err());
+        let mut raw = reference(INPUT, &data);
+        raw["bytes"] = json!(data.len() + 1);
+        assert!(access(&root, &raw, Some(&data)).is_err());
+        raw["path"] = json!("elsewhere");
+        assert!(serde_json::from_value::<WorkspaceReference>(raw).is_err());
+        for invalid in [json!({"action":"read","data":"x"}), json!({"action":"write","data":"x","overwrite":true}),
+            json!({"action":"delete"}), json!({"action":"write","data":[1]})] {
+            assert!(serde_json::from_value::<WorkspaceRequest>(invalid).is_err());
+        }
+        for (key, value) in [("runId", json!("other")), ("version", json!(2)), ("parentArtifactIds", json!([1])),
+            ("roleId", json!("reader")), ("text", json!(" ")), ("extra", json!("other"))] {
+            let mut doc = team();
+            doc[key] = value;
+            let invalid = doc.to_string();
+            assert!(access(&root, &reference(INPUT, &invalid), Some(&invalid)).is_err());
+        }
+        assert!(!root.join(".agent-workspace").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn workspace_context_checks_result_document_and_preserves_legacy_read_only_binding() {
+        let root = fixture();
+        let prefix = format!("agent-results/t_1/{RESULT}");
+        for (key, value) in [("taskId",json!("t_2")), ("id", json!("other")), ("projectId",json!("other")),
+            ("toolId", json!("")), ("resultContext",json!({})), ("extra",json!(false))] {
+            let mut doc = result();
+            doc[key] = value;
+            let invalid = doc.to_string();
+            assert!(access(&root, &reference(&prefix, &invalid), Some(&invalid)).is_err());
+        }
+        let mut doc = result();
+        doc["resultContext"]["executionContext"]["projectId"] = json!("p2-00000000-0000-4000-8000-000000000000");
+        let invalid = doc.to_string();
+        assert!(access(&root, &reference(&prefix, &invalid), Some(&invalid)).is_err());
+        assert!(!root.join(".agent-workspace").exists());
+        for id in [PROJECT, CANVAS, EPISODE] {
+            let mut doc = result();
+            doc["projectId"] = json!(id);
+            let data = doc.to_string();
+            let raw = reference(&prefix, &data);
+            assert_eq!(access(&root, &raw, Some(&data)), Ok(WorkspaceResult::Created(true)));
+            assert_eq!(access(&root, &raw, None), Ok(WorkspaceResult::Data(data)));
+        }
+        let mut doc = result();
+        doc["executionContext"] = doc.as_object_mut().unwrap().remove("resultContext").unwrap()["executionContext"].clone();
+        let legacy = doc.to_string();
+        let raw = reference(&prefix, &legacy);
+        assert!(access(&root, &raw, Some(&legacy)).is_err());
+        fs::write(root.join(raw["relativePath"].as_str().unwrap()), &legacy).unwrap();
+        assert_eq!(access(&root, &raw, None), Ok(WorkspaceResult::Data(legacy)));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn workspace_byte_limits_and_ownership_are_checked_at_publish_and_readback() {
+        use std::cell::Cell;
+        let root = fixture();
+        for (prefix, mut doc, limit) in [(INPUT.to_owned(), team(), 1024*1024),
+            (format!("agent-results/t_1/{RESULT}"), result(), 2*1024*1024)] {
+            doc["text"] = json!("");
+            doc["text"] = json!("x".repeat(limit - doc.to_string().len()));
+            let data = doc.to_string();
+            assert_eq!(data.len(), limit);
+            let oversized = format!("{data} ");
+            assert!(access(&root, &reference(&prefix, &oversized), Some(&oversized)).is_err());
+            let raw = reference(&prefix, &data);
+            let target = root.join(raw["relativePath"].as_str().unwrap());
+            let r: WorkspaceReference = serde_json::from_value(raw.clone()).unwrap();
+            let write = || WorkspaceRequest::Write {data:data.clone()};
+            assert!(execute(&root, "other", &r, write(), |_,_| Ok(())).is_err());
+            assert!(execute(&root, PROJECT, &r, write(), |_,_| Err("revoked".into())).is_err());
+            let hits = Cell::new(0);
+            assert!(execute(&root, PROJECT, &r, write(), |path, access| {
+                if path == target && access == PathAccess::Write {
+                    hits.set(hits.get() + 1);
+                    if hits.get() == 2 { return Err("revoked".into()); }
+                }
+                Ok(())
+            }).is_err());
+            assert_eq!(hits.get(), 2);
+            assert_eq!(fs::read_dir(target.parent().unwrap()).unwrap().count(), 0);
+            assert_eq!(access(&root, &raw, Some(&data)), Ok(WorkspaceResult::Created(true)));
+            let reads = Cell::new(0);
+            assert!(execute(&root, PROJECT, &r, WorkspaceRequest::Read {}, |path, access| {
+                if path == target && access == PathAccess::Read {
+                    reads.set(reads.get() + 1);
+                    if reads.get() == 2 { return Err("revoked".into()); }
+                }
+                Ok(())
+            }).is_err());
+            assert_eq!(reads.get(), 2);
+            assert_eq!(access(&root, &raw, None), Ok(WorkspaceResult::Data(data)));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn workspace_publish_does_not_replace_a_concurrent_writer() {
+        let root = fixture();
+        let data = team().to_string();
+        let raw = reference(INPUT, &data);
+        let target = root.join(raw["relativePath"].as_str().unwrap());
+        let r = serde_json::from_value(raw).unwrap();
+        let request = WorkspaceRequest::Write {data};
+        assert!(execute(&root, PROJECT, &r, request, |path,_| {
+            if path == target && fs::read_dir(target.parent().unwrap()).unwrap().next().is_some() && !target.exists() {
+                fs::write(&target, "other").unwrap();
+            }
+            Ok(())
+        }).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "other");
+        assert_eq!(fs::read_dir(target.parent().unwrap()).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_rejects_directory_links_file_links_and_multiple_hard_links() {
+        use std::os::unix::fs::symlink;
+        let root = fixture();
+        let outside = root.join("other");
+        let data = team().to_string();
+        let raw = reference(INPUT, &data);
+        let target = root.join(raw["relativePath"].as_str().unwrap());
+        let reject = || {
+            assert!(access(&root, &raw, Some(&data)).is_err());
+            assert!(access(&root, &raw, None).is_err());
+        };
+        fs::create_dir(&outside).unwrap();
+        let mut dir = root.clone();
+        for name in [".agent-workspace", "agent-teams", "team_1"] {
+            dir.push(name);
+            symlink(&outside, &dir).unwrap();
+            reject();
+            assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+            fs::remove_file(&dir).unwrap();
+            fs::create_dir(&dir).unwrap();
+        }
+        let file = outside.join("source");
+        fs::write(&file, &data).unwrap();
+        symlink(&file, &target).unwrap();
+        reject();
+        fs::remove_file(&target).unwrap();
+        fs::hard_link(&file, &target).unwrap();
+        reject();
+        assert_eq!(fs::read_to_string(&file).unwrap(), data);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
 #[test]
 fn svg_native_media_uses_original_digest_extension_and_existing_image_budget() {
     let bytes = b"<svg width='320' height='200'><path d='M0 0h1'/></svg>";
@@ -537,6 +777,299 @@ mod unix_media {
         (root, project)
     }
 
+    fn prepare_attachment(root: &Path, relative: &str) -> NodeTrashProof {
+        let request = serde_json::from_str(r#"{"action":"prepare"}"#).unwrap();
+        let response =
+            unix_io::recycle_node_file(root, PROJECT, relative, request, || Ok(())).unwrap();
+        let json = serde_json::to_value(&response).unwrap();
+        assert_eq!(json["status"], "prepared");
+        assert!(json["proof"]["stagedName"]
+            .as_str()
+            .unwrap()
+            .starts_with("native-node-"));
+        serde_json::from_value(json["proof"].clone()).unwrap()
+    }
+
+    #[test]
+    fn node_attachment_round_trip_keeps_collision_and_allows_retry() {
+        use NodeTrashRequest::{Restore, Stage};
+        let root = fixture();
+        fs::create_dir(root.join("镜头 1")).unwrap();
+        let path = "镜头 1/河畔.PNG";
+        let original = root.join(path);
+        fs::write(&original, b"original").unwrap();
+        let proof = prepare_attachment(&root, path);
+        let staged = root.join(".trash").join(&proof.staged_name);
+        assert_eq!(proof.bytes, 8);
+        assert_eq!(proof.sha256, format!("{:x}", Sha256::digest(b"original")));
+        assert!(!root.join(".trash").exists());
+        let run =
+            |request| unix_io::recycle_node_file(&root, PROJECT, path, request, || Ok(())).unwrap();
+        let restore = || Restore {
+            proof: proof.clone(),
+        };
+        assert!(matches!(run(restore()), NodeTrashResult::Untracked));
+        assert!(!root.join(".trash").exists());
+        assert!(matches!(
+            run(Stage {
+                proof: proof.clone()
+            }),
+            NodeTrashResult::Staged
+        ));
+        assert!(!original.exists());
+        fs::write(&original, b"occupied").unwrap();
+        assert!(matches!(run(restore()), NodeTrashResult::Occupied));
+        assert_eq!(fs::read(&original).unwrap(), b"occupied");
+        assert_eq!(fs::read(&staged).unwrap(), b"original");
+        fs::remove_file(&original).unwrap();
+        assert!(matches!(run(restore()), NodeTrashResult::Restored));
+        assert!(!staged.exists());
+        assert_eq!(fs::read(&original).unwrap(), b"original");
+        assert!(matches!(run(restore()), NodeTrashResult::Untracked));
+        assert_ne!(
+            proof.staged_name,
+            prepare_attachment(&root, path).staged_name
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn node_attachment_rejects_changed_source_receipt_and_recovery_destination() {
+        use NodeTrashRequest::{Restore, Stage};
+        let root = fixture();
+        let path = "note.png";
+        let original = root.join(path);
+        fs::write(&original, b"photo").unwrap();
+        let proof = prepare_attachment(&root, path);
+        let staged = root.join(".trash").join(&proof.staged_name);
+        let stage =
+            |proof| unix_io::recycle_node_file(&root, PROJECT, path, Stage { proof }, || Ok(()));
+        for name in [
+            "../outside",
+            ".trash/file",
+            "native-image-12345678-1234-4123-8123-123456789abc.png",
+        ] {
+            assert!(stage(NodeTrashProof {
+                staged_name: name.into(),
+                ..proof.clone()
+            })
+            .is_err());
+        }
+        assert!(stage(NodeTrashProof {
+            bytes: 6,
+            ..proof.clone()
+        })
+        .is_err());
+        assert!(stage(NodeTrashProof {
+            sha256: "0".repeat(64),
+            ..proof.clone()
+        })
+        .is_err());
+        assert!(!root.join(".trash").exists());
+        fs::write(&original, b"other").unwrap();
+        assert!(stage(proof.clone()).is_err());
+        assert_eq!(fs::read(&original).unwrap(), b"other");
+        fs::write(&original, b"photo").unwrap();
+        stage(proof.clone()).unwrap();
+        let restore = |owner, relative| {
+            unix_io::recycle_node_file(
+                &root,
+                owner,
+                relative,
+                Restore {
+                    proof: proof.clone(),
+                },
+                || Ok(()),
+            )
+        };
+        assert!(restore(PROJECT, "other.png").is_err());
+        assert!(restore("p2-00000000-1111-4222-8333-123456789abc", path).is_err());
+        assert!(!root.join("other.png").exists());
+        assert_eq!(fs::read(&staged).unwrap(), b"photo");
+        fs::write(&staged, b"other").unwrap();
+        assert!(restore(PROJECT, path).is_err());
+        assert!(!original.exists());
+        assert_eq!(fs::read(&staged).unwrap(), b"other");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn node_attachment_rejects_links_directories_and_lost_project_ownership() {
+        let root = fixture();
+        let original = root.join("note.png");
+        fs::write(&original, b"photo").unwrap();
+        symlink(&original, root.join("link.png")).unwrap();
+        symlink(&root, root.join("Group")).unwrap();
+        fs::create_dir(root.join("folder.png")).unwrap();
+        let prepare = |path| {
+            unix_io::recycle_node_file(
+                &root,
+                PROJECT,
+                path,
+                NodeTrashRequest::Prepare {},
+                || Ok(()),
+            )
+        };
+        for path in ["link.png", "Group/note.png", "folder.png"] {
+            assert!(prepare(path).is_err());
+        }
+        let hard = root.join("hard.png");
+        fs::hard_link(&original, &hard).unwrap();
+        assert!(prepare("hard.png").is_err());
+        fs::remove_file(hard).unwrap();
+        let proof = prepare_attachment(&root, "note.png");
+        let request = || NodeTrashRequest::Stage {
+            proof: proof.clone(),
+        };
+        let calls = std::cell::Cell::new(0);
+        assert!(
+            unix_io::recycle_node_file(&root, PROJECT, "note.png", request(), || {
+                calls.set(calls.get() + 1);
+                if calls.get() > 2 {
+                    return Err(ERROR.into());
+                }
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(calls.get(), 3);
+        fs::rename(root.join(".trash"), root.join("outside")).unwrap();
+        symlink(root.join("outside"), root.join(".trash")).unwrap();
+        assert!(
+            unix_io::recycle_node_file(&root, PROJECT, "note.png", request(), || Ok(())).is_err()
+        );
+        assert_eq!(fs::read(&original).unwrap(), b"photo");
+        assert!(!root.join("outside").join(&proof.staged_name).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_named_image_rejects_linked_entries_and_busy_sources() {
+        let root = fixture();
+        let group = root.join("Group");
+        let source = root.join("Picture.png");
+        let external = root.join("outside");
+        fs::create_dir(&external).unwrap();
+        let bytes = b"single file";
+        let hash = format!("{:x}", Sha256::digest(bytes));
+        let attempt = || move_verified_named_image(&root, "move", "Picture.png", "Group/Picture.png",
+            bytes.len() as u64, &hash, || Ok(()));
+        fs::write(&source, bytes).unwrap();
+        symlink(&external, &group).unwrap();
+        assert!(attempt().is_err());
+        assert!(!external.join("Picture.png").exists());
+        fs::remove_file(&group).unwrap();
+        fs::create_dir(&group).unwrap();
+        let occupied = group.join("Picture.png");
+        let missing = external.join("missing");
+        symlink(&missing, &occupied).unwrap();
+        assert!(attempt().is_err());
+        assert_eq!(fs::read_link(&occupied).unwrap(), missing);
+        assert!(!missing.exists());
+        fs::remove_file(&occupied).unwrap();
+        let alias = external.join("alias.png");
+        fs::rename(&source, &alias).unwrap();
+        symlink(&alias, &source).unwrap();
+        assert!(attempt().is_err());
+        fs::remove_file(&source).unwrap();
+        fs::hard_link(&alias, &source).unwrap();
+        assert!(attempt().is_err());
+        fs::remove_file(&alias).unwrap();
+        let locked = fs::File::open(&source).unwrap();
+        FileExt::try_lock_exclusive(&locked).unwrap();
+        assert!(attempt().is_err());
+        drop(locked);
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        assert!(!group.join("Picture.png").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_named_image_rechecks_source_and_directory_handles_at_commit() {
+        let root = fixture();
+        let group = root.join("Group");
+        let old = root.join("previous");
+        let source = root.join("Picture.png");
+        let bytes = b"same contents on distinct inodes";
+        let hash = format!("{:x}", Sha256::digest(bytes));
+        let size = bytes.len() as u64;
+        fs::create_dir(&group).unwrap();
+        fs::write(&source, bytes).unwrap();
+        assert!(move_verified_named_image(&root, "move", "Picture.png", "Group/Picture.png", size, &hash, || {
+            fs::rename(&source, root.join("first.png")).unwrap();
+            fs::write(&source, bytes).unwrap();
+            Ok(())
+        }).is_err());
+        assert_eq!(fs::read(root.join("first.png")).unwrap(), bytes);
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        assert!(move_verified_named_image(&root, "move", "Picture.png", "Group/Picture.png", size, &hash, || {
+            fs::rename(&group, &old).unwrap();
+            fs::create_dir(&group).unwrap();
+            Ok(())
+        }).is_err());
+        assert!(!group.join("Picture.png").exists());
+        assert!(!old.join("Picture.png").exists());
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_named_image_trash_is_private_and_inspection_does_not_create_or_move() {
+        use std::os::unix::fs::MetadataExt;
+        let root = fixture();
+        let staged = ".trash/native-image-12345678-9012-4567-8901-234567890123.png";
+        let folder = root.join(".trash");
+        let bytes = b"named image";
+        let size = bytes.len() as u64;
+        let check = || unix_io::inspect_named_trash(&root, staged, size, || Ok(()));
+        assert!(!check().unwrap());
+        assert!(unix_io::prepare_named_trash(&root, || Err("changed".into())).is_err());
+        assert!(!folder.exists());
+        unix_io::prepare_named_trash(&root, || Ok(())).unwrap();
+        unix_io::prepare_named_trash(&root, || Ok(())).unwrap();
+        assert_eq!(fs::metadata(&folder).unwrap().mode() & 0o077, 0);
+        assert!(!check().unwrap());
+        let path = root.join(staged);
+        fs::write(&path, bytes).unwrap();
+        assert!(check().unwrap());
+        assert!(unix_io::inspect_named_trash(&root, staged, size + 1, || Ok(())).is_err());
+        assert!(unix_io::inspect_named_trash(&root, staged, size, || Err("changed".into())).is_err());
+        assert!(unix_io::inspect_named_trash(&root, staged, size, || {
+            fs::rename(&path, root.join("previous.png")).unwrap();
+            fs::write(&path, bytes).unwrap();
+            Ok(())
+        }).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read(root.join("previous.png")).unwrap(), bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_named_image_trash_refuses_symlinked_folder_and_file_and_multiple_links() {
+        let root = fixture();
+        let other = root.join("other");
+        fs::create_dir(&other).unwrap();
+        let folder = root.join(".trash");
+        let staged = ".trash/native-video-12345678-9012-4567-8901-234567890123.mp4";
+        let check = || unix_io::inspect_named_trash(&root, staged, 1, || Ok(()));
+        symlink(&other, &folder).unwrap();
+        assert!(unix_io::prepare_named_trash(&root, || Ok(())).is_err());
+        assert!(check().is_err());
+        assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
+        fs::remove_file(&folder).unwrap();
+        unix_io::prepare_named_trash(&root, || Ok(())).unwrap();
+        let path = root.join(staged);
+        let original = other.join("movie.mp4");
+        fs::write(&original, b"x").unwrap();
+        symlink(&original, &path).unwrap();
+        assert!(check().is_err());
+        fs::remove_file(&path).unwrap();
+        fs::hard_link(&original, &path).unwrap();
+        assert!(check().is_err());
+        assert_eq!(fs::read(&original).unwrap(), b"x");
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn mask() -> (Vec<u8>, NativeMediaReference, String) {
         let image = image::DynamicImage::ImageRgba8(image::RgbaImage::new(2, 2));
         let mut output = std::io::Cursor::new(Vec::new());
@@ -547,6 +1080,78 @@ mod unix_media {
             bytes: bytes.len() as u64, mime_type: "image/png".into() };
         let name = validate_media_reference(&reference).unwrap();
         (bytes, reference, name)
+    }
+
+    fn folder_manifest(updated_at: u64) -> crate::project_store::manifest::ProjectManifest {
+        crate::project_store::manifest::ProjectManifest::new(
+            PROJECT.into(), "媒体交付".into(), "standalone", updated_at, false,
+        ).unwrap()
+    }
+
+    #[test]
+    fn manifest_replacement_waits_for_media_verification_only_in_the_same_project() {
+        use crate::project_store::manifest::{read_manifest, write_manifest_atomic};
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        use std::time::Duration;
+
+        let root = fixture();
+        let project = root.join("active");
+        let other = root.join("other");
+        fs::create_dir(&project).unwrap();
+        fs::create_dir(&other).unwrap();
+        let before = folder_manifest(1_700_000_000_000);
+        let next = folder_manifest(before.updated_at + 1);
+        write_manifest_atomic(&project, &before).unwrap();
+        let (bytes, reference, name) = mask();
+        std::thread::scope(|scope| {
+            let (started, ready) = channel();
+            let (completed, written) = channel();
+            let active = &project;
+            let separate = &other;
+            let replacement = &next;
+            unix_io::with_verified_directory(active, true, || Ok(()), |dir| {
+                scope.spawn(move || {
+                    write_manifest_atomic(separate, replacement).unwrap();
+                    started.send(()).unwrap();
+                    write_manifest_atomic(&active.join("."), replacement).unwrap();
+                    completed.send(()).unwrap();
+                });
+                ready.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(read_manifest(separate).unwrap().as_ref(), Some(replacement));
+                assert_eq!(written.recv_timeout(Duration::from_millis(150)), Err(RecvTimeoutError::Timeout));
+                assert_eq!(read_manifest(active).unwrap().as_ref(), Some(&before));
+                dir.write(&name, &reference, &bytes)?;
+                assert_eq!(dir.read(&name, &reference)?, bytes);
+                Ok(())
+            }).unwrap();
+            written.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        assert_eq!(read_manifest(&project).unwrap(), Some(next));
+        let saved = unix_io::with_verified_directory(&project, false, || Ok(()), |dir| {
+            dir.read(&name, &reference)
+        }).unwrap();
+        assert_eq!(saved, bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn media_rejects_external_manifest_replacement_even_with_identical_contents() {
+        use crate::project_store::manifest::{manifest_path, write_manifest_atomic};
+        let project = fixture();
+        let manifest = folder_manifest(1_700_000_000_000);
+        write_manifest_atomic(&project, &manifest).unwrap();
+        let result = unix_io::with_verified_directory(&project, true, || Ok(()), |_| {
+            let path = manifest_path(&project);
+            let external = project.join("new-manifest");
+            fs::copy(&path, &external).unwrap();
+            fs::rename(external, path).unwrap();
+            Ok(())
+        });
+        assert!(result.is_err());
+        // 失败后正常保存可继续进行，不沿用失效的归属证明。
+        write_manifest_atomic(&project, &manifest).unwrap();
+        unix_io::with_verified_directory(&project, false, || Ok(()), |_| Ok(())).unwrap();
+        fs::remove_dir_all(project).unwrap();
     }
 
     #[test]
@@ -731,7 +1336,7 @@ mod unix_media {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 #[test]
 fn native_named_image_group_moves_one_physical_file_and_refuses_collisions() {
     let root = fixture();
@@ -762,6 +1367,61 @@ fn native_named_image_group_moves_one_physical_file_and_refuses_collisions() {
 }
 
 #[test]
+fn node_attachment_accepts_only_ordinary_media_and_closed_requests() {
+    for path in [
+        "图片.png",
+        "目录 2/scene.mp4",
+        "voice.ogg",
+        "剧本.txt",
+        "captions.srt",
+    ] {
+        assert!(safe_node_attachment(path), "{path}");
+    }
+    for path in [
+        "",
+        "../file.png",
+        "/absolute.png",
+        "C:\\outside.png",
+        "a/b/file.png",
+        "a//file.png",
+        ".trash/old.png",
+        ".aicanvas/cover.webp",
+        ".agent-workspace/file.txt",
+        "archive-assets/file.png",
+        "imports/file.png",
+        "roots/photo.png",
+        "MEDIA/file.png",
+        "AppData/a.png",
+        "agent-private/a.png",
+        "plugin-private/a.png",
+        "blender-private/a.png",
+        "secrets/file.txt",
+        "director/file.png",
+        "Library/file.png",
+        "manuscripts/file.txt",
+        "agent-teams/file.txt",
+        "agent-results/file.txt",
+        "asset-image-references/ref.png",
+        "project.aicproj",
+        "project.db",
+        "file.sh",
+        "data.json",
+        "NUL.txt",
+        "file.png\0",
+    ] {
+        assert!(!safe_node_attachment(path), "{path}");
+    }
+    for input in [
+        r#"{"action":"list"}"#,
+        r#"{"action":"prepare","target":"elsewhere"}"#,
+        r#"{"action":"restore"}"#,
+        r#"{"action":"stage","proof":{"stagedName":"missing"}}"#,
+    ] {
+        assert!(serde_json::from_str::<NodeTrashRequest>(input).is_err());
+    }
+}
+
+#[test]
 fn native_named_image_group_path_policy_excludes_reserved_and_nested_paths() {
     assert!(safe_named_image_placement("Group 2/file.png"));
     assert!(safe_named_image_placement("image.webp"));
@@ -783,7 +1443,58 @@ fn native_named_image_recycle_paths_are_valid_only_for_matching_direction_and_ty
     assert!(!safe_named_image_move_pair("restore", staged, "../Picture.png"));
 }
 
-#[cfg(windows)]
+#[test]
+fn native_named_image_trash_operations_require_matching_typed_paths_and_direction() {
+    let image = ".trash/native-image-12345678-9012-4567-8901-234567890123.png";
+    let video = ".trash/native-video-12345678-9012-4567-8901-234567890123.mp4";
+    for (original, staged) in [("Group/Picture.PNG", image), ("Movie.MP4", video)] {
+        assert!(safe_named_image_move_pair("prepare-trash", original, staged));
+        assert!(safe_named_image_move_pair("inspect-trash", staged, original));
+        assert!(!safe_named_image_move_pair("prepare-trash", staged, original));
+        assert!(!safe_named_image_move_pair("inspect-trash", original, staged));
+        for bad in [".trash/item.png", ".hidden/file.png", ".trash/../Picture.png", ".trash/child/item.mp4"] {
+            assert!(!safe_named_image_move_pair("prepare-trash", original, bad));
+            assert!(!safe_named_image_move_pair("inspect-trash", bad, original));
+        }
+    }
+    assert!(!safe_named_image_move_pair("inspect-trash", video, "Group/Movie.mp4"));
+    assert!(!safe_named_image_move_pair("prepare-trash", "Picture.jpg", image));
+}
+
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[test]
+fn native_named_image_round_trip_preserves_one_copy_and_rejects_invalid_proofs() {
+    let root = fixture();
+    fs::create_dir(root.join("分组")).unwrap();
+    fs::create_dir(root.join(".trash")).unwrap();
+    let original = "示例.PNG";
+    let grouped = "分组/示例.PNG";
+    let staged = ".trash/native-image-12345678-9012-4567-8901-234567890123.png";
+    let payload = std::env::var("MOVE_TEST_NONCE").ok().filter(|s| !s.is_empty() && s.len() <= 128)
+        .unwrap_or_else(|| crate::comfyui::media_source::new_id().unwrap());
+    let size = payload.len() as u64;
+    let hash = format!("{:x}", Sha256::digest(payload.as_bytes()));
+    fs::write(root.join(original), &payload).unwrap();
+    for invalid in [0, size - 1, size + 1, (512 << 20) + 1] {
+        assert!(move_verified_named_image(&root, "move", original, grouped, invalid, &hash, || Ok(())).is_err());
+    }
+    for (action, from, to, retained) in [
+        ("move", original, grouped, grouped), ("trash", grouped, staged, staged),
+        ("verify-trash", staged, grouped, staged), ("restore", staged, grouped, grouped),
+        ("move", grouped, original, original),
+    ] {
+        move_verified_named_image(&root, action, from, to, size, &hash, || Ok(())).unwrap();
+        for name in [original, grouped, staged] {
+            assert_eq!(root.join(name).exists(), name == retained, "{action}: {name}");
+        }
+        assert_eq!(fs::read_to_string(root.join(retained)).unwrap(), payload);
+    }
+    let restored = fs::read_to_string(root.join(original)).unwrap();
+    println!("image nonce input={payload} restored={restored}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 #[test]
 fn native_named_image_recycle_preserves_unique_bytes_and_refuses_occupied_restore() {
     let root = fixture();
@@ -811,7 +1522,93 @@ fn native_named_image_recycle_preserves_unique_bytes_and_refuses_occupied_restor
     fs::remove_dir_all(root).unwrap();
 }
 
-#[cfg(windows)]
+#[test]
+fn native_named_video_recycle_accepts_only_root_videos_and_matching_private_names() {
+    let id = "12345678-9012-4567-8901-234567890123";
+    for extension in ["mp4", "mov", "mkv", "webm"] {
+        let original = format!("生成视频_3.{}", extension.to_ascii_uppercase());
+        let staged = format!(".trash/native-video-{id}.{extension}");
+        assert!(safe_named_image_move_pair("trash", &original, &staged), "{extension}");
+        assert!(safe_named_image_move_pair("restore", &staged, &original));
+        assert!(safe_named_image_move_pair("verify-trash", &staged, &original));
+        assert!(!safe_named_image_move_pair("move", &original, &staged));
+        assert!(!safe_named_image_move_pair("move", &original, &format!("other.{extension}")));
+        assert!(!safe_named_image_move_pair("trash", &staged, &original));
+        assert!(!safe_named_image_move_pair("restore", &original, &staged));
+    }
+    let staged = format!(".trash/native-video-{id}.mp4");
+    for invalid in ["../a.mp4", "Group/a.mp4", r"Group\a.mp4", "/a.mp4", "C:a.mp4", ".a.mp4",
+        " a.mp4", "aux.mp4", "COM¹.mp4", "con .mp4", "a:stream.mp4", "a.mov", "a.png"] {
+        assert!(!safe_named_image_move_pair("trash", invalid, &staged), "{invalid}");
+        assert!(!safe_named_image_move_pair("restore", &staged, invalid), "{invalid}");
+        assert!(!safe_named_image_move_pair("verify-trash", &staged, invalid), "{invalid}");
+    }
+    for invalid in [format!(".trash/native-image-{id}.mp4"), format!(".trash/native-video-{id}.MP4"),
+        format!("nested/{staged}"), ".trash/native-video-123.mp4".into()] {
+        assert!(!safe_named_image_move_pair("trash", "a.mp4", &invalid), "{invalid}");
+        assert!(!safe_named_image_move_pair("restore", &invalid, "a.mp4"), "{invalid}");
+    }
+    for extension in ["png", "avi", "exe"] {
+        assert!(!safe_named_image_move_pair("trash", &format!("a.{extension}"), &format!(".trash/native-video-{id}.{extension}")));
+    }
+}
+
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+#[test]
+fn native_named_video_recycle_checks_ownership_and_bytes_and_never_replaces() {
+    let original = "生成视频_3.MP4";
+    let staged = ".trash/native-video-12345678-9012-4567-8901-234567890123.mp4";
+    assert!(safe_named_image_move_pair("trash", original, staged));
+    let root = fixture();
+    fs::create_dir(root.join(".trash")).unwrap();
+    let from = root.join(original);
+    let to = root.join(staged);
+    let payload = crate::comfyui::media_source::new_id().unwrap();
+    let size = payload.len() as u64;
+    let hash = format!("{:x}", Sha256::digest(payload.as_bytes()));
+    let wrong = "0".repeat(64);
+    fs::write(&from, &payload).unwrap();
+    let trash = || move_verified_named_image(&root, "trash", original, staged, size, &hash, || Ok(()));
+    let restore = || move_verified_named_image(&root, "restore", staged, original, size, &hash, || Ok(()));
+    assert!(move_verified_named_image(&root, "trash", original, staged, size, &hash, || Err("changed".into())).is_err());
+    assert!(move_verified_named_image(&root, "trash", original, staged, size, &wrong, || Ok(())).is_err());
+    assert!(move_verified_named_image(&root, "trash", original, staged, size + 1, &hash, || Ok(())).is_err());
+    let alias = root.join("linked.mp4");
+    fs::hard_link(&from, &alias).unwrap();
+    assert!(trash().is_err());
+    fs::remove_file(alias).unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _locked = OpenOptions::new().read(true).share_mode(0).open(&from).unwrap();
+        assert!(trash().is_err());
+    }
+    assert!(!to.exists());
+    fs::write(&to, b"unrelated").unwrap();
+    assert!(trash().is_err());
+    assert_eq!(fs::read(&to).unwrap(), b"unrelated");
+    assert_eq!(fs::read_to_string(&from).unwrap(), payload);
+    fs::remove_file(&to).unwrap();
+    trash().unwrap();
+    assert!(!from.exists());
+    assert_eq!(fs::read_to_string(&to).unwrap(), payload);
+    assert!(move_verified_named_image(&root, "verify-trash", staged, original, size, &wrong, || Ok(())).is_err());
+    move_verified_named_image(&root, "verify-trash", staged, original, size, &hash, || Ok(())).unwrap();
+    assert!(!from.exists());
+    fs::write(&from, b"occupied").unwrap();
+    assert!(restore().is_err());
+    assert_eq!(fs::read(&from).unwrap(), b"occupied");
+    assert_eq!(fs::read_to_string(&to).unwrap(), payload);
+    fs::remove_file(&from).unwrap();
+    restore().unwrap();
+    assert!(!to.exists());
+    let restored = fs::read_to_string(from).unwrap();
+    assert_eq!(restored, payload);
+    println!("video nonce input={payload} restored={restored}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(any(windows, target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
 #[test]
 fn native_named_image_process_claim_rejects_renderer_reload_inflight_and_stale_replay() {
     let mut claims = NamedImageMoveClaims::new();

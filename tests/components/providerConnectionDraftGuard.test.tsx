@@ -20,6 +20,7 @@ vi.mock('react', async () => ({
   },
   useRef: <T,>(value: T) => { const scope = driver.scope!; return scope.values[scope.index++] ??= { current: value }; },
   useMemo: <T,>(factory: () => T) => factory(),
+  useCallback: <T,>(callback: T) => callback,
   useId: () => 'tos-field',
   useEffect: () => {},
 }));
@@ -117,6 +118,45 @@ beforeEach(() => {
   render();
 });
 afterEach(() => vi.unstubAllGlobals());
+
+it.each([
+  ['gpt-4o', undefined, true],
+  ['gpt-4o', ['text'], false],
+  ['unknown-alias', undefined, false],
+  ['unknown-alias', ['text', 'image'], true],
+] satisfies Array<[string, ProviderModelSelection['inputModalities'], boolean]>)(
+  '图片输入复选框按 %s 的显式能力或旧型号推断显示', (id, inputModalities, expected) => {
+    const model: ProviderModelSelection = { id, inputModalities, category: 'text', name: id, provider: 'custom-user' };
+    const content = ProviderModelSection({ ...section(), models: [model], filteredModels: [model],
+      selectedModels: [model], selectedIds: new Set([id]), categoryEditModelId: id, protocolModel: undefined });
+    const label = elements(content).find((item) => item.props.className === 'provider-model-capability-toggle');
+    const checkbox = elements(label).find((item) => item.type === 'input' && item.props.type === 'checkbox');
+    expect(checkbox?.props.checked).toBe(expected);
+    expect(model.inputModalities).toBe(inputModalities);
+  },
+);
+
+it.each([false, true])('编辑已有连接保留已选文本模型的手动图片输入 %s 和选型说明', async (enabled) => {
+  const saved: ProviderModelSelection = {
+    id: 'gpt-4o', name: '对话', category: 'text', provider: 'custom-user', executionProfile: { preset: 'openai-chat' },
+    inputModalities: enabled ? ['text', 'image'] : ['text'], inputModalitiesManual: true,
+    description: enabled ? '按需接收图片' : '', descriptionManual: true,
+  };
+  const cached: ProviderModelSelection = {
+    ...saved, inputModalities: enabled ? ['text'] : ['text', 'image'], description: '缓存中的说明',
+  };
+  const config = { ...props.initialConfig!, selectedModels: [saved], catalogModels: [cached] };
+  driver.scope = { values: [], index: 0 };
+  props = { ...props, initialConfig: config, initialModelId: undefined, providerConfigs: { 'custom-user': config } };
+  render();
+  const expected = { inputModalities: saved.inputModalities, inputModalitiesManual: true,
+    description: saved.description, descriptionManual: true };
+  expect(section().selectedModels[0]).toMatchObject(expected);
+  click('保存更改');
+  await settle();
+  expect(props.onSave).toHaveBeenCalledTimes(1);
+  expect(vi.mocked(props.onSave).mock.calls[0][1].selectedModels?.[0]).toMatchObject(expected);
+});
 
 it('新建连接厂商列表用秘塔标识替代 MS', () => {
   driver.scope = { values: [], index: 0 };
@@ -614,6 +654,46 @@ it('副本沿用源模型协议和 Key，直接添加时为所有模型换用新
 });
 
 describe('自定义连接参考图默认传输', () => {
+  it.each(['直接选择', '旧默认值', '仅有格式', '仅有协议', '未配置'] as const)(
+    '编辑时已勾选图片的%s与同名缓存冲突，保存后仍使用预期的协议和格式',
+    async (source) => {
+      const bare: ProviderModelSelection = { id: 'image-c', name: 'Image C', category: 'image', provider: 'custom-user' };
+      const stored = { executionProfile: { preset: 'openai-image' as const }, imageReferenceRequestMode: 'generation-json-image-urls' as const };
+      const cached: ProviderModelSelection = { ...bare, executionProfile: { preset: 'gpt-image-gateway-json' },
+        imageReferenceRequestMode: 'generation-json-image-data-urls' };
+      const backup = { ...cached, id: 'unchecked', name: '未勾选' };
+      const saved = source === '直接选择' ? { ...bare, ...stored }
+        : source === '仅有格式' ? { ...bare, imageReferenceRequestMode: stored.imageReferenceRequestMode }
+        : source === '仅有协议' ? { ...bare, executionProfile: stored.executionProfile } : bare;
+      const config: ApiProviderConfig = {
+        ...props.initialConfig!, selectedModels: [saved], catalogModels: [cached, backup],
+        ...(source === '旧默认值' ? { imageProtocolDefault: stored.executionProfile,
+          imageReferenceRequestModeDefault: stored.imageReferenceRequestMode } : {}),
+      };
+      const expectedProfile = source === '未配置' || source === '仅有格式' ? cached.executionProfile : stored.executionProfile;
+      const expectedMode = source === '未配置' ? cached.imageReferenceRequestMode
+        : source === '仅有协议' ? undefined : stored.imageReferenceRequestMode;
+      driver.scope = { values: [], index: 0 };
+      props = { ...props, initialConfig: config, initialModelId: 'image-c' };
+      render();
+      expect(section().selectedModels[0].executionProfile).toEqual(expectedProfile);
+      expect(section().selectedModels[0].imageReferenceRequestMode).toBe(expectedMode);
+      click('保存更改');
+      await settle();
+      expect(props.onSave).toHaveBeenCalledOnce();
+      const result = vi.mocked(props.onSave).mock.calls[0][1];
+      for (const list of [result.selectedModels, result.catalogModels]) {
+        const image = list?.find((item) => item.id === bare.id);
+        expect(image?.executionProfile).toEqual(expectedProfile);
+        expect(image?.imageReferenceRequestMode).toBe(expectedMode);
+      }
+      expect(result.selectedModels).toHaveLength(1);
+      expect(result.catalogModels?.find((item) => item.id === backup.id)).toMatchObject(backup);
+      expect(result.imageProtocolDefault).toBeUndefined();
+      expect(result.imageReferenceRequestModeDefault).toBeUndefined();
+    },
+  );
+
   it.each([
     ['沿用默认方式', undefined, 'edits-multipart'],
     ['明确选择 URL', 'generation-json-image-urls', 'generation-json-image-urls'],
@@ -674,6 +754,34 @@ describe('自定义连接参考图默认传输', () => {
 });
 
 describe('自定义连接未完成草稿保护', () => {
+  it('合并系统提示词默认关闭，草稿同步试跑，保存后重开可关闭', async () => {
+    const toggle = () => {
+      const control = elements(ProviderConnectionForm(form())).find((item) => item.props['aria-label'] === '合并系统提示词')!;
+      (control.props.onClick as () => void)();
+      render();
+    };
+    expect(form().mergeSystemMessages).toBe(false);
+    toggle();
+    expect(section().mergeSystemMessages).toBe(true);
+    click('取消'); await settle();
+    expect(driver.confirm).toHaveBeenCalledOnce();
+    expect(props.onClose).not.toHaveBeenCalled();
+    expect(props.initialConfig?.mergeSystemMessages).toBeUndefined();
+    click('保存更改'); await settle();
+    const saved = vi.mocked(props.onSave).mock.calls[0][1];
+    expect(saved.mergeSystemMessages).toBe(true);
+    click('取消'); await settle();
+    expect(driver.confirm).toHaveBeenCalledOnce();
+    props = { ...props, initialConfig: saved, providerConfigs: { 'custom-user': saved } };
+    driver.scope = { values: [], index: 0 };
+    render();
+    expect(form().mergeSystemMessages).toBe(true);
+    toggle();
+    expect(section().mergeSystemMessages).toBe(false);
+    click('保存更改'); await settle();
+    expect(vi.mocked(props.onSave).mock.calls[1][1].mergeSystemMessages).toBe(false);
+  });
+
   it('套用内置上传格式后保存普通配置，沿用 Key 不额外保存密钥', async () => {
     const config = structuredClone(IMAGE_HOSTING_TEMPLATES.find((item) => item.id === 'toapis')!.config);
     hosting().onChange(config);
@@ -874,6 +982,60 @@ describe('自定义连接未完成草稿保护', () => {
     await settle();
     expect(props.onClose).toHaveBeenCalledOnce();
     expect(driver.confirm).not.toHaveBeenCalled();
+  });
+
+  it('新建 Magpie 连接保存后收到临时凭据警告，重试只更新同一连接，另开草稿仍可新增', async () => {
+    const model: ProviderModelSelection = { id: 'text-a', name: 'Text A', category: 'text', provider: 'magpie' };
+    props = { ...props, connectionId: undefined, initialModelId: undefined, initialConfig: {
+      name: 'Magpie', catalogId: 'magpie', apiKey: 'fixture-key', baseUrl: 'https://gateway.example/v1',
+      selectedModels: [model], catalogModels: [model],
+    } };
+    driver.scope = { values: [], index: 0 };
+    render();
+    const save = vi.mocked(props.onSave);
+    save.mockRejectedValueOnce(new Error('配置已保存，但凭据存储不可用，API Key 仅本次会话有效'));
+    click('添加厂商');
+    await settle();
+    const [firstId, saved] = save.mock.calls[0];
+    expect(firstId).toMatch(/^magpie-/);
+    props = { ...props, providerConfigs: { [firstId]: saved } };
+    form().setConnectionName('更新后的连接');
+    render();
+    click('添加厂商');
+    await settle();
+    expect(save).toHaveBeenNthCalledWith(2, firstId, expect.objectContaining({
+      name: '更新后的连接', selectedModels: [expect.objectContaining({ provider: firstId, id: 'text-a' })],
+    }), undefined);
+
+    driver.scope = { values: [], index: 0 };
+    render();
+    click('添加厂商');
+    await settle();
+    expect(save.mock.calls[2][0]).toMatch(/^magpie-/);
+    expect(save.mock.calls[2][0]).not.toBe(firstId);
+  });
+
+  it('自定义连接提交后重试不把自己标为重复，另一条同地址同协议连接仍提示', async () => {
+    props = { ...props, connectionId: undefined, initialConfig: undefined, initialModelId: undefined, providerConfigs: {} };
+    driver.scope = { values: [], index: 0 };
+    render();
+    const custom = elements(tree).find((element) => element.key === 'custom-openai')!;
+    (custom.props.onClick as () => void)();
+    await settle();
+    const baseUrl = 'https://custom.example/v1';
+    form().setBaseUrl(baseUrl);
+    render();
+    const draftId = section().testSessionScope;
+    const saved = { name: '当前连接', baseUrl, catalogId: 'custom-openai', apiKey: '' };
+    props = { ...props, providerConfigs: { [draftId]: saved } };
+    render();
+    expect(form().duplicateConnectionName).toBe('');
+    props = { ...props, providerConfigs: { ...props.providerConfigs, other: { ...saved, name: '另一连接' } } };
+    render();
+    expect(form().duplicateConnectionName).toBe('另一连接');
+    form().setChatApiProtocol('openai-responses');
+    render();
+    expect(form().duplicateConnectionName).toBe('');
   });
 
   it('新建自定义连接保存时复用试跑会话身份', async () => {

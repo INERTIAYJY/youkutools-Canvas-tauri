@@ -10,6 +10,7 @@ import {
   writeFile,
 } from '@tauri-apps/plugin-fs';
 import { AGENT_PROJECT_WORKSPACE_DIRECTORY } from '../../utils/agentProjectWorkspace';
+import { PROJECT_CINEMA_LIBRARY_DIRECTORY } from '../../utils/projectArchivePaths';
 import { normalizeDirectorProjectRelativePath } from '../director/directorSceneSchema';
 import {
   ensureProjectDataDir,
@@ -140,16 +141,44 @@ async function ensureCheckedProjectRoot(projectId: string): Promise<string> {
   return root;
 }
 
-async function getCheckedProjectRoot(projectId: string): Promise<string> {
+// 同一画布的一批镜头只共享正在进行的原生目录查询。完成即释放，不缓存路径或文件。
+const pendingReadRoots = new Map<string, Promise<string | null>>();
+
+function locateReadRoot(projectId: string, owner?: string): Promise<string | null> {
+  if (!owner) return getProjectDataDir(projectId);
+  const key = projectId + '\n' + owner;
+  const pending = pendingReadRoots.get(key);
+  if (pending) return pending;
+
+  const lookup = getProjectDataDir(projectId).catch(async (error: unknown) => {
+    const message = error instanceof Error ? error.message : error;
+    if ((error instanceof Error && error.name === 'AbortError')
+      || (message !== '文件任务队列已满，请稍后重试' && message !== '存储探测繁忙，请稍后重试')
+      || getNativeProjectOwner(projectId) !== owner) throw error;
+    // 其他素材正在占用目录探测队列时，只重试一次只读查询。写入和权限失败均不重试。
+    await new Promise(resolve => setTimeout(resolve, 250));
+    if (getNativeProjectOwner(projectId) !== owner) throw error;
+    return getProjectDataDir(projectId);
+  }).finally(() => pendingReadRoots.delete(key));
+  pendingReadRoots.set(key, lookup);
+  return lookup;
+}
+
+async function getCheckedProjectRoot(projectId: string, mode: 'verified' | 'bounded'): Promise<string> {
   if (!isTauriEnv()) fail('Director 项目文件持久化仅在桌面版可用');
+  // 普通素材直接定位各自的项目目录。仅按摘要读取的不可变文件可共享在途查询。
+  const currentOwner = () => mode === 'verified' ? getNativeProjectOwner(projectId) : undefined;
+  const owner = currentOwner();
   let root;
   try {
-    root = await getProjectDataDir(projectId);
+    root = await locateReadRoot(projectId, owner);
   } catch {
     fail('无法定位 Director 项目目录');
   }
+  if (currentOwner() !== owner) fail('无法定位 Director 项目目录');
   if (!root || !(await checkedExists(root, '.'))) fail('Director 项目目录不存在');
   await checkedInfo(root, '.', 'directory');
+  if (currentOwner() !== owner) fail('无法定位 Director 项目目录');
   return root;
 }
 
@@ -168,6 +197,14 @@ async function ensureCheckedParents(root: string, relativePath: string): Promise
     }
     await checkedInfo(current, displayPath, 'directory');
   }
+}
+
+/** Keep temporary transfers outside the ordinary attachment scan, even during an export or a crash. */
+export async function prepareModelDownload(projectId: string) {
+  const root = await ensureCheckedProjectRoot(projectId);
+  const relativePath = `${PROJECT_CINEMA_LIBRARY_DIRECTORY}/pending-model-${crypto.randomUUID()}.glb`;
+  await ensureCheckedParents(root, relativePath);
+  return { relativePath, destinationPath: joinPath(root, relativePath) };
 }
 
 async function checkExistingParents(root: string, relativePath: string): Promise<void> {
@@ -200,6 +237,10 @@ async function readVerifiedFromRoot(
   } catch {
     fail(`项目文件 ${reference.relativePath} 无法读取`);
   }
+  return verifyProjectBytes(bytes, reference);
+}
+
+async function verifyProjectBytes(bytes: Uint8Array<ArrayBuffer>, reference: ProjectFileReference): Promise<Uint8Array> {
   if (bytes.byteLength !== reference.bytes) {
     fail(`项目文件 ${reference.relativePath} 的字节数不匹配`);
   }
@@ -207,6 +248,27 @@ async function readVerifiedFromRoot(
     fail(`项目文件 ${reference.relativePath} 的 SHA-256 不匹配`);
   }
   return bytes;
+}
+
+function isAgentWorkspaceFile(reference: ProjectFileReference): boolean {
+  return reference.relativePath.toLowerCase().startsWith(`${AGENT_PROJECT_WORKSPACE_DIRECTORY}/`);
+}
+
+function assertWorkspaceOwner(projectId: string, owner: string | undefined): void {
+  if (getNativeProjectOwner(projectId) !== owner) fail('项目任务材料归属已变化');
+}
+
+// 隐藏工作目录不在通用文件权限内。原生命令只接收归属项目和不可变引用，失败时不得改走普通文件接口。
+async function accessAgentWorkspace(
+  owner: string, reference: ProjectFileReference, data?: Uint8Array,
+): Promise<unknown> {
+  try {
+    const request = data === undefined ? { action: 'read' }
+      : { action: 'write', data: new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(data) };
+    return await invoke('access_native_agent_workspace', { projectId: owner, reference, request });
+  } catch (cause) {
+    throw new ProjectFileError('项目任务材料不可用或与引用不一致', { cause });
+  }
 }
 
 async function withImmutableWriteLock<T>(key: string, operation: () => Promise<T>): Promise<T> {
@@ -230,19 +292,31 @@ export async function writeImmutableProjectFile(input: {
   assertCurrent?: () => void;
 }): Promise<ImmutableWriteResult> {
   const reference = assertProjectFileReference(input.reference, input.maxBytes);
-  const agentWorkspace = reference.relativePath.toLowerCase().startsWith(`${AGENT_PROJECT_WORKSPACE_DIRECTORY}/`);
+  const { projectId } = input;
+  const agentWorkspace = isAgentWorkspaceFile(reference);
+  const owner = agentWorkspace ? getNativeProjectOwner(projectId) : undefined;
   const data = Uint8Array.from(input.data);
   if (data.byteLength !== reference.bytes || await sha256Hex(data) !== reference.sha256) {
     fail(`项目文件 ${reference.relativePath} 的待写入内容与引用不匹配`);
   }
 
-  return withImmutableWriteLock(`${input.projectId}\n${reference.relativePath}`, async () => {
+  return withImmutableWriteLock(`${projectId}\n${reference.relativePath}`, async () => {
     input.assertCurrent?.();
-    const root = await ensureCheckedProjectRoot(input.projectId);
+    if (agentWorkspace) assertWorkspaceOwner(projectId, owner);
+    const root = await ensureCheckedProjectRoot(projectId);
     input.assertCurrent?.();
+    if (agentWorkspace) assertWorkspaceOwner(projectId, owner);
     if (IS_WINDOWS && agentWorkspace) {
-      await invoke('prepare_project_agent_workspace', { projectDir: root, nativeProjectId: getNativeProjectOwner(input.projectId) });
+      await invoke('prepare_project_agent_workspace', { projectDir: root, nativeProjectId: owner });
       input.assertCurrent?.();
+      assertWorkspaceOwner(projectId, owner);
+    }
+    if (owner) {
+      const created = await accessAgentWorkspace(owner, reference, data);
+      input.assertCurrent?.();
+      assertWorkspaceOwner(projectId, owner);
+      if (typeof created !== 'boolean') fail('项目任务材料写入回执无效');
+      return { ...reference, created };
     }
     await ensureCheckedParents(root, reference.relativePath);
     input.assertCurrent?.();
@@ -282,7 +356,18 @@ export async function readVerifiedProjectFile(input: {
   maxBytes: number;
 }): Promise<Uint8Array> {
   const reference = assertProjectFileReference(input.reference, input.maxBytes);
-  const root = await getCheckedProjectRoot(input.projectId);
+  const { projectId } = input;
+  const agentWorkspace = isAgentWorkspaceFile(reference);
+  const owner = agentWorkspace ? getNativeProjectOwner(projectId) : undefined;
+  const root = await getCheckedProjectRoot(projectId, 'verified');
+  if (agentWorkspace) assertWorkspaceOwner(projectId, owner);
+  if (owner) {
+    const content = await accessAgentWorkspace(owner, reference);
+    if (typeof content !== 'string') fail('项目任务材料读取回执无效');
+    const bytes = await verifyProjectBytes(new TextEncoder().encode(content), reference);
+    assertWorkspaceOwner(projectId, owner);
+    return bytes;
+  }
   return readVerifiedFromRoot(root, reference);
 }
 
@@ -297,7 +382,7 @@ export async function readVerifiedProjectFileByHash(input: {
   if (!Number.isSafeInteger(input.maxBytes) || input.maxBytes <= 0) fail('项目文件大小上限无效');
   if (!SHA256_PATTERN.test(input.sha256)) fail(`项目文件 ${relativePath} 的 SHA-256 无效`);
 
-  const root = await getCheckedProjectRoot(input.projectId);
+  const root = await getCheckedProjectRoot(input.projectId, 'verified');
   await checkExistingParents(root, relativePath);
   const target = joinPath(root, relativePath);
   if (!(await checkedExists(target, relativePath))) fail(`项目文件 ${relativePath} 不存在`);
@@ -320,7 +405,7 @@ export async function readBoundedProjectFile(input: {
 }): Promise<Uint8Array> {
   const relativePath = assertSafeProjectRelativePath(input.relativePath);
   if (!Number.isSafeInteger(input.maxBytes) || input.maxBytes <= 0) fail('项目文件大小上限无效');
-  const root = await getCheckedProjectRoot(input.projectId);
+  const root = await getCheckedProjectRoot(input.projectId, 'bounded');
   await checkExistingParents(root, relativePath);
   const target = joinPath(root, relativePath);
   const info = await checkedInfo(target, relativePath, 'file');

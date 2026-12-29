@@ -2,6 +2,7 @@ import { t } from '../i18n';
 import { useAppStore, type AppState } from '../store/useAppStore';
 import { derivedNodePlacement, generateId } from '../store/store.utils';
 import type { BaseNodeData, ImagePostProcess } from '../types';
+import type { MediaTaskReceipt } from '../types/aiTypes';
 import { isShotRowBlank } from '../types/shotlist';
 import { parseDramaMentionId } from '../types/dramaAssets';
 import { resolveGenerationNodeData } from '../utils/nodeGeneration';
@@ -18,6 +19,7 @@ import { findDramaAsset } from './dramaAssetPrompt';
 import { completeCanvasDerivation, isCanvasDerivationFresh, registerCanvasDerivation } from './canvasDerivationGuard';
 import { executeGeneration, type GenerationResult } from './generationService';
 import { resolveGenerationSelection } from './generationInput';
+import { deferMissingNodeTextFile } from './nodeTextFilePersistence';
 import { resolveProjectGenerationPrompt } from './projectSettingsService';
 import { applyGenerationCameraPrompt, expandShotlistRowMentions } from './shotlistPromptService';
 
@@ -36,6 +38,7 @@ interface PendingChoice {
   controller: AbortController;
   fresh: () => boolean;
   optimizationData?: BaseNodeData;
+  releaseTextFile?: () => void;
   finish: (replacement?: string) => void;
 }
 
@@ -187,6 +190,13 @@ export function chooseImagePromptTruncation(): void {
   choice.finish(truncateImagePrompt(choice.view.overflow.prompt, choice.view.overflow.maxCharacters));
 }
 
+function rememberOptimization(choice: PendingChoice, nodeId: string): void {
+  choice.releaseTextFile?.();
+  const data = useAppStore.getState().nodes.find((node) => node.id === nodeId)?.data;
+  choice.optimizationData = data;
+  choice.releaseTextFile = data && deferMissingNodeTextFile(nodeId, data);
+}
+
 export function applyImagePromptOptimization(): void {
   const choice = requireFreshChoice();
   if (!choice || choice.view.busy) return;
@@ -204,6 +214,7 @@ export function applyImagePromptOptimization(): void {
   if (optimizationNodeId && choice.optimizationData
     && state.nodes.find((node) => node.id === optimizationNodeId)?.data === choice.optimizationData) {
     state.updateNodeDataTransient(optimizationNodeId, { output: preview, status: 'success', error: undefined });
+    rememberOptimization(choice, optimizationNodeId);
   }
   choice.finish(preview);
 }
@@ -240,7 +251,12 @@ export async function optimizeImagePrompt(textModelId: string): Promise<void> {
     return loadingData?.status === 'loading' && current.currentProjectId === state.currentProjectId
       && current.nodes.find((node) => node.id === optimizationNodeId)?.data === loadingData ? current : undefined;
   };
-  const clearLoading = () => currentLoadingNode()?.updateNodeDataTransient(optimizationNodeId, { status: 'idle', error: undefined });
+  const clearLoading = () => {
+    const current = currentLoadingNode();
+    if (!current) return;
+    current.updateNodeDataTransient(optimizationNodeId, { status: 'idle', error: undefined });
+    rememberOptimization(choice, optimizationNodeId);
+  };
   try {
     updateChoice(choice, { busy: true, error: '', preview: '' });
     if (!choice.fresh()) return;
@@ -257,6 +273,7 @@ export async function optimizeImagePrompt(textModelId: string): Promise<void> {
     updateChoice(choice, { optimizationNodeId, textModelId });
     choice.controller.signal.throwIfAborted();
     await streamAssistantReply({ projectId: state.currentProjectId!, modelId: model.selectionId,
+      ...(model.transport === 'codex' ? { codexScope: { projectId: state.currentProjectId, nodeId: source.id } } : {}),
       systemPrompt: rules, userMessage: assignment, tools: [], trackAbort: false,
       resolveVisualReferences: false, signal: choice.controller.signal,
       onEvent(event) {
@@ -274,7 +291,7 @@ export async function optimizeImagePrompt(textModelId: string): Promise<void> {
     choice.optimizationData = undefined;
     if (current) {
       current.updateNodeDataTransient(optimizationNodeId, { output: preview, status: 'success', error: undefined });
-      choice.optimizationData = useAppStore.getState().nodes.find((node) => node.id === optimizationNodeId)?.data;
+      rememberOptimization(choice, optimizationNodeId);
     }
     updateChoice(choice, { preview, error: imagePromptCharacterCount(preview) > choice.view.overflow.maxCharacters
       ? t('优化结果仍为空或超出上限，请继续精简。') : '' });
@@ -285,7 +302,7 @@ export async function optimizeImagePrompt(textModelId: string): Promise<void> {
       choice.optimizationData = undefined;
       if (current) {
         current.updateNodeDataTransient(optimizationNodeId, { status: 'error', error: message });
-        choice.optimizationData = useAppStore.getState().nodes.find((node) => node.id === optimizationNodeId)?.data;
+        rememberOptimization(choice, optimizationNodeId);
       }
       updateChoice(choice, { preview: '', error: message });
     }
@@ -298,13 +315,17 @@ export async function optimizeImagePrompt(textModelId: string): Promise<void> {
 
 export async function executeGenerationWithImagePromptChoice(
   nodeId: string, overridePrompt?: string, postProcess?: ImagePostProcess, passData?: BaseNodeData,
+  confirmedRestart?: MediaTaskReceipt,
 ): Promise<GenerationResult> {
+  const submitResolved = () => confirmedRestart
+    ? executeGeneration(nodeId, overridePrompt, postProcess, passData, undefined, { confirmedRestart })
+    : executeGeneration(nodeId, overridePrompt, postProcess, passData);
   const initial = useAppStore.getState();
   let sourceIndex = initial.nodes.findIndex((node) => node.id === nodeId);
   const source = initial.nodes[sourceIndex];
   const data = resolveGenerationNodeData(passData ?? source?.data);
   if (!source || !data || !['ai-image', 'ai-animation', 'ai-panorama'].includes(data.type)) {
-    return executeGeneration(nodeId, overridePrompt, postProcess, passData);
+    return submitResolved();
   }
   const key = JSON.stringify([initial.currentProjectId, nodeId]);
   if (owners.has(key) || pending) return { success: false, message: t('请先处理当前提示词选择。') };
@@ -312,6 +333,7 @@ export async function executeGenerationWithImagePromptChoice(
   const controller = new AbortController();
   const guard = registerCanvasDerivation(initial, nodeId, { onCancel: () => controller.abort() });
   let released = false;
+  let fileChoice: PendingChoice | undefined;
   let unsubscribe: (() => void) | undefined;
   let referenceInputs: ReturnType<typeof captureReferenceInputs> | undefined;
   let validatedContext = initial;
@@ -353,7 +375,7 @@ export async function executeGenerationWithImagePromptChoice(
     const selected = resolveGenerationSelection(data, initial, rawPrompt);
     if (selected.error || !selected.model || !selected.provider || selected.workflowId) {
       releaseChoice();
-      return await executeGeneration(nodeId, overridePrompt, postProcess, passData);
+      return await submitResolved();
     }
     referenceInputs = captureReferenceInputs(initial, nodeId);
     let prompt = resolveProjectGenerationPrompt({ prompt: rawPrompt, data, settings, customStyles: initial.customStyles });
@@ -391,7 +413,7 @@ export async function executeGenerationWithImagePromptChoice(
     }
     if (!overflow) {
       releaseChoice();
-      return await executeGeneration(nodeId, overridePrompt, postProcess, passData);
+      return await submitResolved();
     }
     if (pending) {
       const message = t('请先处理当前提示词选择。');
@@ -414,12 +436,13 @@ export async function executeGenerationWithImagePromptChoice(
       };
       const abort = () => choice.finish();
       controller.signal.addEventListener('abort', abort, { once: true });
+      fileChoice = choice;
       pending = choice; emit();
     });
     if (replacement === undefined || !fresh()) return { success: false, message: t('已取消生成') };
     releaseChoice();
     return await executeGeneration(nodeId, overridePrompt, postProcess, passData, undefined, {
-      imagePromptResolution: { original: overflow.prompt, replacement },
+      imagePromptResolution: { original: overflow.prompt, replacement }, ...(confirmedRestart ? { confirmedRestart } : {}),
     });
   } catch (error) {
     if (controller.signal.aborted) return { success: false, message: t('已取消生成') };
@@ -428,5 +451,14 @@ export async function executeGenerationWithImagePromptChoice(
     return { success: false, message };
   } finally {
     releaseChoice();
+    // 选择锁在提交前已释放，附件要等本次生成结束，避免改动正在交付的画布。
+    if (fileChoice?.releaseTextFile) {
+      fileChoice.releaseTextFile();
+      const current = useAppStore.getState();
+      const { optimizationNodeId } = fileChoice.view;
+      const optimization = current.nodes.find((node) => node.id === optimizationNodeId);
+      if (current.currentProjectId === initial.currentProjectId && current.projectLoadStatus === 'ready'
+        && optimization && optimization.data === fileChoice.optimizationData) void current.syncGroupFiles();
+    }
   }
 }

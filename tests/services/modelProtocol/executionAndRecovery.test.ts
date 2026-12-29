@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { ModelExecutionProtocol, ResolvedModelProtocolPoll } from '../../../src/types/aiTypes';
+import type { ModelExecutionProtocol, ProtocolJsonValue, ResolvedModelProtocolPoll } from '../../../src/types/aiTypes';
 import {
   buildModelProtocolRequest,
   executeModelProtocol,
@@ -16,9 +16,42 @@ import {
 import { useAppStore } from '../../../src/store/useAppStore';
 import { buildGeneralVideoProtocolVariables } from '../../../src/services/ai/generateVideo';
 import { getPendingTasksForProject, MediaTaskPausedError, VideoPollingPausedError } from '../../../src/services/pollManager';
+import { PREPARED_MULTIPART_FILES, renderTemplate } from '../../../src/services/ai/modelProtocolTemplate';
 import { jsonResponse, setupProtocolFixture } from './protocolFixture';
 
 setupProtocolFixture();
+
+it('模板回调只报告生效字段，区分二进制上传、普通值和未选中的条件', () => {
+  const paths: Array<[string, string]> = [];
+  const context = { imageUrls: ['first', 'second'], prompt: 'text',
+    [PREPARED_MULTIPART_FILES]: { 'imageUrls.0': 'binary', 'imageUrls.1': null } };
+  const body: ProtocolJsonValue = {
+    images: [
+      { $whenPresent: '{{prompt}}', $value: { $file: '{{imageUrls.0}}', filename: 'first.png' } },
+      { $whenPresent: '{{imageUrls.3}}', $value: { $file: '{{imageUrls.0}}' } },
+      { $file: '{{imageUrls.1}}', filename: 'omitted.png' },
+    ],
+    url: '{{imageUrls.0}}',
+    content: [
+      { $whenPresent: '{{imageUrls.0}}', $value: '{{imageUrls.1}}' },
+      { $whenPresent: '{{imageUrls.4}}', $value: '{{imageUrls.0}}' },
+    ],
+    absent: '{{imageUrls.5}}',
+  };
+  const rendered = renderTemplate(body, context, { conditionalDirectives: true, multipart: 'body',
+    onTransport(template, variables, kind) {
+      expect(variables).toBe(context);
+      paths.push([template, kind]);
+    },
+  });
+  expect(rendered).toEqual({ images: [{ $file: 'binary', filename: 'first.png' }], url: 'first', content: ['second'] });
+  expect(paths).toEqual([
+    ['{{imageUrls.0}}', 'file'], ['first.png', 'field'], ['{{imageUrls.0}}', 'field'], ['{{imageUrls.1}}', 'field'],
+  ]);
+  const ordinary = vi.fn();
+  expect(renderTemplate({ $file: '{{imageUrls.0}}' }, context, { onTransport: ordinary })).toEqual({ $file: 'first' });
+  expect(ordinary).toHaveBeenCalledExactlyOnceWith('{{imageUrls.0}}', context, 'field');
+});
 
 describe('天河 H3 已提交任务的结果取回', () => {
   const baseUrl = 'https://hcc-chat.shuzhisuanwang.com/v1';
@@ -458,6 +491,22 @@ describe('declarative model execution protocol', () => {
 
     expect(result.urls).toEqual(['https://cdn.example/recovered-from-503.mp4']);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([true, false])('原生断连遵守原任务的 retryNetworkErrors=%s 设置', async (retryNetworkErrors) => {
+    const url = 'https://api.example/tasks/original';
+    const error = new Error('请求失败：无法建立网络连接（ConnectionRefused，系统错误码 Some(10061)）。未收到有效 HTTP 响应，提交结果尚未确认，请先检查服务商任务记录。');
+    const fetchMock = vi.fn().mockRejectedValueOnce(error)
+      .mockResolvedValueOnce(jsonResponse({ status: 'completed', url: 'https://cdn.example/result.mp4' }));
+    vi.stubGlobal('fetch', fetchMock);
+    const pending = pollResolvedModelProtocol({
+      method: 'GET', url, statusPath: 'status', successValues: ['completed'], failureValues: ['failed'],
+      resultUrlPath: 'url', resultMimeType: 'video/mp4', intervalMs: 1, retry: { maxRetries: 1, retryNetworkErrors },
+    }, 'fixture', undefined, 'https://api.example');
+    if (retryNetworkErrors) await expect(pending).resolves.toMatchObject({ urls: ['https://cdn.example/result.mp4'] });
+    else await expect(pending).rejects.toThrow('无法建立网络连接');
+    expect(fetchMock.mock.calls.map(([request, init]) => [request, init.method]))
+      .toEqual(retryNetworkErrors ? [[url, 'GET'], [url, 'GET']] : [[url, 'GET']]);
   });
 
   it('reports exhausted query attempts without waiting for Retry-After', async () => {

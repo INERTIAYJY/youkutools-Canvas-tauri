@@ -2,6 +2,10 @@ import type {
   AgentTeamProfile, AssistantExecutionSelection, TeamExecutionTarget, TeamReaderConfig, TeamReaderScope,
   TeamReaderType, TeamRoleId, TeamTemplateId,
 } from '../../../types/agentTeam';
+import {
+  ANTIGRAVITY_EXTERNAL_PROVIDER_ID, CODEX_EXTERNAL_PROVIDER_ID,
+  isAntigravityEffort, isCodexEffort, type ExternalAgentProviderId,
+} from '../../../types/externalAgent';
 import { validateTeamGraph } from './teamGraphService';
 
 export const TEAM_ROLE_LABELS: Record<TeamRoleId, string> = {
@@ -93,8 +97,12 @@ export function normalizeTeamProfile(value: unknown): AgentTeamProfile {
     if (target.kind === 'text-model' && typeof target.modelId === 'string') {
       roleExecutors[role] = { kind: 'text-model', modelId: target.modelId.trim().slice(0, 200) };
     } else {
-      roleExecutors[role] = { kind: 'external-agent', providerId: 'codex-app-server',
-        modelId: target.kind === 'external-agent' && target.providerId === 'codex-app-server' && typeof target.modelId === 'string'
+      const providerId: ExternalAgentProviderId = target.kind === 'external-agent'
+        && target.providerId === ANTIGRAVITY_EXTERNAL_PROVIDER_ID
+        ? ANTIGRAVITY_EXTERNAL_PROVIDER_ID
+        : CODEX_EXTERNAL_PROVIDER_ID;
+      roleExecutors[role] = { kind: 'external-agent', providerId,
+        modelId: target.kind === 'external-agent' && target.providerId === providerId && typeof target.modelId === 'string'
           ? target.modelId.trim().slice(0, 200) : '' };
     }
   }
@@ -124,6 +132,26 @@ export function normalizeTeamProfile(value: unknown): AgentTeamProfile {
 }
 
 export function normalizeExecutionSelection(value: unknown): AssistantExecutionSelection {
+  if (value && typeof value === 'object' && 'kind' in value && value.kind === 'codex') {
+    const effort = 'effort' in value ? value.effort : undefined;
+    if ('modelId' in value && typeof value.modelId === 'string' && /^[a-zA-Z0-9_.:-]{1,128}$/.test(value.modelId)
+      && (effort === undefined || isCodexEffort(effort))
+      && 'executionFingerprint' in value && typeof value.executionFingerprint === 'string' && /^[a-f0-9]{64}$/.test(value.executionFingerprint)) {
+      return { kind: 'codex', modelId: value.modelId, ...(effort ? { effort } : {}), executionFingerprint: value.executionFingerprint };
+    }
+    // 旧绑定缺失时仍保留入口，让用户重新选择，绝不按其他模型计费。
+    return { kind: 'codex', modelId: '', executionFingerprint: '' };
+  }
+  if (value && typeof value === 'object' && 'kind' in value && value.kind === 'antigravity') {
+    const effort = 'effort' in value ? value.effort : undefined;
+    if ('modelId' in value && typeof value.modelId === 'string'
+      && /^[a-zA-Z0-9_.:/ ()+-]{1,128}$/.test(value.modelId) && !value.modelId.includes('..') && value.modelId.trim().length > 0
+      && (effort === undefined || isAntigravityEffort(effort))
+      && 'executionFingerprint' in value && typeof value.executionFingerprint === 'string' && /^[a-f0-9]{64}$/.test(value.executionFingerprint)) {
+      return { kind: 'antigravity', modelId: value.modelId, ...(effort ? { effort } : {}), executionFingerprint: value.executionFingerprint };
+    }
+    return { kind: 'antigravity', modelId: '', executionFingerprint: '' };
+  }
   if (value && typeof value === 'object' && 'kind' in value && value.kind === 'team'
     && 'templateId' in value && TEAM_TEMPLATES.includes(value.templateId as TeamTemplateId)) {
     return { kind: 'team', templateId: value.templateId as TeamTemplateId };

@@ -22,6 +22,7 @@ import type {
   StoryboardCellOverride,
 } from '../types';
 import { createCanvasNoteData, STORYBOARD_CELL_SOURCE_TYPES } from '../types';
+import { isModelImageSource } from '../types/model3d';
 import type { MediaGenerationIntent, MediaGenerationParameters, MediaGenerationResult, MediaKind } from '../types/media';
 import { parseShotlistRowMentionId } from '../types/shotlist';
 import { isWsagentSharedImagesNode, type WsagentProjectMediaTarget } from '../types/wsagentShared';
@@ -31,6 +32,7 @@ import { cancelNodePolling } from '../services/pollManager';
 import { applyProjectDefaultsToNodeData, getImageNodeDimensionsForAspectRatio, resolveImageGenerationParameters } from '../services/projectSettingsService';
 import { getCanvasPointerPosition } from '../services/canvasPointerService';
 import { videoNodeDimensionsForAspectRatio } from '../utils/nodeBounds';
+import { getGenerationNodeType } from '../utils/nodeGeneration';
 import { clearGroupLayoutData, detachGroupLayoutNodes } from '../utils/groupCollapseLayout';
 import { getCanvasNodeById } from '../utils/canvasRenderProjection';
 import { copyNodeMedia, needsNodeMediaCopy, discardCopiedNodeMedia } from '../services/nodeMediaCopy';
@@ -173,11 +175,13 @@ function appendConnectionMentions(
     const source = byId.get(edge.source);
     const target = byId.get(edge.target);
     if (!source || !target || source.id === target.id || target.type === 'group') continue;
-    const isPrevisTarget = target.data.type === 'ai-director' && target.data.directorRuntimeKind === 'ai-threejs';
-    if (!isPrevisTarget && !AUTO_MENTION_TARGET_TYPES.has(target.data.type)) continue;
+    const directorInput = target.data.type === 'ai-director'
+      && (target.data.directorRuntimeKind === 'ai-threejs' || target.data.directorRuntimeKind === 'ai-cinema');
+    const targetType = target.id === activeNodeId ? getGenerationNodeType(target.data.type) : target.data.type;
+    if (!directorInput && !AUTO_MENTION_TARGET_TYPES.has(targetType)) continue;
     // 上传、导入和生成结果仍可打开同一生成对话框，编辑时不按来源角色跳过引用。
-    // AI 镜头预演始终有生成输入，即使导演节点保留 source 角色且尚未打开编辑器。
-    if (!isPrevisTarget && target.data.role === 'source' && target.id !== activeNodeId) continue;
+    // 两种 AI 导演模式始终有生成输入，即使节点保留 source 角色且尚未打开编辑器。
+    if (!directorInput && target.data.role === 'source' && target.id !== activeNodeId) continue;
     const sources = source.type === 'group'
       ? nodes.filter((node) => node.parentId === source.id)
       : [source];
@@ -187,7 +191,8 @@ function appendConnectionMentions(
   const nextNodes = nodes.map((node) => {
     const sources = sourcesByTarget.get(node.id);
     if (!sources?.length) return node;
-    let prompt = getConnectionMentionPrompt(node.data);
+    const cinema = node.data.type === 'ai-director' && node.data.directorRuntimeKind === 'ai-cinema';
+    let prompt = cinema ? node.data.directorCinemaPrompt ?? '' : getConnectionMentionPrompt(node.data);
     const shotSource = node.data.shotlistProductionSource;
     const snapshotSheetId = shotSource?.kind === 'video' && shotSource.promptMode === 'snapshot' ? shotSource.nodeId : undefined;
     const mentioned = new Set([...prompt.matchAll(/@\{([^:]+):[^}]*\}/g)].map((match) => mentionSourceNodeId(match[1])));
@@ -201,7 +206,8 @@ function appendConnectionMentions(
       mentioned.add(source.id);
       changed = true;
     }
-    return changed ? { ...node, data: { ...node.data, prompt } } : node;
+    if (!changed) return node;
+    return { ...node, data: { ...node.data, [cinema ? 'directorCinemaPrompt' : 'prompt']: prompt } };
   });
   return {
     nodes: nextNodes,
@@ -227,7 +233,8 @@ function removeDisconnectedMentions(
     : [edge.source];
   return nodes.map((node) => {
     const previousPrompt = getConnectionMentionPrompt(node.data);
-    if (!previousPrompt) return node;
+    const cinemaPrompt = node.data.type === 'ai-director' ? node.data.directorCinemaPrompt : undefined;
+    if (!previousPrompt && !cinemaPrompt) return node;
     const targetIds = new Set([node.id, ...(node.parentId ? [node.parentId] : [])]);
     const disconnected = new Set(removedEdges
       .filter((edge) => targetIds.has(edge.target)).flatMap(sourceIds));
@@ -238,11 +245,15 @@ function removeDisconnectedMentions(
       }
     }
     if (disconnected.size === 0) return node;
-    const prompt = previousPrompt.replace(/@\{([^:]+):[^}]*\}/g, (token, id: string) => (
+    const prune = (text: string) => text.replace(/@\{([^:]+):[^}]*\}/g, (token, id: string) => (
       disconnected.has(mentionSourceNodeId(id).replace(/\/cell\/\d+$/, '')) ? '' : token
     ));
-    if (prompt === previousPrompt) return node;
-    const patch = { prompt: prompt.trim() ? prompt : '' };
+    const prompt = prune(previousPrompt);
+    const movie = cinemaPrompt && prune(cinemaPrompt);
+    if (prompt === previousPrompt && movie === cinemaPrompt) return node;
+    const patch: Partial<BaseNodeData> = {};
+    if (movie !== cinemaPrompt) patch.directorCinemaPrompt = movie?.trim() ? movie : '';
+    if (prompt !== previousPrompt) patch.prompt = prompt.trim() ? prompt : '';
     return { ...node, data: mergeShotlistReferenceSource(node.data, { ...node.data, ...patch }, patch, nodes) };
   });
 }
@@ -261,6 +272,12 @@ function resolveBatchSources(
   if (sources.some((node) => !node || !isBatchConnectableNode(node)
     || (node.parentId && byId.get(node.parentId)?.data.groupCollapsed === true))) return null;
   return sources as Node<BaseNodeData>[];
+}
+
+function acceptsBatchTarget(node: Node<BaseNodeData>, sources: Node<BaseNodeData>[]) {
+  // A 3D node is input-only. Its still cover must never be a batch reference.
+  return isBatchConnectableNode(node) || (node.type === 'ai-3d' && node.data.type === 'ai-3d'
+    && !node.hidden && !node.data.hiddenByCharacterLibrary && sources.every((source) => isModelImageSource(source.data.type)));
 }
 
 function newBatchEdges(
@@ -1147,7 +1164,7 @@ export const createNodeSlice: StateCreator<AppState, [], [], NodeSlice> = (set, 
     const state = get();
     const sources = resolveBatchSources(state, sourceIds, projectId, targetId);
     const target = state.nodes.find((node) => node.id === targetId);
-    if (!sources || !target || !isBatchConnectableNode(target)
+    if (!sources || !target || !acceptsBatchTarget(target, sources)
       || (target.parentId && state.nodes.find((node) => node.id === target.parentId)?.data.groupCollapsed === true)) return 0;
     const nextEdges = newBatchEdges(sources, targetId, state.edges);
     if (nextEdges.length === 0) return 0;
@@ -1163,7 +1180,7 @@ export const createNodeSlice: StateCreator<AppState, [], [], NodeSlice> = (set, 
     assertAiAppNodeInsertion([node]);
     const state = get();
     const sources = resolveBatchSources(state, sourceIds, projectId, node.id);
-    if (!sources || !isBatchConnectableNode(node) || state.nodes.some((item) => item.id === node.id)) return false;
+    if (!sources || !acceptsBatchTarget(node, sources) || state.nodes.some((item) => item.id === node.id)) return false;
     const nextEdges = newBatchEdges(sources, node.id, state.edges);
     state.commitToHistory();
     set((current) => {

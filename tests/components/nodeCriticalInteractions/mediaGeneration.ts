@@ -10,6 +10,76 @@ import {
 } from './nodeFixture';
 
 export function registerMediaGenerationTests() {
+  async function audioSelectionPanel(store: ReturnType<typeof createStore>) {
+    await installReactHookDriver();
+    installStoreMock(store);
+    vi.doMock('zustand/react/shallow', () => ({ useShallow: <T,>(selector: T) => selector }));
+    vi.doMock('../../../src/i18n', () => ({ useT: () => (text: string) => text }));
+    vi.doMock('@tauri-apps/api/core', () => ({ convertFileSrc: (path: string) => path }));
+    vi.doMock('../../../src/components/nodes/shared/PromptPanel', () => ({ default: function PromptPanelMock() { return null; } }));
+    vi.doMock('../../../src/services/ai/modelCatalog', () => ({ findMediaModelOption: vi.fn() }));
+    vi.doMock('../../../src/services/aiService', () => ({ generateText: vi.fn(), generateTextResult: vi.fn(), generateImage: vi.fn(), generateImagesBatch: vi.fn(),
+      generateVideo: vi.fn(), generateAudio: vi.fn(), buildPanoramaPrompt: vi.fn() }));
+    vi.doMock('../../../src/services/pollManager', () => ({ ...mockComfyDeliveries(), getPendingTasksForProject: () => [],
+      prepareMediaNodeGeneration: vi.fn(), registerMediaNodeOperation: () => vi.fn(), completeMediaNodeTask: vi.fn() }));
+    const Dialog = (await import('../../../src/components/nodes/AINodeDialog')).default as unknown as () => unknown;
+    return () => findElement(Dialog(), (element) => componentName(element) === 'PromptPanelMock');
+  }
+
+  it.each([
+    ['flowmusic', 102, true],
+    ['flowmusic-lyria-3.5', 102, undefined],
+    ['suno-v6', undefined, undefined],
+    ['suno-v6-wild', undefined, undefined],
+    ['suno-v6-mini', undefined, undefined],
+  ] as const)('切换至 %s 后按能力保留音乐参数，原型号重选保留旧开关', async (id, musicBpm, autoGenerateLyrics) => {
+    const fields = { musicTitle: '原曲', musicLyrics: '原词', musicDuration: 48 };
+    const legacy = { musicBpm: 102, autoGenerateLyrics: true };
+    const store = createStore([{
+      id: 'music-node', type: 'ai-audio', position: { x: 0, y: 0 },
+      data: { type: 'ai-audio', label: '配乐', status: 'idle', model: 'general/old', provider: 'general', ...fields, ...legacy },
+    }], () => 1);
+    store.activeNodeId = 'music-node';
+    store.config = { ...store.config, providers: { apimart: { name: 'APIMart', apiKey: 'fixture' } } };
+    const panel = await audioSelectionPanel(store);
+    const model = { value: 'apimart/' + id, provider: 'apimart', audioPurpose: 'music' };
+    const choose = () => (panel().props.onModelSelect as (value: typeof model) => void)(model);
+    choose();
+    expect(store.nodes[0].data).toMatchObject({ model: model.value, provider: 'apimart', audioPurpose: 'music',
+      ...fields, musicBpm, autoGenerateLyrics });
+    Object.assign(store.nodes[0].data, legacy);
+    choose();
+    expect(panel().props).toMatchObject({ ...fields, ...legacy });
+    (panel().props.onChangeAutoGenerateLyrics as (value: boolean) => void)(false);
+    expect(store.nodes[0].data).toMatchObject({ ...fields, ...legacy, autoGenerateLyrics: false });
+  });
+
+  it.each([
+    ['Cherry', 'mp3', 1.25, undefined, undefined, 1.25],
+    ['shimmer', 'mp3', 0.1, 'shimmer', undefined, undefined],
+    ['other-id', 'wav', 4.1, undefined, 'wav', undefined],
+    ['echo', 'opus', 0.25, 'echo', 'opus', 0.25],
+    ['nova', 'aac', 4, 'nova', 'aac', 4],
+    ['onyx', 'pcm', 1.55, 'onyx', 'pcm', 1.55],
+  ] as const)('切换至 APIMart 语音时分别校验音色 %s、格式 %s 和语速 %s', async (audioVoice, audioFormat, audioSpeed, voice, format, speed) => {
+    const store = createStore([{
+      id: 'speech-node', type: 'ai-audio', position: { x: 0, y: 0 },
+      data: { type: 'ai-audio', label: '配音', status: 'idle', model: 'general/other', provider: 'general',
+        audioVoice, audioFormat, audioSpeed },
+    }], () => 1);
+    store.activeNodeId = 'speech-node';
+    store.config = { ...store.config, providers: { apimart: { name: 'APIMart', apiKey: 'fixture' } } };
+    const panel = await audioSelectionPanel(store);
+    const model = { value: 'apimart/gpt-4o-mini-tts', provider: 'apimart', audioPurpose: 'speech' };
+    (panel().props.onModelSelect as (value: typeof model) => void)(model);
+    expect(store.nodes[0].data).toMatchObject({ model: model.value, provider: 'apimart', audioPurpose: 'speech',
+      audioVoice: voice, audioFormat: format, audioSpeed: speed });
+    // 重新点选同一型号不清洗已存节点。
+    Object.assign(store.nodes[0].data, { audioVoice, audioFormat, audioSpeed });
+    (panel().props.onModelSelect as (value: typeof model) => void)(model);
+    expect(store.nodes[0].data).toMatchObject({ audioVoice, audioFormat, audioSpeed });
+  });
+
   it.each([
     { catalogId: 'libapi', modelId: 'gm-3.1-flash-tts', customized: false, adapted: true },
     { catalogId: 'custom-openai', modelId: 'gm-3.1-flash-tts', customized: false, adapted: false },
@@ -33,19 +103,7 @@ export function registerMediaGenerationTests() {
     store.config = { ...store.config, providers: { 'audio-connection': { name: '音频连接', apiKey: 'fixture', catalogId } },
       generalModels: [{ id: 'selected-audio', name: selected.name, modelId: selected.id, category: 'audio',
         providerConfigId: 'audio-connection', executionProfile: selected.executionProfile }] };
-    await installReactHookDriver();
-    installStoreMock(store);
-    vi.doMock('zustand/react/shallow', () => ({ useShallow: <T,>(selector: T) => selector }));
-    vi.doMock('../../../src/i18n', () => ({ useT: () => (text: string) => text }));
-    vi.doMock('@tauri-apps/api/core', () => ({ convertFileSrc: (path: string) => path }));
-    vi.doMock('../../../src/components/nodes/shared/PromptPanel', () => ({ default: function PromptPanelMock() { return null; } }));
-    vi.doMock('../../../src/services/ai/modelCatalog', () => ({ findMediaModelOption: vi.fn() }));
-    vi.doMock('../../../src/services/aiService', () => ({ generateText: vi.fn(), generateTextResult: vi.fn(), generateImage: vi.fn(), generateImagesBatch: vi.fn(),
-      generateVideo: vi.fn(), generateAudio: vi.fn(), buildPanoramaPrompt: vi.fn() }));
-    vi.doMock('../../../src/services/pollManager', () => ({ ...mockComfyDeliveries(), getPendingTasksForProject: () => [],
-      prepareMediaNodeGeneration: vi.fn(), registerMediaNodeOperation: () => vi.fn(), completeMediaNodeTask: vi.fn() }));
-    const Dialog = (await import('../../../src/components/nodes/AINodeDialog')).default as unknown as () => unknown;
-    const panel = () => findElement(Dialog(), (element) => componentName(element) === 'PromptPanelMock');
+    const panel = await audioSelectionPanel(store);
     (panel().props.onModelSelect as (model: Record<string, unknown>) => void)({
       value: 'general/selected-audio', provider: 'general', audioPurpose: 'speech',
     });
@@ -162,7 +220,7 @@ export function registerMediaGenerationTests() {
     const expectedGenerator = generationType === 'ai-text' ? generateText : generationType === 'ai-video' ? generateVideo : generateAudio;
     expect(expectedGenerator).toHaveBeenCalledWith(expect.objectContaining({
       prompt: '参考 @{reference:原始素材} 生成', model: 'general/new-model', provider: 'general',
-    }));
+    }), ...(generationType === 'ai-text' ? [] : [undefined, expect.any(Function)]));
     expect([generateText, generateVideo, generateAudio].filter((generate) => generate.mock.calls.length)).toEqual([expectedGenerator]);
     expect(generateImage).not.toHaveBeenCalled();
     expect(store.nodes[0]).toMatchObject({ id: 'source-node', type, position: { x: 12, y: 34 },
@@ -260,6 +318,111 @@ export function registerMediaGenerationTests() {
   describe('AINodeDialog shared video generation', () => {
     afterEach(() => {
       vi.doUnmock('../../../src/services/generationService');
+      vi.doUnmock('../../../src/services/ai/polling/videoAutoResume');
+    });
+
+    it.each(['general', 'runninghub', 'workflow-api'])('等待原视频自动续查时禁止发送，保留可用的终止入口 %s', async (provider) => {
+      const nodeId = process.env.AUTO_VIDEO_NONCE ?? 'video-node';
+      const store = createStore([{
+        id: nodeId, type: 'ai-video', position: { x: 0, y: 0 },
+        data: { type: 'ai-video', label: '视频', prompt: '提示词', model: 'general/video', provider, mediaTaskState: 'paused' },
+      }], () => 1);
+      store.activeNodeId = nodeId;
+      const native = provider === 'general';
+      if (native) Object.assign(store, { projectExecutionContext: { kind: 'canvas', modelGeneration: 1 } });
+      const executeGeneration = vi.fn();
+      await installReactHookDriver();
+      installStoreMock(store);
+      vi.doMock('zustand/react/shallow', () => ({ useShallow: <T,>(selector: T) => selector }));
+      vi.doMock('../../../src/i18n', () => ({ useT: () => (text: string) => text }));
+      vi.doMock('../../../src/components/nodes/shared/PromptPanel', () => ({
+        default: function PromptPanelMock() { return null; },
+      }));
+      vi.doMock('../../../src/services/ai/modelCatalog', () => ({ findMediaModelOption: vi.fn() }));
+      vi.doMock('../../../src/services/ai/polling/videoAutoResume', () => ({
+        subscribeVideoAutoResume: vi.fn(),
+        isVideoAutoResuming: (project: string, id: string) => project === store.currentProjectId && id === nodeId,
+      }));
+      vi.doMock('../../../src/services/pollManager', () => ({
+        ...mockComfyDeliveries(),
+        getNativeMediaNodeRecovery: () => native ? 'native-operation' : undefined,
+        getPendingTasksForProject: () => native ? [] : [{
+          nodeId, taskType: provider === 'runninghub' ? 'runninghub-model' : 'workflow-api', taskId: 'task', submitted: true,
+        }],
+      }));
+      vi.doMock('../../../src/services/generationService', () => ({
+        executeGeneration, subscribeImageBatches: () => () => {}, isImageBatchGenerating: () => false,
+        cancelImageBatchGeneration: vi.fn(), usesSequentialImageBatch: () => false,
+      }));
+      const AINodeDialog = (await import('../../../src/components/nodes/AINodeDialog')).default as unknown as () => unknown;
+      const tree = AINodeDialog();
+      const panel = findElement(tree, (element) => componentName(element) === 'PromptPanelMock');
+      const submit = panel.props.onSubmit as () => Promise<void>;
+      await submit();
+      expect(panel.props.nodeId).toBe(nodeId);
+      expect(store.showToast).toHaveBeenCalledExactlyOnceWith('正在自动查询原任务', 'info');
+      if (process.env.AUTO_VIDEO_NONCE) console.info('AUTO_VIDEO', panel.props.nodeId, provider, store.showToast.mock.calls[0][0]);
+      expect(panel.props.canGenerate).toBe(false);
+      expect(panel.props.isGenerating).toBe(true);
+      expect(typeof panel.props.onCancelGeneration).toBe(native ? 'undefined' : 'function');
+      expect(() => findElement(tree, (item) => componentName(item) === 'WorkflowApiTaskStatus' || item.props.children === '请求远端取消')).toThrow('Element not found');
+      if (native) {
+        store.nodes[0].data.mediaTaskState = 'submit_unknown';
+        await submit();
+        expect(store.showToast).toHaveBeenLastCalledWith('提交状态未知，请到对应平台核对；应用不会自动重新生成。', 'info');
+      }
+      expect(confirmVideoReferencesBeforeGeneration).not.toHaveBeenCalled();
+      expect(executeGeneration).not.toHaveBeenCalled();
+    });
+
+    it.each(['general', 'runninghub', 'workflow-api'])('视频人工恢复在对应入口解释查询鉴权失败且不重复发送 %s', async (provider) => {
+      const nodeId = 'manual-video';
+      const store = createStore([{
+        id: nodeId, type: 'ai-video', position: { x: 0, y: 0 },
+        data: { type: 'ai-video', label: '视频', prompt: '提示词', model: 'general/video', provider, mediaTaskState: 'paused' },
+      }], () => 1);
+      store.activeNodeId = nodeId;
+      const native = provider === 'general';
+      if (native) Object.assign(store, { projectExecutionContext: { kind: 'canvas', modelGeneration: 1 } });
+      const executeGeneration = vi.fn();
+      const diagnostic = { kind: 'http', httpStatus: 401 };
+      await installReactHookDriver();
+      installStoreMock(store);
+      vi.doMock('zustand/react/shallow', () => ({ useShallow: <T,>(selector: T) => selector }));
+      vi.doMock('../../../src/i18n', () => ({ useT: () => (key: string, values?: Record<string, unknown>) =>
+        key.replace(/\{(\w+)\}/g, (_match, name: string) => String(values?.[name] ?? name)) }));
+      vi.doMock('../../../src/components/nodes/shared/PromptPanel', () => ({
+        default: function PromptPanelMock() { return null; },
+      }));
+      vi.doMock('../../../src/services/ai/modelCatalog', () => ({ findMediaModelOption: vi.fn() }));
+      vi.doMock('../../../src/services/pollManager', () => ({
+        ...mockComfyDeliveries(),
+        getNativeMediaNodeRecovery: () => native ? 'operation' : undefined,
+        getNativeVideoRecoveryDiagnostic: () => diagnostic,
+        getPendingTasksForProject: () => native ? [] : [{
+          nodeId, nodeType: 'ai-video', projectId: store.currentProjectId, taskId: '123', submitted: true,
+          taskType: provider === 'runninghub' ? 'runninghub-model' : 'workflow-api',
+          mediaFailureDiagnostic: diagnostic, videoQueryStopped: true,
+        }],
+      }));
+      vi.doMock('../../../src/services/generationService', () => ({
+        executeGeneration, subscribeImageBatches: () => () => {}, isImageBatchGenerating: () => false,
+        cancelImageBatchGeneration: vi.fn(), usesSequentialImageBatch: () => false,
+      }));
+      const AINodeDialog = (await import('../../../src/components/nodes/AINodeDialog')).default as unknown as () => unknown;
+      const tree = AINodeDialog();
+      if (native) {
+        const panel = findElement(tree, (element) => componentName(element) === 'PromptPanelMock');
+        await (panel.props.onSubmit as () => Promise<void>)();
+        expect(store.showToast).toHaveBeenCalledWith(expect.stringContaining('401'), 'info');
+      } else {
+        const workflow = provider === 'workflow-api'
+          ? findElement(tree, (element) => componentName(element) === 'WorkflowApiTaskStatus') : undefined;
+        const content = workflow ? (workflow.type as (props: unknown) => unknown)(workflow.props) : tree;
+        expect(findElement(content, (item) => typeof item.props.children === 'string' && item.props.children.includes('401'))
+          .props.children).toMatch(/Key|密钥/i);
+      }
+      expect(executeGeneration).not.toHaveBeenCalled();
     });
 
     it.each(['ai-video', 'source-video'].flatMap((type) => (
@@ -626,7 +789,7 @@ export function registerMediaGenerationTests() {
       workflowId: 'workflow-video',
       workflowInputs: { motion: 9 },
       nodeId: 'video-node',
-    });
+    }, undefined, expect.any(Function));
     expect(store.updateNodeData).toHaveBeenCalledWith('video-node', expect.objectContaining({
       videoUrl: 'https://example.com/result.mp4',
       status: 'success',

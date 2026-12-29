@@ -46,6 +46,7 @@ import { initComfyRuntimeHostSync } from './services/comfyRuntimeHostSync';
 import { invoke } from '@tauri-apps/api/core';
 import { prepareSettingsClose, resumeSettingsPersistence } from './services/configPersistenceQueue';
 import { applyNativePerformanceMode, registerPerformanceRestartHost } from './services/nativePerformanceModeService';
+import { subscribeUiScale } from './services/uiScaleRuntime';
 import { prepareScriptWorkbenchAppClose } from './services/scriptWorkbenchAppClose';
 import { hasPendingCanvasMediaImport, pauseCanvasMediaImports } from './services/canvasDerivationGuard';
 import { t, useT } from './i18n';
@@ -67,6 +68,7 @@ const SettingsPanel = lazy(() => import('./components/SettingsPanel'));
 const AINodeDialog = lazy(() => import('./components/nodes/AINodeDialog'));
 const WorkflowPanel = lazy(() => import('./components/WorkflowPanel'));
 const AssetsPanel = lazy(() => import('./components/AssetsPanel'));
+const ModelStudio = lazy(() => import('./components/director/ModelStudio'));
 const CharacterLibraryPanel = lazy(() => import('./components/CharacterLibraryPanel'));
 const OutputHistoryPanel = lazy(() => import('./components/OutputHistoryPanel'));
 const ChatPanel = lazy(() => import('./components/chat/ChatPanel'));
@@ -174,8 +176,9 @@ export default function App() {
   // 记住窗口尺寸；勾了「固定窗口比例」时还会把比例锁住
   const lockedAspect = useAppStore((s) => (s.config.windowAspectLocked ? s.config.windowAspectRatio ?? '16:9' : null));
   useMainWindowSize(parseAspectRatio(lockedAspect));
+  const mascotVisible = useAppStore((s) => s.config.mascotVisible);
   const {
-    constraintsRef: mascotDragConstraintsRef,
+    dragConstraints: mascotDragConstraints,
     x: mascotX,
     y: mascotY,
     handlePointerDownCapture: handleMascotPointerDownCapture,
@@ -184,7 +187,7 @@ export default function App() {
     handleDragEnd: handleMascotDragEnd,
     getDragForce: getMascotDragForce,
     consumeDragClick: consumeMascotDragClick,
-  } = useMascotDrag();
+  } = useMascotDrag(Boolean(mascotVisible));
 
   const featureVisibility = useAppStore(
     useShallow((state) => ({
@@ -246,6 +249,12 @@ export default function App() {
   const projectLoadStatus = useAppStore((state) => state.projectLoadStatus);
   const nativeProjectWriteBlock = useAppStore((state) => state.nativeProjectWriteBlock);
   const currentProjectId = useAppStore((state) => state.currentProjectId);
+  const modelStudio = useAppStore((state) => state.modelStudio);
+  useEffect(() => {
+    if (modelStudio && (modelStudio.projectId !== currentProjectId || projectLoadStatus !== 'ready')) {
+      useAppStore.getState().setModelStudio(null);
+    }
+  }, [currentProjectId, modelStudio, projectLoadStatus]);
   const switchingProjectName = useAppStore((state) => state.switchingProjectName);
   const isCreatingProject = useAppStore((state) => state.isCreatingProject);
   const isReturningToStartPage = useAppStore((state) => state.isReturningToStartPage);
@@ -637,7 +646,6 @@ export default function App() {
   const appearancePreview = useAppStore((s) => s.appearancePreview);
   const windowGlassFrame = useAppStore((s) => s.config.windowGlassFrame);
   const performanceMode = useAppStore((s) => s.config.performanceMode === true);
-  const mascotVisible = useAppStore((s) => s.config.mascotVisible);
   // 任意节点处于生成中 → 吉祥物切换为 LOADING 形态
   const mascotLoading = useAppStore(selectMascotLoading);
   const mascotStatus = useMascotStatus();
@@ -792,9 +800,18 @@ export default function App() {
       initial = false;
     };
     const observer = new ResizeObserver(syncFrame);
+    let uiScaleFrame = 0;
+    let unsubscribeUiScale: (() => void) | undefined;
     const start = () => {
       document.addEventListener('visibilitychange', syncFrame);
       window.addEventListener('pagehide', detach);
+      unsubscribeUiScale = subscribeUiScale(() => {
+        if (uiScaleFrame) cancelAnimationFrame(uiScaleFrame);
+        uiScaleFrame = requestAnimationFrame(() => {
+          uiScaleFrame = 0;
+          syncFrame();
+        });
+      });
       syncFrame();
       observer.observe(shell, { box: 'device-pixel-content-box' });
     };
@@ -808,6 +825,8 @@ export default function App() {
     }
     return () => {
       revision++;
+      if (uiScaleFrame) cancelAnimationFrame(uiScaleFrame);
+      unsubscribeUiScale?.();
       observer.disconnect();
       document.removeEventListener('visibilitychange', syncFrame);
       window.removeEventListener('pagehide', detach);
@@ -836,11 +855,8 @@ export default function App() {
       }${
         isTauri && effectiveFloating ? 'ml-[30px] w-[calc(100vw-30px)]' : 'w-screen'
       }`}
-      style={{
-        transition:
-          'margin-left 0.42s var(--ease-out-expo), width 0.42s var(--ease-out-expo)',
-      }}
     >
+      {/* 外壳不对 margin/width 做过渡：最大化、还原或切换页面时逐帧重排整棵画布会掉帧。 */}
       {isTauri && !isMaximized && document.documentElement.dataset.os === 'windows' && <MainWindowResizeHandles />}
       {/* Content area — clip-path clips ALL descendants including fixed-position backdrops */}
       <div className={`app-box app-shell__content absolute ${managedCanvasBackground ? 'bg-transparent' : 'bg-canvas-bg/[0.988]'} shadow-2xl overflow-hidden`}>
@@ -900,6 +916,13 @@ export default function App() {
             {mountAssets && <AssetsPanel />}
           </Suspense>
         </LazyLoadBoundary>
+        {modelStudio && modelStudio.projectId === currentProjectId && projectLoadStatus === 'ready' && (
+          <LazyLoadBoundary label="三维模型">
+            <Suspense fallback={<LazyLoadFallback label="三维模型" />}>
+              <ModelStudio key={modelStudio.nodeId ?? modelStudio.projectId} request={modelStudio} />
+            </Suspense>
+          </LazyLoadBoundary>
+        )}
         <LazyLoadBoundary label="角色库">
           <Suspense fallback={<LazyLoadFallback label="角色库" />}>
             {mountCharacters && <CharacterLibraryPanel />}
@@ -943,15 +966,12 @@ export default function App() {
       {/* 吉祥物 — 可拖动浮层，默认隐藏，Ctrl+Shift+M 切换 */}
       {mascotVisible && (
         <LazyLoadBoundary label="吉祥物">
-          <div
-            ref={mascotDragConstraintsRef}
-            className="pointer-events-none fixed inset-2 z-50"
-          >
+          <div className="pointer-events-none fixed inset-2 z-50">
             <motion.div
               className="pointer-events-auto absolute left-0 top-0 h-[100px] w-[100px] touch-none"
               style={{ x: mascotX, y: mascotY }}
               drag={!mascotShrink}
-              dragConstraints={mascotDragConstraintsRef}
+              dragConstraints={mascotDragConstraints}
               dragElastic={0}
               dragMomentum={false}
               onPointerDownCapture={handleMascotPointerDownCapture}

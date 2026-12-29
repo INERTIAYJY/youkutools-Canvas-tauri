@@ -56,6 +56,10 @@ const HELP_CATEGORIES = [
         description: '在画布空白处右键可创建生成节点或源节点，也可粘贴、撤销、重做和打开项目文件夹；存在选中内容时还可复制节点文件或删除所选内容。',
         shortcut: '右键画布空白处',
       },
+      {
+        title: '在画布上浏览网页',
+        description: '在空白处右键添加「网页预览」。选择根目录有 index.html 的离线目录，核对清单后保存到项目，或输入公开 HTTPS 网址。只对可信内容点「启动预览」。点「退出交互」可继续拖动画布。网站禁止嵌入时可在浏览器打开。',
+      },
     ],
   },
   {
@@ -166,7 +170,7 @@ const HELP_CATEGORIES = [
     id: 'director',
     label: '3D 导演台',
     icon: 'mdi:video-3d',
-    summary: '用白模规划空间、走位与运镜，再交给视频模型',
+    summary: '导演台可预演空间与运镜，也可直接制作有声电影动画',
     items: [
       {
         title: '什么时候需要白模',
@@ -175,6 +179,22 @@ const HELP_CATEGORIES = [
       {
         title: '选择合适的导演运行时',
         description: '按 7 创建导演节点，在节点中选择运行时并双击打开。轻量导演台用于手动摆放；AI 镜头预演用文字安排整体位置、旋转和连续单镜头，内置人形四肢固定，改名称不能得到跪姿或抬臂，不支持骨骼、手指、物理模拟或自动避障。精细关节动画和多镜头切换需在 Blender 实际制作，编辑后先“保存返回”再导出。',
+      },
+      {
+        title: '用提示词生成电影镜头',
+        description: '按 7 创建导演节点，选择「AI 电影动画」和文本模型，写清主体、环境、运镜与时长。例如「12 秒，贴海穿出峡湾，跟随飞行器飞向雾中的巨环」。支持 5–15 秒的连续镜头。双击节点也可打开本地示例，无需调用模型。',
+      },
+      {
+        title: '跨镜头复用三维模型',
+        description: '在「AI 电影动画」中选中对象，打开「三维资产」。可导入静态 GLB 并附加 Sculta 源文件，也可点「造型入库」。选择版本和部件，点「试用替换」对比后采用。其他镜头保留原版本，点「同步到镜头」并勾选确认才会更新。模型随项目导出。',
+      },
+      {
+        title: '只改选中部件并导出影片',
+        description: '暂停后点一下选整个对象，再点一下选部件，在选区下方描述变化。对比原版和候选，点「采用」保留改动。运镜、运动轨迹和其他对象保持不变。保存工程后点「导出影片」，桌面版会添加 1080p、24 fps 的有声 MP4 视频节点。预览静音不影响成片。',
+      },
+      {
+        title: '用 Cycles 试渲和导出',
+        description: '桌面版用 Three.js 实时预览。在顶栏将 Three.js 切换为「Cycles 精渲」，拖到想看的位置，点「试渲当前帧」。需要本机 Blender，光照和环境与实时预览会有差异。点「返回实时预览」继续编辑，或保存工程后点「导出影片」生成有声成片。',
       },
       {
         title: '先定场景，再搭可用空间',
@@ -435,11 +455,11 @@ const HELP_DEMOS = {
     ],
   },
   director: {
-    caption: '先规划空间与路线，预览关键时刻，再导出白模参考供视频生成。',
+    caption: '规划好空间与路线，预览关键时刻，再导出白模参考或有声影片。',
     steps: [
       { icon: 'lucide:route', label: '规划路线', tone: 'border-indigo-400/25 bg-indigo-500/10 text-indigo-400' },
       { icon: 'lucide:play', label: '预览修改', tone: 'border-blue-400/25 bg-blue-500/10 text-blue-400' },
-      { icon: 'lucide:video', label: '导出参考', tone: 'border-emerald-400/25 bg-emerald-500/10 text-emerald-400' },
+      { icon: 'lucide:video', label: '导出画面', tone: 'border-emerald-400/25 bg-emerald-500/10 text-emerald-400' },
     ],
   },
   commands: {

@@ -25,7 +25,7 @@ import { setConversationCreationProfileCAS } from '../services/indexedDbService'
 import { captureCreationProfile } from '../services/creationProfiles/creationProfileService';
 import { normalizeTeamProfile } from '../services/chat/teams/teamProfileService';
 import { normalizeCreationProfileSelection } from '../services/creationProfiles/creationProfileManifest';
-import { createConversationBranch } from '../services/chat/conversationBranchService';
+import { createConversationBranch, sanitizeConversationBranchText } from '../services/chat/conversationBranchService';
 import { normalizeConversationWorkbenchTarget } from '../services/chat/workbenchConversationScope';
 import { readEpisodeWorkspaceScope } from '../services/episodeWorkspaceScope';
 import { configValuesEqual } from '../services/configPatch';
@@ -43,8 +43,6 @@ const INITIAL_REVISION = 0;
 /** 流式消息持续输出时的持久化节流间隔。 */
 const STREAMING_MESSAGE_PERSIST_INTERVAL_MS = 500;
 const ACTIVE_CONVERSATION_STORAGE_PREFIX = 'ai-canvas.chat.active-conversation';
-const scheduledMessagePersistTimers = new Map<string, ReturnType<typeof setTimeout>>();
-
 function getActiveConversationStorageKey(projectId: string): string {
   return `${ACTIVE_CONVERSATION_STORAGE_PREFIX}:${projectId}`;
 }
@@ -169,10 +167,13 @@ export interface ChatSlice {
 
   // ── Message Actions ──
   setMessages: (messages: ChatMessage[], historyConversationId?: string) => void;
-  addMessage: (message: ChatMessage) => void;
-  updateMessage: (id: string, partial: Partial<ChatMessage>) => void;
+  /** 媒体交付服务需要等待持久化回执时，由它负责写入，避免后台重复写入。 */
+  addMessage: (message: ChatMessage, options?: { persistence: 'manual' }) => void;
+  updateMessage: (id: string, partial: Partial<ChatMessage>, options?: { persistence: 'manual' }) => void;
   /** 更新流式展示状态，并按固定间隔持久化最新快照。 */
   updateMessageTransient: (id: string, partial: Partial<ChatMessage>) => void;
+  /** 导航前只等待原项目的对话写入，无在途写入时保持同步。 */
+  waitForPendingChatWrites: (projectId: string | null) => Promise<boolean> | undefined;
   clearMessages: () => void;
   /** 设置活动 AbortController */
   setActiveRequestAbort: (ctrl: AbortController | null) => void;
@@ -199,19 +200,35 @@ export interface ChatSlice {
 }
 
 // ============================================
-// 持久化 helper（fire-and-forget，不阻塞状态更新）
+// 对话更新不阻塞界面，离开项目时才等待本作品已提交的写入。
 // ============================================
 
-function persistConv(c: ChatConversation) {
-  chatHistoryService.saveConversation(c).catch((e) =>
-    console.warn('[chat.persist] 会话保存失败:', e),
-  );
+function messagePreview(content: string): string {
+  const safe = sanitizeConversationBranchText(content.replace(/\bBearer\s+\S+/gi, '[已脱敏凭据]'));
+  return safe.length > 60 ? safe.slice(0, 60) + '…' : safe;
 }
 
-function persistMsg(m: ChatMessage, projectId: string) {
-  chatHistoryService.persistMessage(m, projectId, m.conversationId).catch((e) =>
-    console.warn('[chat.persist] 消息保存失败:', e),
-  );
+function completedPreview(message: ChatMessage): string | undefined {
+  switch (message.status) {
+    case 'done':
+    case 'partial':
+    case 'interrupted':
+    case 'error':
+    case 'canceled':
+      return messagePreview(message.content);
+    default:
+      return undefined;
+  }
+}
+
+function latestPreviewUpdate(state: AppState, message: ChatMessage): ChatConversation | undefined {
+  const conversation = state.conversations.find((item) => item.id === message.conversationId);
+  if (!conversation || conversation.deletedAt || conversation.lastMessageAt !== message.timestamp) return;
+  // 用户消息和助手占位可能同毫秒创建，最后一条以列表中的消息 ID 为准。
+  if (state.messages.findLast((item) => item.conversationId === message.conversationId)?.id !== message.id) return;
+  const preview = completedPreview(message);
+  if (preview === undefined || preview === conversation.lastMessagePreview) return;
+  return { ...conversation, lastMessagePreview: preview };
 }
 
 function retainBackgroundTaskMessages(state: AppState, targetConversationId?: string): ChatMessage[] {
@@ -250,34 +267,90 @@ function mergeMessage(
   return { messages: updated, changed };
 }
 
-function cancelScheduledMessagePersist(id: string): void {
-  const timer = scheduledMessagePersistTimers.get(id);
-  if (!timer) return;
-  clearTimeout(timer);
-  scheduledMessagePersistTimers.delete(id);
-}
-
-function persistMessageFromState(state: AppState, id: string): void {
-  const message = state.messages.find((item) => item.id === id);
-  if (!message) return;
-  const projectId = resolveMessageProjectId(state, message.conversationId);
-  if (projectId) persistMsg(message, projectId);
-}
-
-function scheduleMessagePersist(id: string, getState: () => AppState): void {
-  if (scheduledMessagePersistTimers.has(id)) return;
-  const timer = setTimeout(() => {
-    scheduledMessagePersistTimers.delete(id);
-    persistMessageFromState(getState(), id);
-  }, STREAMING_MESSAGE_PERSIST_INTERVAL_MS);
-  scheduledMessagePersistTimers.set(id, timer);
-}
-
 // ============================================
 // Slice implementation
 // ============================================
 
 export const createChatSlice: StateCreator<AppState, [], [], ChatSlice> = (set, get, api) => {
+  const scheduledMessagePersistTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  type ChatWriteBatch = { pending: Set<Promise<void>>; failed: boolean };
+  const chatWrites = new Map<string, ChatWriteBatch>();
+
+  function trackChatWrite(projectId: string, operation: Promise<unknown>, warning: string): void {
+    const batch = chatWrites.get(projectId) ?? { pending: new Set<Promise<void>>(), failed: false };
+    chatWrites.set(projectId, batch);
+    const write = operation.then(() => undefined, (error) => {
+      batch.failed = true;
+      console.warn(warning, error);
+    });
+    batch.pending.add(write);
+    void write.then(() => {
+      batch.pending.delete(write);
+      if (!batch.pending.size) chatWrites.delete(projectId);
+    });
+  }
+
+  function persistConv(c: ChatConversation) {
+    trackChatWrite(c.projectId, chatHistoryService.saveConversation(c), '[chat.persist] 会话保存失败:');
+  }
+
+  function persistMsg(m: ChatMessage, projectId: string) {
+    trackChatWrite(projectId, chatHistoryService.persistMessage(m, projectId, m.conversationId), '[chat.persist] 消息保存失败:');
+  }
+
+  function cancelScheduledMessagePersist(id: string): void {
+    const timer = scheduledMessagePersistTimers.get(id);
+    if (!timer) return;
+    clearTimeout(timer);
+    scheduledMessagePersistTimers.delete(id);
+  }
+
+  function persistMessageFromState(state: AppState, id: string): void {
+    const message = state.messages.find((item) => item.id === id);
+    if (!message) return;
+    const projectId = resolveMessageProjectId(state, message.conversationId);
+    if (projectId) persistMsg(message, projectId);
+  }
+
+  function scheduleMessagePersist(id: string): void {
+    if (scheduledMessagePersistTimers.has(id)) return;
+    const timer = setTimeout(() => {
+      scheduledMessagePersistTimers.delete(id);
+      persistMessageFromState(get(), id);
+    }, STREAMING_MESSAGE_PERSIST_INTERVAL_MS);
+    scheduledMessagePersistTimers.set(id, timer);
+  }
+
+  /** 只冲刷一次当前节流快照，等待期间的终态写入也要完成，不等待后台模型结束。 */
+  function waitForPendingChatWrites(projectId: string | null): Promise<boolean> | undefined {
+    if (!projectId || (!chatWrites.size && !scheduledMessagePersistTimers.size)) return;
+    const state = get();
+    if (state.currentProjectId !== projectId) return;
+    const { projectIds } = resolveConversationProjectScope(state.projects, projectId);
+    projectIds.add(projectId);
+    if (scheduledMessagePersistTimers.size) {
+      for (const message of state.messages) {
+        if (!scheduledMessagePersistTimers.has(message.id)) continue;
+        const owner = resolveMessageProjectId(state, message.conversationId);
+        if (!owner || !projectIds.has(owner)) continue;
+        cancelScheduledMessagePersist(message.id);
+        persistMsg(message, owner);
+      }
+    }
+    const batches = () => [...projectIds].map((id) => chatWrites.get(id)).filter((batch) => batch !== undefined);
+    const drain = async (pending: ChatWriteBatch[]): Promise<boolean> => {
+      while (pending.length) {
+        await Promise.all(pending.flatMap((batch) => [...batch.pending]));
+        if (pending.some((batch) => batch.failed)) return false;
+        pending = batches();
+      }
+      return true;
+    };
+    const pending = batches();
+    if (pending.length) return drain(pending);
+  }
+
   let conversationLoadSequence = 0;
   let messageLoadSequence = 0;
   const nativeWorkChatRepairs = new Map<string, Promise<void>>();
@@ -538,10 +611,7 @@ export const createChatSlice: StateCreator<AppState, [], [], ChatSlice> = (set, 
     set((s) => {
       const conv = s.conversations.find((c) => c.id === id);
       if (conv) {
-        // 异步软删除（持久化到 IndexedDB）
-        chatHistoryService.softDeleteConversation(conv).catch((e) =>
-          console.warn('[chat] 软删除会话失败:', e),
-        );
+        trackChatWrite(conv.projectId, chatHistoryService.softDeleteConversation(conv), '[chat] 软删除会话失败:');
       }
       return {
         conversations: s.conversations.filter((c) => c.id !== id),
@@ -682,7 +752,21 @@ export const createChatSlice: StateCreator<AppState, [], [], ChatSlice> = (set, 
       if (request !== messageLoadSequence || current.currentProjectId !== projectId
         || current.activeConversationId !== conversationId || !conversation
         || !isConversationInCurrentChatScope(current, conversation)) return;
+      // 旧版本只在修改模式等设置时保存统计。首次读取以全量计数为准，避开并发新消息。
+      const last = messages.at(-1);
+      let restored: ChatConversation | undefined;
+      if (last?.conversationId === conversationId && !conversation.deletedAt && total >= conversation.messageCount
+        && last.timestamp >= (conversation.lastMessageAt ?? 0)
+        && !current.messages.some((item) => item.conversationId === conversationId)) {
+        const preview = completedPreview(last);
+        if (total > conversation.messageCount || (!conversation.lastMessagePreview && preview)) {
+          restored = { ...conversation, messageCount: total, lastMessageAt: last.timestamp,
+            lastMessagePreview: preview ?? conversation.lastMessagePreview, updatedAt: Math.max(conversation.updatedAt, last.timestamp) };
+        }
+      }
+      if (restored) persistConv(restored);
       set((state) => ({
+        ...(restored ? { conversations: state.conversations.map((item) => item === conversation ? restored : item) } : {}),
         chatHistoryPage: oldest && total > messages.length
           ? { conversationId, oldest, remaining: total - messages.length, messages: [], loading: false } : null,
         messages: [
@@ -760,13 +844,15 @@ export const createChatSlice: StateCreator<AppState, [], [], ChatSlice> = (set, 
   // Message Actions
   // ==========================================
 
+  waitForPendingChatWrites,
+
   setMessages: (messages, historyConversationId) => {
     if (!historyConversationId) { set({ messages }); return; }
     set((state) => state.activeConversationId === historyConversationId && state.chatHistoryPage?.conversationId === historyConversationId
       ? { chatHistoryPage: { ...state.chatHistoryPage, messages } } : state);
   },
 
-  addMessage: (message) => {
+  addMessage: (message, options) => {
     set((s) => {
       const convId = message.conversationId;
       const conversations = convId
@@ -776,8 +862,7 @@ export const createChatSlice: StateCreator<AppState, [], [], ChatSlice> = (set, 
                   ...c,
                   messageCount: c.messageCount + 1,
                   lastMessageAt: message.timestamp,
-                  lastMessagePreview:
-                    message.content.slice(0, 60) + (message.content.length > 60 ? '…' : ''),
+                  lastMessagePreview: messagePreview(message.content),
                   updatedAt: Date.now(),
                 }
               : c,
@@ -788,13 +873,18 @@ export const createChatSlice: StateCreator<AppState, [], [], ChatSlice> = (set, 
         conversations,
       };
     });
-    const projectId = resolveMessageProjectId(get(), message.conversationId);
+    if (options?.persistence === 'manual') return;
+    const state = get();
+    const conversation = state.conversations.find((item) => item.id === message.conversationId);
+    if (conversation && !conversation.deletedAt) persistConv(conversation);
+    const projectId = conversation?.projectId ?? resolveMessageProjectId(state, message.conversationId);
     if (projectId) persistMsg(message, projectId);
   },
 
-  updateMessage: (id, partial) => {
+  updateMessage: (id, partial, options) => {
     cancelScheduledMessagePersist(id);
     let changed: ChatMessage | undefined;
+    let summary: ChatConversation | undefined;
     set((s) => {
       const result = mergeMessage(s.messages, id, partial);
       if (!result && s.chatHistoryPage) {
@@ -806,9 +896,17 @@ export const createChatSlice: StateCreator<AppState, [], [], ChatSlice> = (set, 
       }
       if (!result) return s;
       changed = result.changed;
+      if (options?.persistence !== 'manual' && (partial.status !== undefined || partial.content !== undefined)) {
+        const updated = latestPreviewUpdate(s, changed);
+        if (updated) {
+          summary = updated;
+          return { messages: result.messages, conversations: s.conversations.map((item) => item.id === updated.id ? updated : item) };
+        }
+      }
       return { messages: result.messages };
     });
-    if (changed) {
+    if (summary) persistConv(summary);
+    if (changed && options?.persistence !== 'manual') {
       const projectId = resolveMessageProjectId(get(), changed.conversationId);
       if (projectId) persistMsg(changed, projectId);
     }
@@ -822,7 +920,7 @@ export const createChatSlice: StateCreator<AppState, [], [], ChatSlice> = (set, 
       changed = true;
       return { messages: result.messages };
     });
-    if (changed) scheduleMessagePersist(id, get);
+    if (changed) scheduleMessagePersist(id);
   },
 
   clearMessages: () => {
@@ -834,19 +932,22 @@ export const createChatSlice: StateCreator<AppState, [], [], ChatSlice> = (set, 
     }
     set((s) => {
       if (convId) {
-        chatHistoryService.clearConversationMessages(convId).catch((e) =>
-          console.warn('[chat] 清空消息失败:', e),
-        );
+        const clearing = chatHistoryService.clearConversationMessages(convId);
+        const projectId = resolveMessageProjectId(s, convId);
+        if (projectId) trackChatWrite(projectId, clearing, '[chat] 清空消息失败:');
+        else void clearing.catch((e) => console.warn('[chat] 清空消息失败:', e));
       }
       const conversations = convId
         ? s.conversations.map((c) =>
             c.id === convId
-              ? { ...c, messageCount: 0, lastMessagePreview: undefined, updatedAt: Date.now() }
+              ? { ...c, messageCount: 0, lastMessageAt: undefined, lastMessagePreview: undefined, updatedAt: Date.now() }
               : c,
           )
         : s.conversations;
       return { messages: [], conversations, chatHistoryPage: null };
     });
+    const cleared = convId && get().conversations.find((item) => item.id === convId);
+    if (cleared && !cleared.deletedAt) persistConv(cleared);
   },
 
   setActiveRequestAbort: (ctrl) => set({ activeRequestAbort: ctrl }),

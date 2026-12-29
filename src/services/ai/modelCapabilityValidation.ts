@@ -361,9 +361,13 @@ export function assertModelCapabilityProtocol(model: ProviderModelSelection): vo
     requireMapping((capability.ratios?.length ?? 0) > 1, '比例', ['aspectRatio', 'size', 'width', 'height']);
     requireMapping((capability.outputFormats?.length ?? 0) > 1, '输出格式', ['imageOutputFormat']);
     requireMapping(capability.supportsBatch === true && (capability.maxBatchCount ?? 2) > 1, '数量', ['n', 'batchCount']);
-    requireMapping(capability.supportsImageReference === true, '参考图', ['imageUrls', 'googleImageParts']);
-    if (capability.supportsImageReference === false && modelProtocolUsesVariable(source, 'imageUrls', 'googleImageParts')) {
+    const references = ['imageUrls', 'googleImageParts', 'inlineReferences', 'referenceUrls'];
+    requireMapping(capability.supportsImageReference === true, '参考图', references);
+    if (capability.supportsImageReference === false && modelProtocolUsesVariable(source, ...references)) {
       throw new Error(`模型“${model.name}”声明不支持参考图，但协议仍映射参考图`);
+    }
+    if (capability.supportsDataUrlReference === false && modelProtocolUsesVariable(source, 'inlineReferences', 'googleImageParts')) {
+      throw new Error(`模型“${model.name}”声明不支持 Base64 参考图，但请求方式会发送 Base64`);
     }
   } else if (model.category === 'video') {
     const capability = model.videoCapability;

@@ -35,8 +35,9 @@ import { assertMagpieMediaSelection, getProviderPolicy, readPositiveTokenCount, 
 import { APIMART_OMNI_MODELS, APIMART_UPDATED_VIDEO_MODELS, isLegacyApimartOmni } from './apimartVideoModels';
 import { getChatApiHeaders, normalizeGeminiModelId, resolveChatApiProtocol } from './chatApiProtocol';
 import { XAI_BASE_URL, XAI_MODEL_MANIFEST } from './providers/xaiModelManifest';
+import { IMAGINEART_BASE_URL, IMAGINEART_MODEL_MANIFEST } from './providers/imagineartModelManifest';
 import { REPLICATE_BASE_URL, REPLICATE_MODEL_MANIFEST } from './providers/replicateModelManifest';
-import { GRSAI_ADDED_MODELS } from './grsaiModels';
+import { GRSAI_ADDED_MODELS, GRSAI_RETIRED_CANDIDATES } from './grsaiModels';
 import { DREAMINA_IMAGE_MODELS, DREAMINA_VIDEO_MODELS } from './dreaminaModels';
 import { MUSE_BASE_URL, MUSE_MODEL_MANIFEST } from './museModels';
 import { matchToapisCatalog, resolveToapisImageModelContract, TOAPIS_MODEL_MANIFEST } from './providers/toapisModelManifest';
@@ -45,9 +46,12 @@ import { RELAYON_BASE_URL, RELAYON_MODEL_MANIFEST, matchRelayonCatalog, resolveR
 import { AIGCSI_BASE_URL, AIGCSI_MODEL_MANIFEST, matchAigcsiCatalog, normalizeAigcsiCatalogItems } from './providers/aigcsiModelManifest';
 import { MINIMAX_BASE_URL, MINIMAX_MODEL_MANIFEST } from './providers/minimaxModelManifest';
 import { METASO_BASE_URL, METASO_EXTERNAL_URL, METASO_MODEL_MANIFEST } from './providers/metasoModelManifest';
+import { NEXT_ROUTER_BASE_URL, NEXT_ROUTER_MODEL_MANIFEST } from './providers/nextRouterModelManifest';
+import { resolveNextRouterImageContract } from './providers/nextRouterImage';
 import { createH3QuickAdaptTemplate } from './h3ModelCapabilities';
 import { SAND_CONNECTIONS, sandModelManifest, sandSite } from './providers/sandVideoContract';
 import { MAGI_VIDEO_GATEWAYS, magiGatewayManifest, magiGatewayProtocol, magiVideoGateway } from './providers/magiVideoGateways';
+import { MODEL3D_PROVIDERS } from './model3d/catalog';
 import { BEATAPI_ADDED_MODELS } from './providers/beatapiModelManifest';
 import { assertImageModelCapability, isModelProtocolPresetId } from './modelCapabilityValidation';
 import { parseModelExecutionProtocol, validateModelExecutionProtocol } from './modelProtocolValidation';
@@ -103,7 +107,7 @@ export interface ProviderDefinition {
   /** 内置厂商随应用发布的模型及声明式执行协议。 */
   models?: readonly ProviderModelSelection[];
   /** web-search connections provide Agent capabilities and do not expose models. */
-  kind?: 'model' | 'web-search' | 'workflow-api';
+  kind?: 'model' | 'web-search' | 'workflow-api' | 'model3d';
 }
 
 export interface ProviderCatalogResult {
@@ -336,6 +340,7 @@ const CCC_BANANA_TEMPLATES: Record<string, ImageCapabilityTemplateId> = {
   'nano-banana-pro': 'nano-banana-pro', 'Nano-Banana-pro': 'nano-banana-pro',
   'gemini-3.1-flash-image': 'nano-banana-2', 'nano-banana2': 'nano-banana-2',
   'Nano-Banana-2': 'nano-banana-2', 'Nano-Banana-2.1': 'nano-banana-2.1',
+  'Nano-Banana-3': 'nano-banana',
 };
 
 function cccGptImageOptions() {
@@ -348,6 +353,7 @@ function cccGptImageOptions() {
 
 const CCCAPI_MODEL_MANIFEST: readonly ProviderModelSelection[] = [
   ...[
+    'gpt-6', 'claude-sonnet-5-5',
     'DeepSeek-V4.1-Flash', 'GLM-5.3-Flash', 'Qwen3.8-Flash', 'mI MiMo-V2.5', 'Hy3',
     'claude-3-5-haiku', 'claude-3-5-sonnet', 'claude-3-7-sonnet',
     'claude-haiku-4-5', 'claude-haiku-4.5',
@@ -406,7 +412,7 @@ const CCCAPI_MODEL_MANIFEST: readonly ProviderModelSelection[] = [
   },
   {
     id: 'gpt-image-2.6', name: 'GPT Image 2.6', category: 'image', provider: 'cccapi',
-    description: '当前在 CCC生图白嫖渠道开放；实际分辨率由渠道决定，质量与背景能力待公布',
+    description: '在 CCC生图白嫖、CCC生图稳定和 GPT-Pro 分组开放，实际分辨率由渠道决定',
     imageReferenceRequestMode: 'edits-multipart',
   },
   ...[
@@ -624,6 +630,10 @@ export const WEB_SEARCH_PROVIDER_IDS: readonly WebSearchProviderId[] = [
 ];
 
 const BUILT_IN_PROVIDER_ENTRIES: Omit<ProviderDefinition, 'policy'>[] = [
+  ...MODEL3D_PROVIDERS.map((provider): Omit<ProviderDefinition, 'policy'> => ({
+    ...provider, kind: 'model3d', authType: 'api-key', catalogAdapter: 'local-manifest',
+    allowCustomBaseUrl: false, credentials: [API_KEY_FIELD],
+  })),
   {
     id: 'kling', name: 'Kling', description: 'Kling 官方 API，支持图片、长图与视频', badgeText: 'KL',
     authType: 'api-key', catalogAdapter: 'local-manifest', defaultBaseUrl: KLING_BASE_URL,
@@ -728,6 +738,13 @@ const BUILT_IN_PROVIDER_ENTRIES: Omit<ProviderDefinition, 'policy'>[] = [
     credentials: [API_KEY_FIELD], models: METASO_MODEL_MANIFEST,
   },
   {
+    id: 'next-router', name: 'Next Router', badgeText: 'NR', authType: 'api-key', catalogAdapter: 'local-manifest',
+    description: '通过 Next Router Credits API 站使用文本、图片、视频和音频模型。',
+    defaultBaseUrl: NEXT_ROUTER_BASE_URL, allowCustomBaseUrl: false, connectionTestPath: '/v1/models',
+    externalUrl: 'https://credits.next-router.org/guide/quickstart',
+    credentials: [API_KEY_FIELD], models: NEXT_ROUTER_MODEL_MANIFEST,
+  },
+  {
     id: 'tianhe', name: '天河-大连融合算力平台', badgeText: 'TH', authType: 'api-key', catalogAdapter: 'local-manifest',
     description: '提供 Qwen、GLM、DeepSeek 文本对话和 MiniMax H3 视频生成。',
     defaultBaseUrl: 'https://hcc-chat.shuzhisuanwang.com/v1/', allowCustomBaseUrl: false,
@@ -751,7 +768,7 @@ const BUILT_IN_PROVIDER_ENTRIES: Omit<ProviderDefinition, 'policy'>[] = [
   ...MAGI_VIDEO_GATEWAYS.map((gateway): Omit<ProviderDefinition, 'policy'> => ({
     id: gateway.id, name: gateway.name, badgeText: gateway.badgeText,
     authType: 'api-key', catalogAdapter: 'local-manifest',
-    description: gateway.id === 'beatapi' ? 'MAGI-2、HappyWan 视频与 Nano Banana 3 图片生成。'
+    description: gateway.id === 'beatapi' ? '图片与视频生成，支持多种模型和参考素材。'
       : '视频生成，按当前平台的接口与账户计费。',
     defaultBaseUrl: gateway.origin, allowCustomBaseUrl: false, externalUrl: gateway.docs,
     credentials: [{ ...API_KEY_FIELD, placeholder: gateway.keyHint }],
@@ -769,6 +786,21 @@ const BUILT_IN_PROVIDER_ENTRIES: Omit<ProviderDefinition, 'policy'>[] = [
       { ...API_KEY_FIELD, placeholder: 'xai-...' },
     ],
     models: XAI_MODEL_MANIFEST,
+  },
+  {
+    id: 'imagineart',
+    name: 'ImagineArt',
+    description: 'ImagineArt 官方图片与视频模型，使用自己的 API Key 按量计费',
+    badgeText: 'IA',
+    authType: 'api-key',
+    catalogAdapter: 'local-manifest',
+    defaultBaseUrl: IMAGINEART_BASE_URL,
+    allowCustomBaseUrl: false,
+    externalUrl: 'https://platform.imagine.art/docs',
+    credentials: [
+      { ...API_KEY_FIELD, placeholder: '填写 ImagineArt API Key' },
+    ],
+    models: IMAGINEART_MODEL_MANIFEST,
   },
   {
     id: 'google',
@@ -967,6 +999,7 @@ export function isProviderModelVisible(catalogId: string | undefined, modelId: s
     }
   }
   const definition = BUILT_IN_PROVIDER_DEFINITIONS.find((item) => item.id === catalogId);
+  if (definition?.policy.fixedModelCatalog && !definition.models?.some((model) => model.id === modelId)) return false;
   return !definition?.retired && !definition?.hiddenModelIds?.includes(modelId);
 }
 
@@ -1072,6 +1105,10 @@ export function resolveProviderImageModelForValidation(
     }
   }
   if (definition?.id === 'magpie') assertMagpieMediaSelection(model);
+  if (definition?.policy.fixedModelCatalog
+    && !definition.models?.some((item) => item.id === model.id && item.category === model.category)) {
+    throw new Error(`模型“${model.name}”的型号或分类与 ${definition.name} 内置目录不一致，请刷新模型列表`);
+  }
   const gateway = model.category === 'video' ? magiVideoGateway(definition?.id, model.id) : undefined;
   if (gateway && profile?.preset === 'custom' && profile.protocol) {
     const protocol = parseModelExecutionProtocol(profile.protocol);
@@ -1083,6 +1120,10 @@ export function resolveProviderImageModelForValidation(
   }
   if (model.category !== 'image') return model;
   if (model.imageCapability) assertImageModelCapability(model.imageCapability);
+  if (definition?.id === 'next-router') {
+    const contract = resolveNextRouterImageContract(model.id, profile, model.imageCapability);
+    return contract ? { ...model, executionProfile: contract.executionProfile, imageCapability: contract.imageCapability } : model;
+  }
   if (definition?.id === 'cccapi' && definition.models?.some((item) => item.id === model.id
     && item.category === 'image' && item.imageReferenceRequestMode === 'edits-multipart')) {
     return { ...model, executionProfile: undefined };
@@ -1666,14 +1707,16 @@ export async function fetchProviderModelCatalog(
   }
   if (definition.catalogAdapter === 'local-manifest') {
     // 这些厂商以随应用发布的目录为准，旧界面传来的候选不能盖过新型号。
-    const unverifiedCatalog = sandSite(definition.id) || magiVideoGateway(definition.id)
+    const unverifiedCatalog = definition.policy.fixedModelCatalog || sandSite(definition.id) || magiVideoGateway(definition.id)
       || ['minimax', 'metaso', 'tianhe', 'kling', 'replicate'].includes(definition.id);
     if (unverifiedCatalog || definition.id === 'dreamina' || definition.id === 'muse') {
-      return { models: normalizeModels([...(definition.models ?? [])], providerId), source: 'local-manifest',
+      const models = [...(definition.models ?? [])];
+      return { models: normalizeModels(definition.policy.fixedModelCatalog ? structuredClone(models) : models, providerId), source: 'local-manifest',
         ...(unverifiedCatalog ? { warning: '当前展示内置候选模型，未验证 API Key 或模型权限。' } : {}) };
     }
     return { models: definition.id === 'grsai'
-      ? mergeRemoteCatalogMetadata(normalizedFallback, [...GRSAI_ADDED_MODELS])
+      ? mergeRemoteCatalogMetadata(normalizedFallback.filter(({ id }) => !GRSAI_RETIRED_CANDIDATES.has(id.replace(/^grsai\//, ''))),
+        [...GRSAI_ADDED_MODELS])
       : normalizedFallback, source: 'local-manifest' };
   }
 

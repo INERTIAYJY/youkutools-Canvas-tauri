@@ -4,9 +4,10 @@
  * 本文件只描述可持久化的任务状态，不包含 AbortController、窗口句柄等运行时对象。
  */
 
-import type { AgentTeamRun } from './agentTeam';
+import type { AgentTeamRun, AntigravityChatSelection, CodexChatSelection } from './agentTeam';
 import type { AgentResultReference } from './agentResult';
 import type { CreationProfileSnapshot } from './creationProfile';
+import type { AudioGenerationPurpose } from './media';
 
 export type AgentMode = 'collaborative' | 'autonomous' | 'plan';
 
@@ -281,6 +282,7 @@ export type AgentApprovalInputRequest =
   | {
     kind: 'media_model';
     mediaKind: 'image' | 'video' | 'audio';
+    audioPurpose?: AudioGenerationPurpose;
     selectedModelRef?: string;
   }
   | {
@@ -442,8 +444,10 @@ export interface AgentTask {
   projectScope?: import('./project').ProjectExpectedContext;
   conversationId: string;
   userMessageId: string;
-  /** 团队任务不得在缺少/损坏团队快照时回退为普通单模型执行。 */
-  executionKind?: 'team';
+  /** 专用任务缺少执行快照时不能回退为普通单模型执行。 */
+  executionKind?: 'team' | 'codex' | 'antigravity';
+  codexChat?: CodexChatSelection;
+  antigravityChat?: AntigravityChatSelection;
   teamRun?: AgentTeamRun;
   /** 同一次团队提交的非敏感摘要，用于断线后的查重；不是调用模型的重试许可。 */
   teamRequestDigest?: string;

@@ -22,17 +22,17 @@ import {
 } from '../modelProtocolTestRun';
 import type { useT } from '../../../i18n';
 import { buildGoogleImageParts, resolveImageTemplateDimensions } from '../../../services/ai/imageModelTemplates';
-import { resolveConfiguredImageOutput } from '../../../services/ai/imageOutputParameters';
+import { resolveConfiguredImageOutput, resolveImageOutputCapability } from '../../../services/ai/imageOutputParameters';
 import { prepareProtocolMediaFileRequest } from '../../../services/ai/modelProtocolMediaFiles';
 import { PREPARED_MULTIPART_FILES } from '../../../services/ai/modelProtocolTemplate';
 import {
   buildChatApiRequest,
-  getMagpieChatBudgetOptions,
+  getChatBudgetOptions,
   isNativeTextProtocolPreset,
   parseChatApiResponse,
   resolveNativeTextChatProtocol,
 } from '../../../services/ai/chatApiProtocol';
-import { resolveTextModelContextSpec } from '../../../services/ai/textModelCapabilities';
+import { hasVisionInputCapability, resolveTextModelContextSpec } from '../../../services/ai/textModelCapabilities';
 import { resolveMagpieContextWindow } from '../../../services/ai/providerPolicies';
 import { resolveKlingModelContract } from '../../../services/ai/providerCatalogService';
 import { resolveEffectivePromptLimits } from '../../../services/ai/imagePromptLimits';
@@ -40,7 +40,12 @@ import { resolveConfiguredVideoCapability } from '../../../services/ai/videoMode
 import { assertKlingImageResponse } from '../../../services/ai/providers/klingImageResponse';
 import { corsSafeFetch } from '../../../services/ai/httpTransport';
 import { parseResponseError } from '../../../services/ai/httpUtils';
-import { assertModelProtocolResult, assertModelProtocolResultMapping, resolveConfiguredImageBackground } from '../../../services/ai/modelCapabilityValidation';
+import {
+  assertModelCapabilityProtocol,
+  assertModelProtocolResult,
+  assertModelProtocolResultMapping,
+  resolveConfiguredImageBackground,
+} from '../../../services/ai/modelCapabilityValidation';
 import {
   discardProtocolTestSession,
   getProtocolTestSession,
@@ -74,12 +79,19 @@ interface ProtocolResponsePreviewState {
   error?: string;
 }
 
-export function createPreviewVariables(model: ProviderModelSelection): ModelProtocolVariables {
+function trialMessagesIncludeImage(messages: ProtocolJsonValue | undefined): boolean {
+  return Array.isArray(messages) && messages.some((message) => isJsonObject(message)
+    && Array.isArray(message.content) && message.content.some((part) => isJsonObject(part) && part.type === 'image_url'));
+}
+
+export function createPreviewVariables(model: ProviderModelSelection, mode: 'preview' | 'trial' = 'preview'): ModelProtocolVariables {
   const common = {
     model: model.id,
     prompt: 'A cinematic product shot',
   };
   if (model.category === 'text') {
+    // 试跑只预填一个输入源，避免示例 messages 盖过用户改写的 prompt。
+    if (mode === 'trial') return { model: model.id, prompt: '介绍这个模型', stream: false };
     return {
       ...common,
       messages: [{ role: 'user', content: '介绍这个模型' }],
@@ -88,32 +100,35 @@ export function createPreviewVariables(model: ProviderModelSelection): ModelProt
   }
   if (model.category === 'image') {
     const imageSize = model.imageCapability?.defaultResolution ?? model.imageCapability?.resolutions?.[0] ?? '1K';
-    const aspectRatio = model.imageCapability?.defaultRatio ?? model.imageCapability?.ratios?.[0] ?? '1:1';
     const imageUrls: string[] = [];
     // 未完成的编辑草稿不能让整个设置窗口加载失败；真实发送仍严格校验尺寸。
     let dimensions = { width: 1024, height: 1024 };
     let imageBackground: string | undefined;
     let imageOutput: ReturnType<typeof resolveConfiguredImageOutput> = {};
-    try { dimensions = resolveImageTemplateDimensions(model.imageCapability, imageSize, aspectRatio); } catch { /* 保留预览占位 */ }
     try { imageBackground = resolveConfiguredImageBackground(model.imageCapability); } catch { /* 无效能力留待保存时报告 */ }
     try { imageOutput = resolveConfiguredImageOutput(model.imageCapability, {}); } catch { /* 编辑草稿留待保存时校验 */ }
+    const capability = resolveImageOutputCapability(model.imageCapability, imageOutput.imageOutputFormat);
+    const aspectRatio = capability?.defaultRatio ?? capability?.ratios?.[0] ?? '1:1';
+    try { dimensions = resolveImageTemplateDimensions(capability, imageSize, aspectRatio); } catch { /* 保留预览占位 */ }
     const count = model.imageCapability?.minBatchCount ?? 1;
     return {
       ...common,
       imageSize,
       imageQuality: model.imageCapability?.qualities?.length ? model.imageCapability.defaultQuality : undefined,
       imageBackground,
-      ...imageOutput,
+      ...(mode === 'trial' ? { imageOutputFormat: imageOutput.imageOutputFormat } : imageOutput),
       aspectRatio,
-      size: `${dimensions.width}x${dimensions.height}`,
-      ...dimensions,
-      n: count,
-      batchCount: count,
+      // 有图片能力的试跑在提交时补齐派生值，避免预填的另一项覆盖手填的张数。
+      ...(mode === 'trial' && model.imageCapability ? {} : {
+        size: `${dimensions.width}x${dimensions.height}`, ...dimensions, n: count, batchCount: count,
+      }),
       imageUrls: imageUrls.length ? imageUrls : undefined,
-      googleImageParts: buildGoogleImageParts(common.prompt, imageUrls),
+      ...(mode === 'preview' ? { googleImageParts: buildGoogleImageParts(common.prompt, imageUrls) } : {}),
     };
   }
   if (model.category === 'video') {
+    // 试跑由视频请求解析器补默认值，避免预填时长和帧率覆盖用户选用的别名或总帧数。
+    if (mode === 'trial') return { ...common, n: 1, batchCount: 1 };
     const gateway = magiVideoGateway(model.provider, model.id);
     return {
       ...common,
@@ -167,14 +182,16 @@ function createResponseSample(): ProtocolJsonValue {
 }
 
 export function useProtocolTrial({
-  model, catalogId, initialPreviewVariables, workflowMode, testSessionScope, apiKey, baseUrl, preset,
+  model, catalogId, initialPreviewVariables, workflowMode, readOnlyProtocol, testSessionScope, mergeSystemMessages, apiKey, baseUrl, preset,
   protocol, protocolJson, error, invalidFormFieldsRef, pluginReference, pluginUnavailable, t,
 }: {
   model: ProviderModelSelection;
   catalogId?: string;
   initialPreviewVariables?: ModelProtocolVariables;
   workflowMode: boolean;
+  readOnlyProtocol: boolean;
   testSessionScope?: string;
+  mergeSystemMessages?: boolean;
   apiKey: string;
   baseUrl: string;
   preset: ProtocolChoice;
@@ -190,7 +207,7 @@ export function useProtocolTrial({
     () => serializeJson(initialPreviewVariables ?? createPreviewVariables(model)),
   );
   const [testVariablesJson, setTestVariablesJson] = useState(
-    () => serializeJson(initialPreviewVariables ?? createPreviewVariables(model)),
+    () => serializeJson(initialPreviewVariables ?? createPreviewVariables(model, 'trial')),
   );
   const [testScenario, setTestScenario] = useState<VideoTestScenario>(() => defaultVideoTestScenario(model));
   const klingVideoContract = useMemo(() => {
@@ -221,7 +238,8 @@ export function useProtocolTrial({
       : sand ? { id: '9223372036854775807', model: 'magi-2', status: 'succeeded', content: { video_url: 'https://cdn.example/result.mp4' } }
         : createResponseSample()),
   );
-  const testRunContext = useMemo(() => ({ identity: sessionIdentity, authenticated: !!apiKey.trim() }), [sessionIdentity, apiKey]);
+  const mergeSystem = mergeSystemMessages === true && !workflowMode && model.category === 'text';
+  const testRunContext = useMemo(() => ({ identity: sessionIdentity, authenticated: !!apiKey.trim(), mergeSystem }), [sessionIdentity, apiKey, mergeSystem]);
   const [testRunState, setTestRunState] = useState<{ context: object; value: ProtocolTestRunState }>(
     () => ({ context: testRunContext, value: { status: 'idle' } }),
   );
@@ -244,6 +262,7 @@ export function useProtocolTrial({
           baseUrl: baseUrl.trim() || 'https://preview.invalid',
           protocol: currentProtocol,
           variables: parsed,
+          ...(mergeSystem ? { mergeSystemMessages: true } : {}),
         }),
       };
     } catch (previewError) {
@@ -251,7 +270,7 @@ export function useProtocolTrial({
         error: previewError instanceof Error ? previewError.message : '请求预览失败',
       };
     }
-  }, [preset, previewVariablesJson, protocol, protocolJson, baseUrl, error]);
+  }, [preset, previewVariablesJson, protocol, protocolJson, baseUrl, error, mergeSystem]);
   const supportsStructuredResponse = protocol.mode === 'async'
     || protocol.response.type === 'json';
   const responsePreviewState = useMemo<ProtocolResponsePreviewState>(() => {
@@ -312,7 +331,15 @@ export function useProtocolTrial({
       if (!isJsonObject(parsed)) throw new Error('试跑变量必须是 JSON 对象');
       delete parsed[PREPARED_MULTIPART_FILES];
       assertRealProtocolTestVariables(parsed);
+      if (!workflowMode && model.category === 'text' && model.inputModalities !== undefined
+        && !hasVisionInputCapability({ modelId: model.id, inputModalities: model.inputModalities })
+        && trialMessagesIncludeImage(parsed.messages)) {
+        throw new Error(t('当前模型未启用图片输入，请移除图片或选择支持图片输入的文本模型'));
+      }
       variables = workflowMode ? parsed : { ...parsed, model: model.id };
+      if (!workflowMode && model.category === 'text' && variables.messages === undefined && typeof variables.prompt === 'string') {
+        variables.messages = [{ role: 'user', content: variables.prompt }];
+      }
     } catch (parseError) {
       setTestRun({
         status: 'error',
@@ -332,18 +359,22 @@ export function useProtocolTrial({
         : undefined);
       let result: { urls?: string[]; text?: string; taskId?: string };
       if (nativeChatProtocol) {
-        const outputLimit = model.catalogTextLimits?.maxOutputTokens;
-        const budget = catalogId === 'magpie' && model.category === 'text' && !lease
-          ? resolveTextModelContextSpec({ modelId: model.id, contextWindow: resolveMagpieContextWindow(model),
-            catalogMaxOutputTokens: outputLimit }) : undefined;
+        const magpie = catalogId === 'magpie' && model.category === 'text' && !lease
+          ? { outputDeclared: model.catalogTextLimits?.maxOutputTokens !== undefined } : undefined;
+        const budget = !lease && model.category === 'text' && (magpie || nativeChatProtocol === 'anthropic-compatible')
+          ? resolveTextModelContextSpec({
+            modelId: model.id, contextWindow: magpie ? resolveMagpieContextWindow(model) : model.contextWindow,
+            catalogMaxOutputTokens: magpie ? model.catalogTextLimits?.maxOutputTokens : undefined,
+          }) : undefined;
         const request = buildChatApiRequest({
           protocol: nativeChatProtocol,
           apiKey,
           baseUrl,
           model: model.id,
           messages: nativeProtocolTestMessages(variables),
+          ...(mergeSystem ? { mergeSystemMessages: true } : {}),
           stream: false,
-          ...getMagpieChatBudgetOptions(nativeChatProtocol, budget, outputLimit !== undefined),
+          ...getChatBudgetOptions(nativeChatProtocol, budget, magpie),
           signal: controller.signal,
         });
         await lease?.assertCurrent();
@@ -362,7 +393,12 @@ export function useProtocolTrial({
           : resolveProtocolTestRunDraft(
           preset, protocol, protocolJson, invalidFormFieldsRef.current.size > 0,
         );
-        assertModelProtocolResultMapping(model.category, currentProtocol);
+        if (!workflowMode && !readOnlyProtocol && preset === 'custom' && (model.category === 'image' || model.category === 'video')) {
+          // 按保存时的能力声明核对刚解析的草稿，避免遗漏参数仍上传素材或提交付费请求。
+          assertModelCapabilityProtocol({ ...model, executionProfile: { preset, protocol: currentProtocol } });
+        } else {
+          assertModelProtocolResultMapping(model.category, currentProtocol);
+        }
         const kling = !workflowMode && catalogId === 'kling'
           ? resolveKlingModelContract(model.id, { preset: 'custom', protocol: currentProtocol }) : undefined;
         if (!workflowMode && model.category === 'video') {
@@ -370,14 +406,14 @@ export function useProtocolTrial({
             catalogId, model.id, { preset: 'custom', protocol: currentProtocol }, model.videoCapability,
           ) } : model;
           const references = kling?.videoFrameMode === 'single' ? { ...testReferences, lastImage: '' } : testReferences;
-          variables = await buildVideoTestVariables(testModel, activeTestScenario, references, variables, kling?.videoFrameMode, sand?.variant, gateway);
+          variables = await buildVideoTestVariables(testModel, activeTestScenario, references, variables, kling?.videoFrameMode, sand?.variant, gateway, catalogId);
         } else if (!workflowMode && model.category === 'image') {
           const verified = kling?.imageCapability;
           const testModel = verified ? {
             ...model,
             imageCapability: { ...verified, ...resolveEffectivePromptLimits(verified, model.imageCapability) },
           } : model;
-          variables = await buildImageTestVariables(testModel, variables, Boolean(kling), controller.signal);
+          variables = await buildImageTestVariables(testModel, variables, Boolean(kling), controller.signal, catalogId, currentProtocol.submit);
         }
         const { protocol: submitProtocol, variables: submitVariables } = !workflowMode && preset === 'custom' && currentProtocol.submit.bodyEncoding === 'multipart'
           && (model.category === 'image' || model.category === 'video')
@@ -388,6 +424,7 @@ export function useProtocolTrial({
           ? (kling ?? model).imageCapability?.outputCountRange : undefined;
         result = await startProtocolTestSession({
           identity: sessionIdentity, category: model.category, apiKey, protocol: submitProtocol, variables: submitVariables,
+          ...(mergeSystem ? { mergeSystemMessages: true } : {}),
           ...(kling?.imageCapability ? { validateResponse: assertKlingImageResponse } : {}),
           ...(imageOutputCountRange ? { imageOutputCountRange } : {}),
         });

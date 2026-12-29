@@ -19,6 +19,7 @@ const driver = vi.hoisted(() => ({
 vi.mock('react', async () => ({
   ...await vi.importActual<typeof import('react')>('react'),
   useId: () => 'test-model-menu',
+  useSyncExternalStore: <T,>(_subscribe: unknown, getSnapshot: () => T) => getSnapshot(),
   useMemo: <T,>(fn: () => T) => fn(),
   useCallback: <T,>(fn: T) => fn,
   useRef: <T,>(initial: T) => ({ current: initial }),
@@ -100,6 +101,43 @@ it('ties the open model menu to its glass trigger and releases the link on close
   expect(opened.some(node => node.props.open && node.props.id === button.props['aria-controls'])).toBe(true);
   click(button);
   expect(trigger(render([])).props['aria-controls']).toBeUndefined();
+});
+
+it.each([true, false])('旧媒体节点不显示已经取消勾选的相近型号，分类隐藏 %s', async (hidden) => {
+  const { getConfiguredModelGroups } = await vi.importActual<typeof import('../../src/services/ai/modelCatalog')>('../../src/services/ai/modelCatalog');
+  const catalogModels = ['gpt-image-2', 'gptimage-2'].map((id) => ({ id, name: id, category: 'image', provider: 'apimart' }));
+  driver.config.providers = { apimart: { name: 'APIMart', apiKey: 'fixture', catalogModels,
+    selectedModels: [catalogModels[1]], visibleModelCategories: hidden ? [] : ['image'] } };
+  // 本文件的工作流桩返回空菜单。可见分类使用真实目录，隐藏分类由按钮自行解析已选名称。
+  const configuredGroupsOverride = hidden ? undefined : getConfiguredModelGroups(driver.config, 'ai-image');
+  const title = (selectedModel: string) => {
+    driver.stateIndex = 0;
+    driver.effectIndex = 0;
+    const items = all(ModelSelector({ nodeType: 'ai-image', appearance: 'pill', configuredGroupsOverride,
+      selectedModel, selectedProvider: 'apimart', onSelect: vi.fn() }));
+    return items.find((el) => String(el.props.className).startsWith('model-selector-trigger'))?.props.title;
+  };
+  expect(title('apimart/gpt-image-2')).toBe('选择模型');
+  expect(title('apimart/gptimage-2')).toBe('gptimage-2');
+});
+
+it('节点保留隐藏分类的已选名称，菜单和独立窗口不补回该项', () => {
+  driver.config.providers = { apimart: {
+    name: 'APIMart', apiKey: 'fixture', visibleModelCategories: [],
+    selectedModels: [{ id: 'saved', name: '仅显示名称', category: 'image' }],
+  } };
+  const renderHidden = (override?: ModelGroup[]) => {
+    driver.stateIndex = 0;
+    driver.effectIndex = 0;
+    return all(ModelSelector({ nodeType: 'ai-image', configuredGroupsOverride: override, appearance: 'pill',
+      selectedModel: 'apimart/saved', selectedProvider: 'apimart', onSelect: vi.fn() }));
+  };
+  const trigger = (items: Element[]) => items.find((element) => String(element.props.className).startsWith('model-selector-trigger'))!;
+  const button = trigger(renderHidden());
+  expect(button.props.title).toBe('仅显示名称');
+  click(button);
+  expect(menu(renderHidden())?.groups.some(({ id }) => id === 'apimart')).toBe(false);
+  expect(trigger(renderHidden([])).props.title).toBe('选择模型');
 });
 
 it('uses the Metaso provider badge for the node list and the selected metallic pill', () => {
@@ -194,6 +232,39 @@ describe('模型选择器工作流可用性', () => {
     click(elements.find((element) => String(element.props.className).startsWith('model-selector-trigger'))!);
     expect(menu(draw())?.value).toBeUndefined();
     expect(JSON.parse(localStorage.getItem('canvas-model-prefs')!)).toEqual({ 'ai-text': 'general/preferred' });
+  });
+
+  it('助手保留不兼容的已选名称，置灰并拒绝回调，仍可切换到兼容型号', () => {
+    const onSelect = vi.fn();
+    const groups: ModelGroup[] = [{ id: 'configured', name: '文字', description: '', models: [
+      { value: 'general/node', label: '仅文本节点', provider: 'general', nodeTypes: ['ai-text'],
+        description: '原始说明', assistantProtocolUnsupported: true },
+      { value: 'general/chat', label: '兼容对话', provider: 'general', nodeTypes: ['ai-text'], description: '双模式' },
+    ] }];
+    const draw = () => {
+      driver.stateIndex = 0; driver.effectIndex = 0;
+      const elements = all(ModelSelector({ nodeType: 'ai-text', selectedModel: 'general/node',
+        configuredGroupsOverride: groups, groupAvailability: { configured: true }, onSelect }));
+      driver.pending.splice(0).forEach((effect) => effect());
+      return elements;
+    };
+    const elements = draw();
+    const trigger = elements.find((e) => e.props['aria-haspopup'] === 'menu')!;
+    expect(elements.find((e) => e.props.className === 'model-selector-label')?.props.children).toBe('仅文本节点');
+    expect(trigger.props.title).toContain('未声明对话兼容');
+    expect(trigger.props.disabled).toBe(false);
+    click(trigger);
+    const picker = menu(draw())!;
+    const [node, chat] = picker.groups[0].items;
+    expect(node).toMatchObject({ value: 'general/node', disabled: true, description: expect.stringContaining('未声明对话兼容') });
+    expect(chat.disabled).toBeFalsy();
+    expect(chat.description).toBe('双模式');
+    picker.onChange(node.value);
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(localStorage.getItem('canvas-model-prefs')).toBeNull();
+    picker.onChange(chat.value);
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith(groups[0].models[1]);
+    expect(groups[0].models[0].description).toBe('原始说明');
   });
 
   it('显示实际绑定而非历史偏好，临时选择仍回调但不改全局偏好', () => {

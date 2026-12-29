@@ -1,13 +1,15 @@
 /**
  * MediaTaskStatus — 提供媒体任务状态界面与交互。
  */
-import { memo, useEffect, useState, type ReactNode, type SyntheticEvent } from 'react';
+import { memo, useEffect, useState, useSyncExternalStore, type ReactNode, type SyntheticEvent } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { getCanvasNodeById } from '../../../utils/canvasRenderProjection';
 import { RotateCw } from 'lucide-react';
 import { useAppStore } from '../../../store/useAppStore';
-import { discardMediaTask, getNativeMediaNodeRecovery, getPendingTasksForProject, hasMuseQueryIdentity, listNativeMediaNodeImages,
-  resumeMediaNodeTask, resumeNativeMediaFromNode, revealNativeMediaNodeImage, reviewNativeMediaFromNode, type NativeMediaNodeImage, type PendingTask } from '../../../services/pollManager';
+import { discardMediaTask, getNativeMediaNodeRecovery, getNativeVideoRecoveryDiagnostic, getPendingTasksForProject, hasMuseQueryIdentity, listNativeMediaNodeImages,
+  resumeMediaNodeTask, resumeNativeMediaFromNode, revealNativeMediaNodeImage, reviewNativeMediaFromNode, type NativeMediaNodeImage } from '../../../services/pollManager';
+import { canRetrieveKnownImages, isUnavailableLocalResult, receiptForTask } from '../../../services/ai/mediaTaskReceipt';
+import { isVideoAutoResuming, subscribeVideoAutoResume } from '../../../services/ai/polling/videoAutoResume';
 import { isTauriEnv } from '../../../services/fs/core';
 import { MediaPersistenceError } from '../../../services/fileService';
 import { getHttpResponseError } from '../../../services/ai/httpUtils';
@@ -17,40 +19,9 @@ import { COMFY_OUTPUT_UNAVAILABLE_MESSAGE, COMFY_TEXT_OUTPUT_UNAVAILABLE_MESSAGE
 import { useT } from '../../../i18n';
 import { GenerationWaitTime } from './NodeGenerationProgress';
 import Select from '../../shared/Select';
+import { formatMediaFailure, formatVideoRecoveryHint } from './videoRecoveryHint';
 
 type Translate = ReturnType<typeof useT>;
-type MediaFailureDiagnostic = PendingTask['mediaFailureDiagnostic'];
-
-function formatMediaFailure(t: Translate, diagnostic: MediaFailureDiagnostic, canvasChanged = false): string | undefined {
-  const status = (diagnostic?.kind === 'http' || diagnostic?.kind === 'persistence') && typeof diagnostic.httpStatus === 'number'
-    && Number.isInteger(diagnostic.httpStatus) && diagnostic.httpStatus >= 400 && diagnostic.httpStatus <= 599
-    ? diagnostic.httpStatus : undefined;
-  if (diagnostic?.kind === 'persistence') {
-    if (status !== undefined) return t(status === 401 || status === 403 ? '下载鉴权被拒绝（HTTP {status}），请检查原连接的 Key 或权限'
-      : status === 404 || status === 410 ? '下载地址已失效或资源不存在（HTTP {status}），可继续查询原任务'
-        : '媒体下载失败（HTTP {status}），原任务已保留', { status });
-    return t({
-      ...MediaPersistenceError.storageMessages,
-      timeout: '媒体下载等待超时，请检查网络后重试',
-      network: '媒体下载连接中断，请检查网络后重试',
-      path_access: '保存目录未获应用授权，请在设置中重新选择目录',
-      permission: '保存目录无法写入，请检查目录权限',
-      disk_space: '目标磁盘空间不足，清理后可继续保存',
-      missing_file: '项目目录或源文件不存在，请检查保存位置',
-      invalid_media: '下载内容为空、不完整或格式无效，可继续取回原任务',
-      connection_changed: '原连接或接口地址已变化，请检查原连接配置',
-      missing_key: '原连接尚未填写 Key，请补填后继续保存',
-      unknown: '媒体保存失败，请检查保存目录和媒体来源',
-      http: '媒体下载请求失败，原任务已保留',
-    }[diagnostic.failureKind ?? 'unknown']);
-  }
-  if (diagnostic?.kind === 'canvas_changed' || canvasChanged) return t('画布已变化，结果未回填；请在原节点继续取回');
-  if (status !== undefined) return t(status === 504 || status === 408 ? '等待服务商响应超时（HTTP {status}）'
-    : status === 429 ? '接口限频或容量不足（HTTP {status}）'
-      : status >= 500 ? '服务商或网关返回异常（HTTP {status}）' : '接口请求被拒绝（HTTP {status}）', { status });
-  if (diagnostic?.kind === 'timeout') return t('等待服务商响应超时，尚未确认最终结果');
-  if (diagnostic?.kind === 'network') return t('网络连接中断，未收到完整结果');
-}
 
 const resumeFailureMessages = new Map([
   ['该模型所在的连接还没有填写 API Key，请在「设置 → API Key」中补填后重试', '原连接尚未填写 Key，请补填后继续保存'],
@@ -89,12 +60,15 @@ function formatResumeFailure(t: Translate, error: unknown): string | undefined {
 function MediaTaskStatus({ nodeId, overlay = false, children }: { nodeId: string; overlay?: boolean; children?: ReactNode }) {
   const t = useT();
   const projectId = useAppStore((state) => state.currentProjectId);
-  const { taskState, videoPaused, loading, nodeType } = useAppStore(useShallow((state) => {
+  const { taskState, videoPaused, loading, nodeType, comfy, nativeMedia } = useAppStore(useShallow((state) => {
     const data = getCanvasNodeById(state.nodes, nodeId)?.data;
-    return { taskState: data?.mediaTaskState, videoPaused: data?.videoTaskState === 'paused',
-      loading: data?.status === 'loading', nodeType: data?.type };
+    return { nativeMedia: state.projectExecutionContext?.modelGeneration === 1 && data?.type !== 'ai-text',
+      taskState: data?.mediaTaskState, videoPaused: data?.videoTaskState === 'paused',
+      loading: data?.status === 'loading', nodeType: data?.type, comfy: data?.provider === 'comfyui' };
   }));
   const nativeOperationId = useAppStore((state) => getNativeMediaNodeRecovery(nodeId, state));
+  const nativeDiagnostic = useAppStore((state) => nativeOperationId && nodeType === 'ai-video'
+    ? getNativeVideoRecoveryDiagnostic(nodeId, state) : undefined);
   const showToast = useAppStore((state) => state.showToast);
   const [busy, setBusy] = useState(false);
   const [confirmedIdentity, setConfirmedIdentity] = useState<string>();
@@ -114,10 +88,18 @@ function MediaTaskStatus({ nodeId, overlay = false, children }: { nodeId: string
   const originals = saved && saved.key === imageKey && !saved.signal.aborted ? saved : undefined;
   const selected = originals?.images.find((image) => image.ordinal === originals.ordinal) ?? originals?.images[0];
   const opening = !!originals && revealing === originals.signal;
-  const task = !nativeOperationId && projectId && (taskState || videoPaused) ? getPendingTasksForProject(projectId).find((item) => item.nodeId === nodeId
+  const task = !nativeMedia && !nativeOperationId && projectId && (taskState || videoPaused) ? getPendingTasksForProject(projectId).find((item) => item.nodeId === nodeId
     || item.mediaContext?.canvasNodeId === nodeId) : undefined;
+  const taskNodeType = task?.nodeType ?? nodeType;
+  const relayVideo = taskNodeType === 'ai-video' && !comfy && task?.taskType !== 'comfyui' && !task?.mediaContext?.messageId;
+  const isAutoResuming = () => relayVideo && isVideoAutoResuming(projectId, nodeId);
+  const autoResuming = useSyncExternalStore(subscribeVideoAutoResume, isAutoResuming, () => false);
   if (loading || (!taskState && !videoPaused) || (!task && !nativeOperationId)) return null;
 
+  // 旧版云工作流需要各自的任务校验与恢复入口，不能从预览直接调用通用续查。
+  const useProviderPanel = taskNodeType === 'ai-video' && task?.nodeId === nodeId && !autoResuming
+    && ['runninghub-model', 'runninghub-workflow', 'workflow-api'].includes(task.taskType);
+  if (useProviderPanel && !overlay) return null;
   const deliveryPending = taskState === 'delivery_pending' || task?.mediaRecoveryState === 'delivery_pending';
   const resumeLabel = t(selected ? '继续回填' : deliveryPending && (!task || task.taskType === 'comfyui' && task.nodeType === 'ai-video')
     ? '继续保存' : '继续查询 / 保存');
@@ -134,14 +116,17 @@ function MediaTaskStatus({ nodeId, overlay = false, children }: { nodeId: string
     }
   };
   const resume = () => {
-    if (busy || opening) return;
+    if (busy || opening || isAutoResuming()) return;
     const result = nativeOperationId && selected ? resumeNativeMediaFromNode(nodeId, nativeOperationId, selected)
-      : task ? resumeMediaNodeTask(task.nodeId)
+      : task ? resumeMediaNodeTask(task.nodeId, undefined, receiptForTask(task))
       : nativeOperationId ? resumeNativeMediaFromNode(nodeId, nativeOperationId) : undefined;
     if (!result) return;
     setBusy(true);
     void result.catch((error: unknown) => {
-      if (imageKey && getNativeMediaNodeRecovery(nodeId) !== nativeOperationId) return;
+      if (isAutoResuming() || (imageKey && getNativeMediaNodeRecovery(nodeId) !== nativeOperationId)) return;
+      if (relayVideo && nativeOperationId && getNativeMediaNodeRecovery(nodeId) !== nativeOperationId) return;
+      if (relayVideo && task && projectId && !getPendingTasksForProject(projectId).some((current) =>
+        current.nodeId === task.nodeId && current.taskId === task.taskId && current.attemptId === task.attemptId)) return;
       if (selected && error instanceof Error && error.name === 'NativeMediaInputChanged') {
         showToast(t('画布已变化，结果未回填；请在原节点继续取回'), 'error');
         return;
@@ -149,32 +134,44 @@ function MediaTaskStatus({ nodeId, overlay = false, children }: { nodeId: string
       const fallbackMessage = deliveryPending
         ? '媒体已生成，保存或回填尚未完成；可继续取回原结果。'
         : task ? '暂时无法继续查询，请检查连接配置' : '查询已暂停，任务已保留';
-      const failure = selected ? imageMessage : formatResumeFailure(t, error);
+      const failure = selected ? imageMessage : relayVideo
+        ? getComfyRecoverableQueryMessage(error) || formatVideoRecoveryHint(t, { state: taskState, error })
+        : formatResumeFailure(t, error);
       showToast(failure ?? (imageKey ? imageMessage : t(fallbackMessage)), 'error');
     }).finally(() => setBusy(false));
   };
 
+  const canRetrievePartial = task && canRetrieveKnownImages(task);
   const canQuery = task ? hasMuseQueryIdentity(task)
-    || task.submitted && !!task.taskId && !task.mediaSubmissionUncertain && task.mediaRecoveryState !== 'submit_unknown'
+    || task.submitted && !!task.taskId && !task.mediaSubmissionUncertain && !isUnavailableLocalResult(task)
+      && task.mediaRecoveryState !== 'submit_unknown'
     : !!nativeOperationId && taskState !== 'submit_unknown';
   const authorizationMessage = getComfyQueryAuthorizationMessage(task?.comfyQueryHttpStatus);
-  const message = !canQuery
-    ? t('提交状态未知，请到对应平台核对；应用不会自动重新生成。')
+  const message = task && isUnavailableLocalResult(task) ? t('结果已生成，但本机缺少可恢复的文件或链接。请到平台核对，重新生成可能产生新费用。')
+    : !canQuery ? t('提交状态未知，请到对应平台核对；应用不会自动重新生成。')
+    : autoResuming ? t('正在自动查询原任务')
+    : relayVideo ? formatVideoRecoveryHint(t, { task, diagnostic: nativeDiagnostic, state: taskState })
     : task?.taskType === 'comfyui' && task.comfyRecoveryState === 'output_unavailable'
       ? t(task.nodeType === 'ai-text' ? COMFY_TEXT_OUTPUT_UNAVAILABLE_MESSAGE : COMFY_OUTPUT_UNAVAILABLE_MESSAGE)
       : (authorizationMessage ? t(authorizationMessage) : task?.videoRecoveryMessage) || (imageKey ? imageMessage : deliveryPending
         ? task?.nodeType === 'ai-text' ? t('文本已生成，回填或保存尚未完成；可继续取回原结果。')
           : t('媒体已生成，保存或回填尚未完成；可继续取回原结果。')
         : t('查询已暂停，任务已保留'));
-  const diagnosticMessage = formatMediaFailure(t, task?.mediaFailureDiagnostic, task?.mediaRecoveryReason === 'canvas_changed');
-  const taskNodeType = task?.nodeType ?? nodeType;
+  const diagnosticMessage = relayVideo ? undefined : formatMediaFailure(t, task?.mediaFailureDiagnostic ?? (canQuery ? nativeDiagnostic : undefined),
+    task?.mediaRecoveryReason === 'canvas_changed');
   const kind = taskNodeType === 'ai-video' ? 'video' : taskNodeType === 'ai-text' ? 'text' : taskNodeType === 'ai-audio' ? 'audio' : 'image';
   const identity = nativeOperationId ? JSON.stringify([projectId, nodeId, nativeOperationId])
     : task ? JSON.stringify([task.projectId, task.nodeId, task.taskId, task.attemptId]) : undefined;
   const review = () => {
     if (!identity || confirmedIdentity !== identity || busy || canQuery) return;
     if (task) {
-      discardMediaTask({ projectId: task.projectId, nodeId: task.nodeId, taskId: task.taskId, attemptId: task.attemptId });
+      try {
+        if (!discardMediaTask(receiptForTask(task))) showToast(t('原媒体任务未能解除占用，请重新核对。'), 'error');
+      } catch {
+        showToast(t('原媒体任务未能解除占用，请重新核对。'), 'error');
+      } finally {
+        setConfirmedIdentity(undefined);
+      }
       return;
     }
     if (!nativeOperationId) return;
@@ -206,7 +203,7 @@ function MediaTaskStatus({ nodeId, overlay = false, children }: { nodeId: string
         </button>
       </details>}
     </div>
-    {!canQuery && overlay && <button type="button" className={`ui-btn ui-btn--sm ui-btn--node-${kind} shrink-0 nodrag nopan`}
+    {(!canQuery || useProviderPanel) && overlay && <button type="button" className={`ui-btn ui-btn--sm ui-btn--node-${kind} shrink-0 nodrag nopan`}
       onClick={() => useAppStore.getState().openNodeDialog(nodeId)}>{t('查看任务详情')}</button>}
     {originals && selected && <div className="nodrag nopan flex flex-wrap items-center justify-center gap-1">
       {originals.images.length > 1 && <Select size="sm" value={selected.ordinal} disabled={opening}
@@ -216,7 +213,7 @@ function MediaTaskStatus({ nodeId, overlay = false, children }: { nodeId: string
       <button type="button" className="ui-btn ui-btn--sm ui-btn--secondary" disabled={opening}
         onClick={() => void reveal()}>{t('查看已保存原图')}</button>
     </div>}
-    {canQuery && <button type="button" className={`ui-btn ui-btn--sm ui-btn--node-${kind} shrink-0 nodrag nopan`} disabled={busy || opening}
+    {(canQuery || canRetrievePartial) && !autoResuming && !useProviderPanel && <button type="button" className={`ui-btn ui-btn--sm ui-btn--node-${kind} shrink-0 nodrag nopan`} disabled={busy || opening}
       aria-label={resumeLabel} onClick={resume}>
       <RotateCw size={14} aria-hidden="true" />{resumeLabel}
     </button>}

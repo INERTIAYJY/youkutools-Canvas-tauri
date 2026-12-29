@@ -6,7 +6,8 @@ const mocks = vi.hoisted(() => ({
   state: {} as AppState, references: [] as MediaReference[], resolve: vi.fn(), protocol: vi.fn(), asyncTask: vi.fn(),
 }));
 vi.mock('../../src/store/useAppStore', () => ({ useAppStore: { getState: () => mocks.state } }));
-vi.mock('../../src/services/ai/providerCatalogService', () => ({
+vi.mock('../../src/services/ai/providerCatalogService', async (original) => ({
+  ...await original<typeof import('../../src/services/ai/providerCatalogService')>(),
   getProviderDefinition: () => undefined,
   isRetiredProviderConnection: () => false,
 }));
@@ -23,7 +24,7 @@ vi.mock('../../src/services/nodeReferenceService', () => ({ resolveNodeReference
 vi.mock('../../src/services/dramaAssetPrompt', () => ({ loadGlobalDramaAssetsForPrompt: async () => undefined }));
 vi.mock('../../src/services/comfyWorkflow/comfyWorkflowService', () => ({ executeComfyUIAudioGenerate: vi.fn() }));
 vi.mock('../../src/services/workflowApi/workflowApiAdapter', () => ({ executeWorkflowApiMedia: vi.fn() }));
-vi.mock('../../src/services/workflowExecutionService', () => ({ isRunningHubWorkflow: () => false, getCloudWorkflowPersistedOutput: vi.fn() }));
+vi.mock('../../src/services/workflowExecutionService', () => ({ isRunningHubWorkflow: () => false, savedWorkflowMedia: vi.fn() }));
 vi.mock('../../src/services/ai/providers/runninghubWorkflow', () => ({ executeRunningHubWorkflow: vi.fn() }));
 vi.mock('../../src/services/ai/promptResolver', () => ({
   collectPromptNodeMediaUrls: () => ({ references: mocks.references }),
@@ -104,6 +105,17 @@ describe('通用音频模型参考素材的火山 TOS 路由', () => {
     expect(mocks.protocol.mock.calls[0][0].variables.referenceAudioUrls).toEqual([
       'data:audio/wav;base64,YWJj', 'data:audio/wav;base64,YWJj',
     ]);
+  });
+
+  it('通用音频未设置协议时将正文和单次生成数量传给异步任务', async () => {
+    configure('audio-connection', 'custom-openai');
+    mocks.state.config.generalModels![0].executionProfile = undefined;
+    const prompt = '慢读第一句。\nListen, please.';
+    await generateAudio({ ...params, prompt });
+    expect(mocks.asyncTask).toHaveBeenCalledOnce();
+    expect(mocks.asyncTask.mock.calls[0][8]).toEqual({ model: 'voice-reference-model', prompt, n: 1 });
+    expect(mocks.protocol).not.toHaveBeenCalled();
+    expect(mocks.resolve).not.toHaveBeenCalled();
   });
 
   it('未声明执行协议的通用音频路径不新增参考素材上传能力', async () => {

@@ -9,6 +9,7 @@ import { Icon, type IconifyIcon } from '@iconify/react';
 import { invoke } from '@tauri-apps/api/core';
 import { useShallow } from 'zustand/react/shallow';
 import { useAppStore } from '../../store/useAppStore';
+import { resolveAppearanceMode } from '../../services/appearance/appearanceRuntime';
 import type {
   CanvasQuickAction,
   CanvasQuickActionKind,
@@ -93,8 +94,12 @@ async function openExternalUrl(url: string): Promise<void> {
     const { open } = await import('@tauri-apps/plugin-shell');
     await open(parsed.toString());
   } catch {
-    const opened = window.open(parsed.toString(), '_blank', 'noopener,noreferrer');
-    if (!opened) throw new Error(t('无法打开网页'));
+    // noopener 隔离新页面后，即使成功打开也可能返回 null。
+    try {
+      window.open(parsed.toString(), '_blank', 'noopener,noreferrer');
+    } catch (cause) {
+      throw new Error(t('无法打开网页'), { cause });
+    }
   }
 }
 
@@ -171,7 +176,7 @@ export default function CanvasRadialMenu({ position, onClose }: CanvasRadialMenu
           const { openVideoEditorBlank } = await import('../../services/videoEditorService');
           await openVideoEditorBlank({
             projectId: currentProjectId ?? '',
-            theme: config.theme === 'light' ? 'light' : 'dark',
+            theme: resolveAppearanceMode(config.appearance?.mode ?? config.theme),
           });
           break;
         }

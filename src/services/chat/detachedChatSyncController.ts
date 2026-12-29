@@ -17,11 +17,11 @@ import type {
 import type { AgentTask } from '../../types/agent';
 import type { ChatConversation, ChatMessage } from '../../types/chat';
 import {
-  getConfiguredModelGroups,
-  getGeneralModelGroups,
+  getAssistantTextModelGroups,
   getMediaModelOptions,
   type MediaModelOption,
 } from '../ai/modelCatalog';
+import { resolveGeneralModelEndpoint } from '../ai/helpers';
 import {
   cancelScheduledAgentExecution,
 } from './agentScheduler';
@@ -65,7 +65,7 @@ import {
   type ChatManagedOperation,
   type ChatManagedResponse,
 } from './chatWindowService';
-import { getAssistantTextModelCandidates } from '../projectSettingsService';
+import { getEffectiveAssistantModelId } from '../ai/assistantModelSelection';
 import { projectSkillPickerOptions } from './skillCatalog';
 import { normalizePromptSubmitShortcut, PROMPT_SUBMIT_SHORTCUT_OPTIONS } from '../../utils/promptSubmitShortcut';
 import {
@@ -76,7 +76,10 @@ import { cancelMainReferencePreview, handleDetachedReferencePreviewAction } from
 import { normalizeExecutionSelection, normalizeTeamProfile } from './teams/teamProfileService';
 import { appendTeamInstruction, readTeamTaskArtifact } from './teams/teamInvocationService';
 import { creationProfileOptions, previewCreationProfileOption, captureCreationProfile, resolveCreationTeamProfile } from '../creationProfiles/creationProfileService';
-import { getExternalAgentCatalog, readExternalAgentCatalog } from './externalAgents/externalAgentService';
+import {
+  getAllExternalAgentCatalogs, getAntigravityAgentCatalog, getExternalAgentCatalog,
+  readExternalAgentCatalog, subscribeExternalAgentCatalog,
+} from './externalAgents/externalAgentService';
 import { editTeamGraph } from './teams/teamRuntime';
 import { resolveAgentDispatchOutcome } from './agentDurabilityService';
 import { saveConversation } from './chatHistoryService';
@@ -202,7 +205,7 @@ export function getMediaModelAvailability(
         (model) => `general/${model.id}` === option.value,
       );
       const provider = generalModel ? providers[generalModel.providerConfigId] : undefined;
-      return [option.value, !!provider?.baseUrl && !!generalModel?.modelId];
+      return [option.value, !!generalModel?.modelId && !!resolveGeneralModelEndpoint(generalModel.providerConfigId, provider)?.baseUrl];
     }
     if (option.provider === 'dreamina') {
       return [option.value, dreaminaLoggedIn];
@@ -277,6 +280,17 @@ export function projectChatNodes(nodes: AppState['nodes']): Node<BaseNodeData>[]
   return cachedNodeProjection;
 }
 
+// 文字增量也会触发快照，同一配置和项目默认值只解析一次模型协议。
+let cachedSelection: { config: AppState['config']; preferred?: string; effective?: string } | undefined;
+
+function snapshotAssistantModelId(config: AppState['config'], settings: AppState['projects'][number]['settings']) {
+  const preferred = settings?.defaultModels?.text;
+  if (cachedSelection?.config !== config || cachedSelection.preferred !== preferred) {
+    cachedSelection = { config, preferred, effective: getEffectiveAssistantModelId(config, settings) };
+  }
+  return cachedSelection.effective;
+}
+
 let cachedModelConfig: AppState['config'] | null = null;
 let cachedWorkflows: AppState['workflows'] | null = null;
 let cachedModelCatalog: Pick<ChatStateSnapshot, 'assistantModelGroups' | 'mediaModelOptions' | 'mediaModelAvailability'>;
@@ -288,10 +302,7 @@ export function buildChatModelCatalog(state: Pick<AppState, 'config' | 'workflow
   const models = config.generalModels ?? [];
   const mediaModelOptions = getMediaModelOptions(models, config, workflows);
   cachedModelCatalog = {
-    assistantModelGroups: [
-      ...getConfiguredModelGroups(config, 'ai-text'),
-      ...getGeneralModelGroups(models, config, 'ai-text'),
-    ],
+    assistantModelGroups: getAssistantTextModelGroups(config, models),
     mediaModelOptions,
     mediaModelAvailability: getMediaModelAvailability(mediaModelOptions, models, config.providers, !!config.dreaminaAuth?.loggedIn),
   };
@@ -411,10 +422,7 @@ export function buildDetachedChatSnapshot(state: AppState): ChatStateSnapshot {
     isEpisodeProject: !!project?.parentId,
     generalModels: state.config.generalModels ?? [],
     ...buildChatModelCatalog(state),
-    assistantModelId: getAssistantTextModelCandidates(
-      modelProject?.settings,
-      state.config.assistantModelId,
-    )[0],
+    assistantModelId: snapshotAssistantModelId(state.config, modelProject?.settings),
     agentTeamProfile: detachedTeamProfile(state.config, selectedConversation),
     creationProfiles: creationProfileOptions(state.config),
     externalAgents: readExternalAgentCatalog(),
@@ -472,7 +480,7 @@ export async function executeManagedChatOperation(operation: ChatManagedOperatio
   conversationId?: string, draft?: string, assertCurrent?: () => void): Promise<unknown> {
   const allowedKeys: Record<ChatManagedOperation['kind'], readonly string[]> = {
     preview_creation_profile: ['kind', 'profile'], apply_creation_profile: ['kind', 'selection'], save_team_profile: ['kind', 'profile'],
-    refresh_external_agents: ['kind'], edit_team_graph: ['kind', 'taskId', 'graph', 'expected'],
+    refresh_external_agents: ['kind', 'preferCache', 'providerId'], edit_team_graph: ['kind', 'taskId', 'graph', 'expected'],
     resolve_dispatch: ['kind', 'taskId', 'dispatchId', 'decision'], branch_conversation: ['kind', 'messageId'],
     team_result: ['kind', 'taskId', 'action'], amend_team_task: ['kind', 'taskId', 'instruction'],
   };
@@ -498,7 +506,26 @@ export async function executeManagedChatOperation(operation: ChatManagedOperatio
     && ['preview_creation_profile', 'apply_creation_profile', 'save_team_profile'].includes(operation.kind)) {
     throw new Error('请在剧本工作台调整本集创作组合配置');
   }
-  if (operation.kind === 'refresh_external_agents') return getExternalAgentCatalog();
+  if (operation.kind === 'refresh_external_agents') {
+    if (operation.preferCache !== undefined && operation.preferCache !== true) throw new Error('窗口操作参数无效');
+    if (operation.providerId !== undefined && !['codex-app-server', 'antigravity-acp', 'all'].includes(operation.providerId)) {
+      throw new Error('窗口操作参数无效');
+    }
+    if (operation.preferCache) {
+      const cached = readExternalAgentCatalog();
+      const targetId = operation.providerId === 'antigravity-acp' ? 'antigravity-acp'
+        : operation.providerId === 'all' ? undefined : 'codex-app-server';
+      const matches = targetId ? cached.filter((entry) => entry.id === targetId) : cached;
+      if (matches.some((entry) => entry.available && entry.executionFingerprint && entry.models.length)) return cached;
+    }
+    const catalog = operation.providerId === 'antigravity-acp'
+      ? await getAntigravityAgentCatalog(!operation.preferCache)
+      : operation.providerId === 'all'
+        ? await getAllExternalAgentCatalogs(!operation.preferCache)
+        : await getExternalAgentCatalog(!operation.preferCache);
+    assertScope();
+    return catalog;
+  }
   if (operation.kind === 'preview_creation_profile') {
     const preview = await previewCreationProfileOption(operation.profile, scopeId);
     assertScope();
@@ -844,8 +871,12 @@ export function handleDetachedChatAction(
       if (category === 'image') config.assistantImageModelId = action.modelId;
       else if (category === 'video') config.assistantVideoModelId = action.modelId;
       else {
-        if (store.conversations.some((conversation) => conversation.id === store.activeConversationId
-          && !conversation.deletedAt && conversation.workbenchTarget)) break;
+        const current = store.conversations.find((conversation) => conversation.id === store.activeConversationId && !conversation.deletedAt);
+        if (current?.workbenchTarget) break;
+        // 一个窗口动作同时切换执行方式和文本模型，避免第二条消息因旧窗口快照而被拒绝。
+        if (current?.executionSelection?.kind === 'codex' || current?.executionSelection?.kind === 'antigravity') {
+          store.updateConversation(current.id, { executionSelection: { kind: 'single' } });
+        }
         const project = store.projects.find((item) => item.id === store.currentProjectId);
         if (project) {
           void store.updateProjectSettings({
@@ -1026,6 +1057,7 @@ export function createDetachedChatSyncController(
   let unsubscribeStore: (() => void) | undefined;
   let unsubscribeFileGrants: (() => void) | undefined;
   let unsubscribeImagePreviews: (() => void) | undefined;
+  let unsubscribeExternalAgents: (() => void) | undefined;
   let unsubscribeSession: (() => void) | undefined;
 
   const resetSyncState = () => {
@@ -1175,6 +1207,7 @@ export function createDetachedChatSyncController(
     });
     unsubscribeFileGrants = subscribeFileGrants(() => sync());
     unsubscribeImagePreviews = subscribeChatImagePreviews(() => sync());
+    unsubscribeExternalAgents = subscribeExternalAgentCatalog(() => sync(true));
 
     const listenerCleanup = await initListener(
       (action) => {
@@ -1290,6 +1323,8 @@ export function createDetachedChatSyncController(
     unsubscribeFileGrants = undefined;
     unsubscribeImagePreviews?.();
     unsubscribeImagePreviews = undefined;
+    unsubscribeExternalAgents?.();
+    unsubscribeExternalAgents = undefined;
     unsubscribeSession?.();
     unsubscribeSession = undefined;
     cleanupListener?.();

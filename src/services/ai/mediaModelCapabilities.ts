@@ -19,6 +19,8 @@ import { resolveToapisImageModelContract } from './providers/toapisModelManifest
 import { getRelayonImageOutputsPerJob, resolveRelayonImageModelContract } from './providers/relayonModelManifest';
 import { getLibapiAudioCapability, usesLibapiModelProtocol } from './providers/libapiModelManifest';
 import { getMinimaxAudioCapability, resolveMinimaxExecutionProfile, usesMinimaxModelProtocol } from './providers/minimaxModelManifest';
+import { getNextRouterAudioCapability, usesNextRouterAudioProtocol } from './providers/nextRouterAudio';
+import { resolveNextRouterImageContract } from './providers/nextRouterImage';
 import { resolveConfiguredImageBackground, resolveConfiguredImageQuality } from './modelCapabilityValidation';
 import { getImageSizePresets, resolveImageDimensions } from './modelSizeProfiles';
 import { getImageCapabilityTemplate } from './modelCapabilityTemplates';
@@ -57,6 +59,8 @@ export type ImageResolutionStyle = 'K' | 'MP' | 'none';
 const COMMON_RATIOS = ['1:1', '4:3', '3:4', '16:9', '9:16', '3:2', '2:3'] as const;
 
 export interface ImageCapability extends ImageModelCapability {
+  /** 仅运行期：只在该档允许自动画幅，其他档必须发送具体像素。 */
+  autoRatioResolution?: string;
   /** 仅运行期：由实际协议的固定背景字面量派生，不从模型声明读取。 */
   backgroundIsFixed?: boolean;
   /** 模型 ID（文档中的实际 model 值）。 */
@@ -315,6 +319,13 @@ const APIMART_MAI_27_DIMENSIONS = {
 
 // APIMart 的同名中转模型合同独立于火山等直连能力，避免覆盖其像素表。
 const APIMART_IMAGE_CAPABILITIES: Record<string, ImageCapability> = {
+  // https://docs.apimart.ai/en/api-reference/images/flux-3.1-image/generation
+  'flux-3.1-image': {
+    modelId: 'flux-3.1-image', resolutionStyle: 'MP', resolutions: ['1MP', '2MP', '4MP', '8MP', '12MP', '16MP'],
+    defaultResolution: '1MP', ratioField: 'aspect_ratio', defaultRatio: 'auto',
+    ratios: ['auto', ...COMMON_RATIOS, '21:9', '2:1', '7:5', '5:4', '4:5', '5:7', '1:2', '9:21'],
+    supportsBatch: false, supportsImageReference: true, maxImageReferences: 10, supportsDataUrlReference: true,
+  },
   // https://docs.apimart.ai/en/api-reference/images/kling-v4-image/generation
   'kling-v4-image': {
     modelId: 'kling-v4-image', resolutionStyle: 'K', resolutions: ['2K', '4K', '8K'], defaultResolution: '2K',
@@ -545,6 +556,14 @@ export function resolveImageParameterCapability(
   if (definition?.id === 'grsai') {
     return getImageCapability(modelId.startsWith('grsai/') ? modelId : `grsai/${modelId}`);
   }
+  if (definition?.id === 'next-router') {
+    const saved = profile ?? selection?.executionProfile;
+    const contract = resolveNextRouterImageContract(modelId, saved, declared);
+    const effective = imageCapabilityForProtocol({ modelId, resolutionStyle: 'none',
+      ...(contract?.imageCapability ?? declared), autoRatioResolution: contract?.autoRatioResolution,
+    }, contract?.executionProfile ?? saved);
+    return { ...effective, resolutions: effective.resolutions ?? [], ratios: effective.ratios ?? [] };
+  }
   if (definition?.id === 'toapis') {
     const contract = resolveToapisImageModelContract(modelId, profile, declared);
     if (contract.imageCapability) {
@@ -569,7 +588,9 @@ export function resolveImageParameterCapability(
       return { ...effective, resolutions: effective.resolutions ?? [], ratios: effective.ratios ?? [] };
     }
   }
-  const fallback = definition ? getImageCapability(`${definition.id}/${modelId}`) : getImageCapability(model);
+  // 固定目录的参数只来自自身合同，同名模型不能借用其他渠道的比例与尺寸表。
+  const fallback = definition?.policy?.fixedModelCatalog ? undefined
+    : definition ? getImageCapability(`${definition.id}/${modelId}`) : getImageCapability(model);
   const catalog = catalogModel?.imageCapability;
   const verified = klingContract?.imageCapability;
   const parameterDeclaration = catalogStandard ? catalog : declared;
@@ -613,6 +634,11 @@ export function resolveImageParameterCapability(
   if (!fallback && !catalog && !declared) return undefined;
   return { ...capability,
     ...(generalModel ? { resolutions: capability.resolutions ?? [], ratios: capability.ratios ?? [] } : {}) };
+}
+
+/** 画布和非交互生成共用，避免高分辨率被 size=auto 覆盖。 */
+export function imageSizeRequiresFixedRatio(autoRatioResolution: string, imageSize?: string) {
+  return !!imageSize && imageSize.toLowerCase() !== autoRatioResolution.toLowerCase();
 }
 
 /** 生成沿用参数面板的有效合同，移除仅供隐藏控件的空数组，不把它们当成持久化声明。 */
@@ -698,8 +724,15 @@ export function buildImageCapabilityRequest(
 
   // 分辨率未声明该档位时回退默认值；显式选择的比例不能被模型默认值覆盖。
   // 分辨率档位做大小写不敏感匹配（'2K' 与 '2k' 视为同一档），避免用户默认值被误判为不支持。
-  const normalizedResolution = params.resolution?.toLowerCase();
+  let normalizedResolution = params.resolution?.toLowerCase();
+  if (capability.modelId === 'flux-3.1-image' && normalizedResolution) {
+    const aliases: Record<string, string> = { '1k': '1mp', hd: '1mp', fhd: '2mp', '2k': '4mp', qhd: '4mp', uhd: '8mp', '4k': '16mp' };
+    normalizedResolution = aliases[normalizedResolution] ?? normalizedResolution;
+  }
   const matchedResolution = (capability.resolutions ?? []).find((item) => item.toLowerCase() === normalizedResolution);
+  if (capability.modelId === 'flux-3.1-image' && normalizedResolution && !matchedResolution) {
+    throw new Error('FLUX 3.1 Image 分辨率仅支持 1/2/4/8/12/16 MP');
+  }
   const resolution = matchedResolution ?? capability.defaultResolution;
   const requestedRatio = params.ratio === '自适应' ? 'auto' : params.ratio;
   if (requestedRatio !== undefined && capability.ratios?.length && !capability.ratios.includes(requestedRatio)) {
@@ -746,18 +779,37 @@ export function buildImageCapabilityRequest(
 
 export type AudioCapabilityKind = 'speech' | 'music';
 
+/** APIMart 语音与未声明专用参数的旧面板共用同一套可选值。 */
+export const DEFAULT_SPEECH_CAPABILITY = {
+  kind: 'speech',
+  voiceInput: 'select',
+  voices: ['alloy', 'echo', 'fable', 'onyx', 'nova', 'shimmer'],
+  defaultVoice: 'alloy',
+  formats: ['wav', 'opus', 'aac', 'flac', 'pcm'],
+  defaultFormat: 'wav',
+  speed: { min: 0.25, max: 4, step: 0.05, default: 1 },
+  supportsVoiceReference: false,
+} satisfies AudioModelCapability;
+
 /** 音频参数与执行共用真实连接及完整合同；同名自定义模型不继承官方能力。 */
 export function resolveAudioParameterCapability(
   model: string | undefined,
   provider: string | undefined,
   config: Pick<AppConfig, 'providers' | 'generalModels'>,
 ): AudioModelCapability | undefined {
+  if (provider === 'apimart' && model) {
+    const id = model.replace(/^apimart\//, '');
+    return Object.hasOwn(AUDIO_CAPABILITIES, id) ? AUDIO_CAPABILITIES[id] : undefined;
+  }
   if (!model || provider !== 'general') return undefined;
   const selected = config.generalModels?.find((item) => item.id === model.replace(/^general\//, ''));
   if (selected?.category !== 'audio') return undefined;
   const connection = config.providers[selected.providerConfigId];
   if (!connection) return undefined;
   const catalogId = getProviderDefinition(selected.providerConfigId, connection)?.id;
+  if (catalogId === 'next-router' && usesNextRouterAudioProtocol(selected.modelId, selected.executionProfile)) {
+    return getNextRouterAudioCapability(selected.modelId);
+  }
   if (catalogId === 'libapi' && usesLibapiModelProtocol(selected.modelId, selected.executionProfile)) {
     return getLibapiAudioCapability(selected.modelId);
   }
@@ -768,21 +820,34 @@ export function resolveAudioParameterCapability(
   return undefined;
 }
 
-const AUDIO_CAPABILITIES: Record<string, AudioModelCapability> = {
-  'gpt-4o-mini-tts': {
-    kind: 'speech',
-    voices: ['alloy', 'echo', 'fable', 'onyx', 'nova', 'shimmer'],
-    supportsVoiceReference: false,
+const SUNO_CAPABILITY: AudioModelCapability = {
+  kind: 'music',
+  supportsVoiceReference: false,
+  musicControls: {
+    title: true, lyrics: true, bpm: false, duration: true, autoGenerateLyrics: false,
+    allowDisableLegacyAutoLyrics: true, titleAndDurationRequireLyrics: true,
+    titleMaxLength: 80, durationRange: { min: 10, max: 240 },
   },
+};
+
+const AUDIO_CAPABILITIES: Record<string, AudioModelCapability> = {
+  'gpt-4o-mini-tts': DEFAULT_SPEECH_CAPABILITY,
   flowmusic: {
     kind: 'music',
     supportsVoiceReference: false,
+    musicControls: { title: true, lyrics: true, bpm: true, duration: true, autoGenerateLyrics: true },
   },
-  'flowmusic-lyria-3.5': { kind: 'music', supportsVoiceReference: false },
-  suno: { kind: 'music', supportsVoiceReference: false },
-  'suno-v6': { kind: 'music', supportsVoiceReference: false },
-  'suno-v6-wild': { kind: 'music', supportsVoiceReference: false },
-  'suno-v6-mini': { kind: 'music', supportsVoiceReference: false },
+  'flowmusic-lyria-3.5': {
+    kind: 'music',
+    supportsVoiceReference: false,
+    musicControls: {
+      title: true, lyrics: true, bpm: true, duration: true, autoGenerateLyrics: false, allowDisableLegacyAutoLyrics: true,
+    },
+  },
+  suno: SUNO_CAPABILITY,
+  'suno-v6': SUNO_CAPABILITY,
+  'suno-v6-wild': SUNO_CAPABILITY,
+  'suno-v6-mini': SUNO_CAPABILITY,
 };
 
 /** 结构化音频能力表（含音色列表 / 是否支持音色参考），供参数面板与生成入口消费。 */

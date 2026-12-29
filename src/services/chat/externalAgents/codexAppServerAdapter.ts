@@ -1,8 +1,11 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
-import { CODEX_EXTERNAL_PROVIDER_ID, type ExternalAgentCollection, type ExternalAgentExecutionInput, type ExternalAgentProgress, type ExternalAgentResult } from '../../../types/externalAgent';
+import {
+  CODEX_EXTERNAL_PROVIDER_ID, supportsCodexModel, type ExternalAgentCollection, type ExternalAgentExecutionInput,
+  type ExternalAgentProgress, type ExternalAgentResult,
+} from '../../../types/externalAgent';
 import { getExternalAgentStatus } from './externalAgentRegistry';
 
-const SAFE_CODE = /^CODEX_[A-Z_]+$/;
+const SAFE_CODE = /^(?:CODEX|ANTIGRAVITY)_[A-Z_]+$/;
 
 export class ExternalAgentExecutionError extends Error {
   readonly code: string;
@@ -29,7 +32,10 @@ export async function executeCodexAppServer(input: ExternalAgentExecutionInput):
   input.signal.throwIfAborted();
   if (!status.available || !status.executionFingerprint) throw new ExternalAgentExecutionError(status.errorCode ?? 'CODEX_NOT_AVAILABLE');
   if (status.executionFingerprint !== input.expectedFingerprint) throw new ExternalAgentExecutionError('CODEX_IDENTITY_CHANGED');
-  if (!status.models.some((model) => model.id === input.modelId)) throw new ExternalAgentExecutionError('CODEX_MODEL_UNSUPPORTED');
+  if (!supportsCodexModel(status.models, input.modelId, input.effort)) {
+    const code = status.models.some(({ id }) => id === input.modelId) ? 'CODEX_EFFORT_UNSUPPORTED' : 'CODEX_MODEL_UNSUPPORTED';
+    throw new ExternalAgentExecutionError(code, true);
+  }
   const { signal, onProgress, ...request } = input;
   if (request.providerId !== CODEX_EXTERNAL_PROVIDER_ID) throw new ExternalAgentExecutionError('CODEX_PROVIDER_UNSUPPORTED');
   const channel = new Channel<ExternalAgentProgress>();
@@ -51,7 +57,14 @@ export async function executeCodexAppServer(input: ExternalAgentExecutionInput):
     if (error instanceof ExternalAgentExecutionError) throw error;
     // 仅回查同 invocation 的最终回执，绝不重投可能已经计费的 turn。
     const receipt = await invoke<ExternalAgentCollection>('codex_runtime_collect', { invocationId: request.invocationId }).catch(() => null);
-    if (receipt?.status === 'completed' && receipt.result && validResult(receipt.result, input.maxOutputChars)) return receipt.result;
+    if (receipt?.invocationId === request.invocationId && receipt.status === 'completed'
+      && receipt.result && validResult(receipt.result, input.maxOutputChars)) return receipt.result;
+    // 仅信任原生账号及模型预检在登记本轮前返回的错误。
+    if ((!receipt || (receipt.invocationId === request.invocationId && receipt.status === 'unknown'
+      && receipt.turnSubmitted === undefined)) && typeof error === 'string'
+      && /^CODEX_(?:ACCOUNT_REQUIRED|OAUTH_(?:EXPIRED|SCOPE|NETWORK|CLIENT|INVALID)|MODEL_UNSUPPORTED|EFFORT_UNSUPPORTED|MODEL_CATALOG_UNAVAILABLE)$/.test(error)) {
+      throw new ExternalAgentExecutionError(error, true);
+    }
     const code = receipt?.errorCode ?? (typeof error === 'string' && SAFE_CODE.test(error) ? error : 'CODEX_RESULT_UNKNOWN');
     const knownNotStarted = receipt?.invocationId === request.invocationId
       && (receipt.status === 'failed' || receipt.status === 'cancelled') && receipt.turnSubmitted === false;

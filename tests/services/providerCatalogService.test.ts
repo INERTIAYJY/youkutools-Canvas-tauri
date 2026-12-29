@@ -18,9 +18,11 @@ import { createH3QuickAdaptTemplate } from '../../src/services/ai/h3ModelCapabil
 import { SORA2U_MODEL_MANIFEST } from '../../src/services/ai/providers/sora2uModelManifest';
 import {
   defaultModelGroups,
+  getAssistantTextModelGroups,
   getConfiguredModelGroups,
   getGeneralModelGroups,
   getMediaModelOptions,
+  getHiddenNodeModelLabel,
 } from '../../src/services/ai/modelCatalog';
 import { assertVideoModelCapability } from '../../src/services/ai/videoRequestResolver';
 import { resolveConfiguredVideoCapability } from '../../src/services/ai/videoModelCapabilityResolver';
@@ -33,6 +35,7 @@ import { RELAYON_IMAGE_MODEL_IDS, RELAYON_MODEL_MANIFEST, RELAYON_VIDEO_MODEL_ID
 import { RELAYON_PROVIDER_GROUPS, getRelayonGroupPresetModels, relayonConnectionName } from '../../src/services/ai/relayonProviderGroups';
 import { useAppStore } from '../../src/store/useAppStore';
 import type { ApiProviderConfig, AppConfig, ProviderModelSelection } from '../../src/types';
+import { getModelProtocolPreset } from '../../src/services/ai/modelProtocolPresets';
 import { getProviderPolicy } from '../../src/services/ai/providerPolicies';
 import { resolveGeneralModelConnection } from '../../src/services/ai/helpers';
 import { buildChatModelCatalog } from '../../src/services/chat/detachedChatSyncController';
@@ -77,6 +80,65 @@ it('目录局部更新保留本地的提示词上限、时长和显式 false', a
       .toMatchObject({ promptMaxCharacters: 30_000, minDuration: 4, maxDuration: 180,
         maxImageReferences: 10, supportsStandaloneAudio: false });
   } finally { vi.unstubAllGlobals(); }
+});
+
+it('助手目录只标记缺少对话兼容声明的自定义文本协议，节点目录保持原样', () => {
+  const protocol = getModelProtocolPreset('openai-chat');
+  const config = { providers: { custom: { name: '自定义', apiKey: 'local', catalogId: 'custom-openai' } } };
+  const text = { name: '自定义文本', providerConfigId: 'custom', category: 'text' as const, modelId: 'text' };
+  const models = [
+    { ...text, id: 'sync', executionProfile: { preset: 'custom' as const, protocol: { ...protocol, streamFormat: undefined } } },
+    { ...text, id: 'dual', executionProfile: { preset: 'custom' as const, protocol } },
+    { ...text, id: 'follow' },
+    { ...text, id: 'chat', executionProfile: { preset: 'openai-chat' as const } },
+    { ...text, id: 'plugin', executionProfile: { preset: 'plugin' as const, plugin: { pluginId: 'local', presetId: 'text' } } },
+    { ...text, id: 'native', executionProfile: { preset: 'anthropic-chat' as const } },
+  ];
+  const options = getAssistantTextModelGroups(config, models).flatMap((group) => group.models);
+  expect(options.map((option) => option.value)).toEqual(models.map((model) => `general/${model.id}`));
+  expect(options.filter((option) => option.assistantProtocolUnsupported).map((option) => option.value)).toEqual(['general/sync']);
+  const node = getGeneralModelGroups(models, config, 'ai-text').flatMap((group) => group.models);
+  expect(node).toHaveLength(models.length);
+  expect(node.every((option) => !('assistantProtocolUnsupported' in option))).toBe(true);
+  expect(JSON.stringify(models)).not.toContain('assistantProtocolUnsupported');
+});
+
+describe('只隐藏节点分类时的已选名称', () => {
+  it.each(['text', 'image', 'video', 'audio'] as const)('%s 仍有名称但不会出现在菜单', (category) => {
+    const nodeType = `ai-${category}` as const;
+    const selected = { provider: 'apimart', id: 'saved', name: '保留的型号', category };
+    const connection: ApiProviderConfig = {
+      name: '连接', apiKey: 'fixture', baseUrl: 'https://example.com/v1',
+      selectedModels: [selected], visibleModelCategories: [],
+    };
+    const config = {
+      providers: { apimart: connection, other: { ...connection, catalogId: 'custom-openai' } },
+      generalModels: [{ id: 'g', name: '自定义型号', modelId: 'saved', providerConfigId: 'other', category }],
+    };
+    expect(getHiddenNodeModelLabel(config, nodeType, 'apimart/saved')).toBe('保留的型号');
+    expect(getHiddenNodeModelLabel(config, nodeType, 'general/g')).toBe('自定义型号');
+    expect(getConfiguredModelGroups(config, nodeType)).toEqual([]);
+    expect(getGeneralModelGroups(config.generalModels, config, nodeType)).toEqual([]);
+    expect(config.providers.apimart.visibleModelCategories).toEqual([]);
+    expect(getHiddenNodeModelLabel(config, nodeType, 'general/other')).toBeUndefined();
+  });
+
+  it('缺少连接、取消勾选、分类已改、无凭据或分类可见时都不补名称', () => {
+    const image = { provider: 'apimart', id: 'saved', name: '图片型号', category: 'image' } as const;
+    const connection: ApiProviderConfig = {
+      name: '连接', apiKey: 'fixture', selectedModels: [image], visibleModelCategories: [],
+    };
+    const generalModels = [{ id: 'g', name: '自定义型号', modelId: 'saved', providerConfigId: 'apimart', category: 'image' as const }];
+    for (const change of [
+      { selectedModels: [] }, { selectedModels: [{ ...image, category: 'text', categoryManual: true }] },
+      { apiKey: '' }, { visibleModelCategories: ['image'] },
+    ] satisfies Partial<ApiProviderConfig>[]) {
+      const config = { providers: { apimart: { ...connection, ...change } }, generalModels };
+      expect(getHiddenNodeModelLabel(config, 'ai-image', 'apimart/saved')).toBeUndefined();
+      expect(getHiddenNodeModelLabel(config, 'ai-image', 'general/g')).toBeUndefined();
+    }
+    expect(getHiddenNodeModelLabel({ providers: {}, generalModels }, 'ai-image', 'general/g')).toBeUndefined();
+  });
 });
 
 describe('远端媒体目录长度合并', () => {
@@ -691,10 +753,10 @@ describe('万象 API 内置目录与连接身份', () => {
     expect(definition?.models?.filter((model) => model.category === 'text').map((model) => model.id)).toEqual([
       'gemini-3.8-flash', 'gemini-4-argon', 'gpt-6.1-sol', 'claude-opus-5-5',
       'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6-astra', 'gpt-6-sol', 'gpt-5.6-sol', 'gpt-5.6-terra',
-      'gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-3.1-pro',
+      'gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-3.1-pro', 'gemini-4-hydrogen-c1',
       'claude-sonnet-5-5', 'claude-fable-5-1', 'claude-haiku-5-5',
     ]);
-    expect(definition?.models).toHaveLength(52);
+    expect(definition?.models).toHaveLength(54);
     expect(definition?.models?.filter((model) => model.category === 'image').map((model) => model.id)).toEqual([...RELAYON_IMAGE_MODEL_IDS]);
     expect(definition?.models?.filter((model) => model.category === 'video').map((model) => model.id)).toEqual([...RELAYON_VIDEO_MODEL_IDS]);
     expect(definition?.models?.filter((model) => model.category === 'text').every((model) => model.executionProfile?.preset === 'openai-chat')).toBe(true);
@@ -708,11 +770,11 @@ describe('万象 API 内置目录与连接身份', () => {
       'Claudekiro号池', 'GPTpro号池', 'Gemini号池', 'default', 'image', 'video',
     ]);
     expect(getRelayonGroupPresetModels(RELAYON_MODEL_MANIFEST, 'Gemini号池').map(({ id }) => id)).toEqual([
-      'gemini-3.8-flash', 'gemini-4-argon', 'gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-3.1-pro',
+      'gemini-3.8-flash', 'gemini-4-argon', 'gemini-4-hydrogen', 'gemini-4-carbon', 'gemini-3.1-pro', 'gemini-4-hydrogen-c1',
     ]);
     expect(getRelayonGroupPresetModels(RELAYON_MODEL_MANIFEST, 'image').map(({ id }) => id)).toEqual([...RELAYON_IMAGE_MODEL_IDS]);
-    expect(getRelayonGroupPresetModels(RELAYON_MODEL_MANIFEST, 'video')).toHaveLength(13);
-    for (const id of ['minimax-h3', 'sd-2.0-c3', 'sd-2.5-c1', 'sd-2.5-c2', 'sd-2.5-c3']) {
+    expect(getRelayonGroupPresetModels(RELAYON_MODEL_MANIFEST, 'video')).toHaveLength(14);
+    for (const id of ['minimax-h3', 'sd-2.0-c3', 'sd-2.5-c1', 'sd-2.5-c2', 'sd-2.5-c3', 'sd-2.6-c3']) {
       expect(getRelayonGroupPresetModels(RELAYON_MODEL_MANIFEST, 'video').some((model) => model.id === id)).toBe(true);
       for (const group of ['image', 'default', 'GPTpro号池', 'Gemini号池', 'Claudekiro号池']) {
         expect(getRelayonGroupPresetModels(RELAYON_MODEL_MANIFEST, group).some((model) => model.id === id)).toBe(false);
@@ -746,8 +808,8 @@ describe('万象 API 内置目录与连接身份', () => {
     expect(fetchMock.mock.calls[1][1]).not.toHaveProperty('body');
   });
 
-  it('视频候选包含 2.5 C2／C3，只按 video 分组及当前 Key 实际权限启用', async () => {
-    const ids = ['minimax-h3', 'sd-2.0-c3', 'sd-2.5-c1', 'sd-2.5-c2', 'sd-2.5-c3'];
+  it('视频候选包含 2.5 C2／C3 和 2.6 C3，只按 video 分组及当前 Key 实际权限启用', async () => {
+    const ids = ['minimax-h3', 'sd-2.0-c3', 'sd-2.5-c1', 'sd-2.5-c2', 'sd-2.5-c3', 'sd-2.6-c3'];
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(jsonResponse({ data: ids.map((id) => ({ id })) }))
       .mockResolvedValueOnce(jsonResponse({ success: true, data: ids.map((id) => ({ model_name: id, enable_groups: ['video'] })) }));
@@ -761,7 +823,7 @@ describe('万象 API 内置目录与连接身份', () => {
     expect(fetchMock.mock.calls[1][1]).not.toHaveProperty('headers');
   });
 
-  it.each(['sd-2.5-c2', 'sd-2.5-c3'])('%s 未获当前 Key 开放时不从公开视频候选补入', async (id) => {
+  it.each(['sd-2.5-c2', 'sd-2.5-c3', 'sd-2.6-c3'])('%s 未获当前 Key 开放时不从公开视频候选补入', async (id) => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(jsonResponse({ data: [{ id: 'sd-2.5-c1' }] }))
       .mockResolvedValueOnce(jsonResponse({ success: true, data: ['sd-2.5-c1', id]
@@ -824,7 +886,7 @@ describe('万象 API 内置目录与连接身份', () => {
       method: 'GET', headers: expect.objectContaining({ Authorization: 'Bearer alias-fixture-key' }),
     }));
     expect(result).toMatchObject({ source: 'remote', resolvedBaseUrl: 'https://relayonapi.com/v1' });
-    expect(result.models).toHaveLength(52);
+    expect(result.models).toHaveLength(54);
     expect(result.models).toEqual(expect.arrayContaining(RELAYON_MODEL_MANIFEST.map((model) => ({
       ...model, provider: 'relayon-alias',
     }))));
@@ -850,7 +912,7 @@ describe('万象 API 内置目录与连接身份', () => {
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
     const definition = getProviderDefinition('relayonapi');
-    expect(definition?.models).toHaveLength(52);
+    expect(definition?.models).toHaveLength(54);
     await expect(fetchProviderModelCatalog({ providerId: 'relayonapi',
       config: { name: '万象', catalogId: 'relayonapi', apiKey: '' },
       fallbackModels: [...RELAYON_MODEL_MANIFEST] })).rejects.toThrow();
@@ -956,6 +1018,140 @@ describe('即梦登录后的模型目录与选择', () => {
       expect(getConfiguredModelGroups(hiddenConfig, 'ai-video')).toEqual([]);
       expect(getMediaModelOptions([], hiddenConfig).filter((model) => model.mediaKind === 'video')).toEqual([]);
     }
+  });
+});
+
+describe('内置媒体型号的完整标识', () => {
+  it.each([
+    ['image', 'gpt-image-2', 'gptimage-2'], ['audio', 'gpt-4o-mini-tts', 'GPT-4o-mini-tts'],
+    ['video', 'kling-v3', 'kling/v3'],
+  ] as const)('%s 目录区分 %s 和 %s，并保留旧别名', (category, id, other) => {
+    const raw = { id, category, name: '原项', provider: 'apimart' };
+    const near = { ...raw, id: 'apimart/' + other, name: '另一项' };
+    const get = (selectedModels: ProviderModelSelection[], catalogModels?: ProviderModelSelection[]) => getMediaModelOptions([], {
+      providers: { apimart: { name: '测试', apiKey: 'fixture', selectedModels, catalogModels } },
+    }).filter((m) => m.mediaKind === category).map((m) => m.value);
+    const original = 'apimart/' + id;
+    expect(get([near])).toEqual([original]);
+    expect(get([near], [raw, near])).toEqual([near.id]);
+    expect(get([near, raw]).sort()).toEqual([original, near.id].sort());
+    expect(get([{ ...raw, category: 'text', categoryManual: true }, near])).toEqual([near.id]);
+  });
+});
+
+describe('内置文本目录中的相近型号', () => {
+  it.each([
+    ['qa-ml-3.2', 'qa-ml-32'], ['acme/alpha', 'acmealpha'], ['Test', 'test'], ['天青', '云白'],
+    ['gemini-3.8-flash', 'gemini-38-flash'],
+  ])('%s 与 %s 分别保留窗口、识图限制和勾选', (id, otherId) => {
+    const item = (raw: string, contextWindow: number, image: boolean): ProviderModelSelection => ({
+      id: raw, name: raw, provider: 'apimart', category: 'text', categoryManual: true, contextWindow,
+      inputModalities: image ? ['text', 'image'] : ['text'],
+    });
+    const left = item('apimart/' + id, 11_400, false);
+    const right = item(otherId, 21_300, true);
+    const both = [left, right];
+    const inspect = (selectedModels: ProviderModelSelection[], catalogModels?: ProviderModelSelection[]) => {
+      const config = { providers: { apimart: { name: '本地', apiKey: 'fixture', selectedModels, catalogModels } } };
+      const node = getConfiguredModelGroups(config, 'ai-text');
+      expect(getAssistantTextModelGroups(config)).toEqual(node);
+      const options = node.flatMap((group) => group.models);
+      expect(new Set(options.map((m) => m.value)).size).toBe(options.length);
+      return Object.fromEntries(options.map((m) => [m.value, [m.contextWindow, m.inputModalities]]));
+    };
+    const first = { ['apimart/' + id]: [11_400, ['text']] };
+    const second = { ['apimart/' + otherId]: [21_300, ['text', 'image']] };
+    expect(inspect(both)).toEqual({ ...first, ...second });
+    expect(inspect([right, left], both)).toEqual({ ...first, ...second });
+    expect(inspect([right], both)).toEqual(second);
+    expect(inspect([left], both)).toEqual(first);
+    expect(inspect([{ ...left, category: 'image' }, right])).toEqual(second);
+  });
+
+  it('同一个型号带厂商前缀时不算两个 ID，目录未区分别名时仍恢复原选项', () => {
+    const model: ProviderModelSelection = { id: 'GEMINI_3.8_FLASH', name: '旧名', provider: 'apimart',
+      category: 'text', contextWindow: 8_333, inputModalities: ['text'] };
+    const catalogModels = ['gemini-3.8-flash', 'apimart/gemini-3.8-flash'].map((id) => ({ ...model, id }));
+    const config = { providers: { apimart: { name: '本地', apiKey: 'fixture', selectedModels: [model], catalogModels } } };
+    expect(getAssistantTextModelGroups(config)[0].models).toEqual([
+      expect.objectContaining({ value: 'apimart/gemini-3.8-flash', contextWindow: 8_333, inputModalities: ['text'] }),
+    ]);
+  });
+});
+
+describe('文本模型的节点分类开关', () => {
+  it('保留对话中已启用的内置和通用项，节点、退役连接及其它分类仍按原规则过滤', () => {
+    const config: AppConfig = { theme: 'dark', providers: {
+      apimart: { name: '内置', apiKey: 'fixture', visibleModelCategories: [], selectedModels: [
+        { provider: 'apimart', id: 'added-text', category: 'text', name: '隐藏节点菜单', contextWindow: 4_600 },
+        { provider: 'apimart', id: 'added-image', category: 'image', name: '仅图片' },
+      ] },
+      grsai: { name: '已取消勾选', apiKey: 'fixture', selectedModels: [], visibleModelCategories: [] },
+      external: { name: '通用', apiKey: 'fixture', catalogId: 'custom-openai', visibleModelCategories: ['image'] },
+      retired: { name: '退役', apiKey: 'fixture', catalogId: 'sora2u' },
+    }, generalModels: [
+      { id: 'text', category: 'text', modelId: 'vendor', name: '通用', providerConfigId: 'external' },
+      { id: 'image', category: 'image', modelId: 'image', name: '图片', providerConfigId: 'external' },
+      { id: 'retired', category: 'text', modelId: 'off', name: '退役', providerConfigId: 'retired' },
+      { id: 'missing', category: 'text', modelId: 'gone', name: '已删除', providerConfigId: 'absent' },
+    ] };
+    const original = structuredClone(config);
+    expect(getConfiguredModelGroups(config, 'ai-text')).toEqual([]);
+    expect(getConfiguredModelGroups(config, 'ai-image')).toEqual([]);
+    expect(getGeneralModelGroups(config.generalModels!, config, 'ai-text')).toEqual([]);
+    const assistant = getAssistantTextModelGroups(config, config.generalModels);
+    expect(assistant.flatMap((g) => g.models.map((m) => m.value))).toEqual(['apimart/added-text', 'general/text']);
+    expect(getAssistantTextModelGroups(config).flatMap((g) => g.models)).toMatchObject([
+      { value: 'apimart/added-text', contextWindow: 4_600 },
+    ]);
+    expect(config).toEqual(original);
+  });
+});
+
+describe('内置文本模型的手动上下文窗口', () => {
+  it('区分连接中的同名模型，合并内置项和新增项并排除媒体残留字段', () => {
+    const config = { ...useAppStore.getInitialState().config, generalModels: [],
+      providers: Object.fromEntries(['apimart', 'grsai'].map((provider, i) => {
+        const selectedModels: ProviderModelSelection[] = [
+          { provider, id: 'gemini-3.8-flash', name: '内置', category: 'text', contextWindow: 17_000 + i },
+          { provider, id: 'added-text', name: '增加', category: 'text', contextWindow: 3_000 + i },
+          { provider, id: 'added-image', name: '图像', category: 'image', contextWindow: 6_000 },
+        ];
+        return [provider, { name: provider, apiKey: 'fixture', selectedModels }];
+      })) };
+    const options = getConfiguredModelGroups(config, 'ai-text').flatMap((group) => group.models);
+    expect(Object.fromEntries(options.map((m) => [m.value, m.contextWindow]))).toEqual({
+      'apimart/gemini-3.8-flash': 17_000, 'apimart/added-text': 3_000,
+      'grsai/gemini-3.8-flash': 17_001, 'grsai/added-text': 3_001,
+    });
+    const images = getConfiguredModelGroups(config, 'ai-image').flatMap((group) => group.models);
+    expect(images).toHaveLength(2);
+    expect(images.every((item) => !('contextWindow' in item))).toBe(true);
+  });
+});
+
+describe('内置模型手动改分类', () => {
+  it.each([
+    ['apimart', 'gemini-3.8-flash', 'text', 'image'],
+    ['apimart', 'gpt-4o-mini-tts', 'audio', 'video'],
+    ['volcengine', 'doubao-seedance-2-0-260128', 'video', 'text'],
+    ['grsai', 'gpt-image-2', 'image', 'audio'],
+  ] as const)('%s 的 %s 从 %s 改为 %s 后只保留新分类', (provider, id, before, after) => {
+    const model: ProviderModelSelection = { provider, id, name: id, category: after, categoryManual: true };
+    const config = { ...useAppStore.getInitialState().config, generalModels: [],
+      providers: { [provider]: { name: provider, apiKey: 'fixture', selectedModels: [model] } } };
+    const ref = `${provider}/${id}`;
+    const options = (kind: ProviderModelSelection['category']) => getConfiguredModelGroups(config, `ai-${kind}`)
+      .flatMap((group) => group.models.filter((item) => item.value === ref));
+    expect(options(before)).toEqual([]);
+    expect(options(after)).toHaveLength(1);
+    if (after === 'image') expect(getConfiguredModelGroups(config, 'ai-panorama')[0]?.models[0]?.value).toBe(ref);
+    const chat = buildChatModelCatalog({ config, workflows: [] });
+    expect(chat.assistantModelGroups.some((group) => group.models.some((item) => item.value === ref))).toBe(after === 'text');
+    expect(chat.mediaModelOptions.filter((item) => item.value === ref).map((item) => item.mediaKind))
+      .toEqual(after === 'text' ? [] : [after]);
+    expect(getConfiguredModelGroups(config, `ai-${before}`, defaultModelGroups, { filterSelectedModels: false })
+      .some((group) => group.models.some((item) => item.value === ref))).toBe(true);
   });
 });
 
@@ -1108,10 +1304,14 @@ describe('providerCatalogService 模型分类推断', () => {
       .map((model) => ({ id: model.value.slice('grsai/'.length), name: model.label,
         category: model.nodeTypes.includes('ai-video') ? 'video' as const : model.nodeTypes.includes('ai-image') ? 'image' as const : 'text' as const,
         provider: 'grsai' }));
+    for (const id of ['gpt-5.6-terra', 'gpt-6.1-terra']) fallbackModels.push({ id, name: id, category: 'text', provider: 'grsai' });
     const result = await fetchProviderModelCatalog({ providerId: 'grsai',
       config: { name: 'GRSAI', apiKey: 'test-key' }, fallbackModels });
     expect(result.source).toBe('local-manifest');
     expect(fetchMock).not.toHaveBeenCalled();
+    expect(result.models.some(({ id }) => ['gpt-5.6-terra', 'gpt-6.1-terra'].includes(id))).toBe(false);
+    expect(result.models.find(({ id }) => id === 'gpt-6.3-astra')?.executionProfile).toEqual({ preset: 'openai-chat' });
+    expect(result.models.find(({ id }) => id === 'happywan')?.videoCapability).toMatchObject({ maxDuration: 45, maxImageReferences: 50 });
     expect(result.models.find((model) => model.id === 'gpt-6-astra')?.executionProfile).toEqual({ preset: 'openai-chat' });
     expect(result.models.find((model) => model.id === 'minimax-h3')?.videoCapability).toMatchObject({ resolutions: ['480p', '768p', '1080p'], maxVideoReferences: 0 });
     expect(result.models.find((model) => model.id === 'gpt-image-2.5-flare')?.description).toBe('支持 1K/2K/4K');
@@ -1210,15 +1410,26 @@ describe('providerCatalogService 模型分类推断', () => {
     expect(result.models.every((model) => availableIds.includes(model.id) || musicIds.has(model.id))).toBe(true);
   });
 
+  it('APIMart 目录按当前 Key 保留已开通的文字和图片，不填充同系列视频', async () => {
+    const ids = ['gpt-6.3-astra', 'MiniMax-M4', 'flux-3.1-image'];
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(jsonResponse({ data: ids.map((id) => ({ id })) })));
+    const result = await fetchProviderModelCatalog({
+      providerId: 'apimart', config: { name: 'APIMart', apiKey: 'test-key', baseUrl: 'https://api.apimart.ai' },
+    });
+    expect(result.models.map((model) => model.id).sort()).toEqual([...ids].sort());
+    expect(result.models.find((model) => model.id === 'flux-3.1-image')?.category).toBe('image');
+    expect(result.models.filter((model) => model.category === 'text')).toHaveLength(2);
+  });
+
   it('新视频型号在远端目录中保持视频分类，不补入 Key 未开放的型号', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(jsonResponse({
-      data: ['happyhorse-1.0', 'happyhorse-1.1', 'wan3.0-video', 'flux-3-video'].map((id) => ({ id })),
+      data: ['happyhorse-1.0', 'happyhorse-1.1', 'wan3.0-video', 'flux-3-video', 'kling-v4.5-preview', 'seedance-2-6', 'flux-3.1-video'].map((id) => ({ id })),
     })));
     const result = await fetchProviderModelCatalog({
       providerId: 'apimart',
       config: { name: 'APIMart', apiKey: 'test-key', baseUrl: 'https://api.apimart.ai' },
     });
-    expect(result.models).toHaveLength(4);
+    expect(result.models).toHaveLength(7);
     expect(result.models.every((model) => model.category === 'video')).toBe(true);
   });
 

@@ -9,16 +9,17 @@ import { fetchNodeInputSpecs } from '../../comfyWorkflow/comfyWorkflowService';
 import { comfyWorkflowParameterKey, loadComfyWorkflowParameters } from '../../comfyWorkflow/comfyWorkflowParameters';
 import { isRunningHubWorkflow, isCloudWorkflow, mediaProviderConfigId, workflowExecution } from '../../workflowExecutionService';
 import { AUTODL_H3_WORKFLOW, validateWorkflowApiManifest, resolveWorkflowApiInputValues } from '../../workflowApi/autodlWorkflowManifest';
-import { completeWorkflowApiNodeTask, workflowApiConnection } from '../../workflowApi/workflowApiAdapter';
+import { workflowApiConnection } from '../../workflowApi/workflowApiAdapter';
 import { getRunningHubModel, parseRunningHubModelParameter } from '../../ai/providers/runninghubModelManifest';
 import { DREAMINA_IMAGE_RATIOS, getDreaminaImageModel } from '../../ai/dreaminaModels';
 import { getImageCapability, resolveImageParameterCapability, type ImageCapability } from '../../ai/mediaModelCapabilities';
+import { hasPendingMessageTask } from '../../ai/mediaTaskReceipt';
+import { reserveMediaMessage } from '../../ai/mediaSubmissionGuard';
 import { assertSafeMediaParameterStrings } from '../../ai/modelCapabilityValidation';
 import type { ImageOutputParameters } from '../../../types/aiTypes';
 import { pickImageOutputParameters, resolveConfiguredImageOutput, resolveImageOutputCapability } from '../../ai/imageOutputParameters';
 import { resolveVideoModelCapability } from '../../ai/videoModelCapabilityResolver';
 import { resolveRunningHubParameters, runningHubParameterKey } from '../../runninghubWorkflowService';
-import { completeRunningHubNodeTask } from '../../ai/providers/runninghubWorkflow';
 import type {
   AudioGenerationPurpose,
   MediaDeliveryMode,
@@ -30,10 +31,12 @@ import {
   findMediaModelOption,
   getMediaModelOptions,
 } from '../../ai/modelCatalog';
+import { resolveGeneralModelEndpoint } from '../../ai/helpers';
 import {
   extractModelMention,
   MEDIA_PERSIST_FAILED_MESSAGE,
   runMediaGeneration,
+  preservePreviousAgentMedia,
   deliverMediaMessageGroup,
   isMediaDeliveryGroup,
   mediaDeliveryResults,
@@ -44,6 +47,7 @@ import { canResumeMediaTask, getPendingTasksForProject, isMediaTaskPausedError, 
 import { completeCanvasDerivation, isCanvasDerivationFresh } from '../../canvasDerivationGuard';
 import { recordMcpOperationProgress } from '../../mcp/mcpOperationService';
 import { generationInputSnapshot } from '../canvasNodeVersion';
+import { usesProjectVideoDefaults } from '../mediaVideoDefaults';
 import { captureLegacyCanvasContext, isProjectExpectedContextCurrent } from '../../projectExecutionContext';
 import { listNativeMediaTasks, type NativeMediaTaskRecord } from '../../indexedDb/nativeMediaTaskRepository';
 import { nativeImageBatchSummary } from '../../ai/nativeMedia/nativeImageBatch';
@@ -175,7 +179,7 @@ function resolveMediaToolDimensions(input: GenerateMediaInput, projectId: string
 
 function resolveMediaToolInput(
   input: GenerateMediaInput,
-  context: { projectId: string; mode: string; conversationId: string },
+  context: Pick<AgentToolContext, 'projectId' | 'conversationId' | 'taskId' | 'mode'>,
 ): GenerateMediaInput {
   assertSafeMediaParameterStrings(input);
   let characterPreset: Pick<GenerateMediaInput, 'prompt' | 'aspectRatio'> | undefined;
@@ -195,14 +199,20 @@ function resolveMediaToolInput(
     (project) => project.id === context.projectId,
   )?.settings;
   const defaultModel = projectSettings?.defaultModels?.[input.kind];
-  let modelRef = input.modelRef ?? defaultModel;
-  if (!input.modelRef && context.mode === 'autonomous' && projectSettings?.modelAutoRouting) {
+  // 工具省略 modelRef 时先绑定本轮用户选择。显式冲突留给 authorize 拒绝。
+  const task = input.modelRef === undefined ? store.agentTasks.find((item) =>
+    item.id === context.taskId && item.projectId === context.projectId && item.conversationId === context.conversationId,
+  ) : undefined;
+  const requestedModel = input.modelRef ?? (task && extractModelMention(task.goal));
+  let modelRef = requestedModel ?? defaultModel;
+  if (!requestedModel && context.mode === 'autonomous' && projectSettings?.modelAutoRouting) {
     const terms = input.prompt.toLowerCase().split(/[\s,，。;；、/]+/).filter((term) => term.length >= 2);
     const options = getMediaModelOptions(
       store.config.generalModels ?? [],
       store.config,
       store.workflows,
-    ).filter((option) => option.mediaKind === input.kind);
+    ).filter((option) => option.mediaKind === input.kind
+      && (input.kind !== 'audio' || !input.audioPurpose || !option.audioPurpose || option.audioPurpose === input.audioPurpose));
     const ranked = options.map((option) => {
       const description = `${option.label} ${option.description ?? ''}`.toLowerCase();
       const relevance = terms.reduce((score, term) => score + (description.includes(term) ? 1 : 0), 0);
@@ -228,29 +238,13 @@ function resolveMediaToolInput(
       ...(resolution !== undefined ? { resolution } : {}),
     };
   }
-  if (input.kind !== 'video') return resolved;
-  const selectedModel = modelRef
-    ? findMediaModelOption(
-      modelRef,
-      store.config.generalModels ?? [],
-      store.config,
-      store.workflows,
-    )
-    : undefined;
-  // 自定义 API 的缺省值由该模型 capability / 上游接口决定，不能套用项目里为内置模型
-  // 保存的 16:9、1080p、10 秒等偏好；森之灵的时长由 CLI 模型能力决定，同样不能套用
-  // 项目的 15 秒默认值。用户本轮显式传入的值已经保留在 resolved 中。
-  if (selectedModel?.provider === 'general' && !selectedModel.workflowId) return resolved;
-  if (selectedModel && ['runninghubwf', 'runninghub', 'workflow-api'].includes(selectedModel.provider)) return resolved;
-  const withProjectDefaults = {
-    ...resolved,
-    aspectRatio: input.aspectRatio ?? projectSettings?.generation?.videoAspectRatio,
-    resolution: input.resolution ?? projectSettings?.generation?.videoResolution,
-    duration: input.duration
-      ?? (selectedModel?.provider === 'seedling' ? undefined : projectSettings?.generation?.videoDuration),
-  };
-  assertSafeMediaParameterStrings(withProjectDefaults);
-  return withProjectDefaults;
+  if (input.kind !== 'video' || !usesProjectVideoDefaults(modelRef, store)) return resolved;
+  const defaults = projectSettings?.generation;
+  if (defaults?.videoAspectRatio !== undefined) resolved.aspectRatio ??= defaults.videoAspectRatio;
+  if (defaults?.videoResolution !== undefined) resolved.resolution ??= defaults.videoResolution;
+  if (defaults?.videoDuration !== undefined) resolved.duration ??= defaults.videoDuration;
+  assertSafeMediaParameterStrings(resolved);
+  return resolved;
 }
 
 function nodeMediaKind(nodeId: string): MediaKind | undefined {
@@ -656,7 +650,10 @@ export function registerMediaAgentTools(): Array<() => void> {
       resolveInput: resolveMediaToolInput,
       authorize: (context, input) => {
         const store = useAppStore.getState();
-        if ((context.executionContext ?? context.projectScope)?.modelGeneration === 1) {
+        // 协作审批先让用户选模型，选定后 resolveApprovalSelection 会重新校验授权。
+        const awaitingSelection = context.mode === 'collaborative' && input.modelRef === undefined
+          && !context.mcpSessionId && context.conversationId !== `mcp-control-${context.projectId}`;
+        if (!awaitingSelection && (context.executionContext ?? context.projectScope)?.modelGeneration === 1) {
           const option = input.modelRef ? findMediaModelOption(input.modelRef, store.config.generalModels ?? [], store.config, store.workflows) : undefined;
           const generalModel = store.config.generalModels?.find((model) => model.id === input.modelRef?.replace(/^general\//, ''));
           const supported = !!option && supportsNativeMediaProtocol(input.kind, option.provider, option.workflowId, store.workflows);
@@ -751,7 +748,7 @@ export function registerMediaAgentTools(): Array<() => void> {
             const provider = generalModel
               ? store.config.providers[generalModel.providerConfigId]
               : undefined;
-            if (!generalModel?.modelId || !provider?.baseUrl) {
+            if (!generalModel?.modelId || !resolveGeneralModelEndpoint(generalModel.providerConfigId, provider)?.baseUrl) {
               return { allowed: false, reason: `模型“${option.label}”的接口配置不完整` };
             }
           } else if (option.provider === 'dreamina') {
@@ -843,8 +840,16 @@ export function registerMediaAgentTools(): Array<() => void> {
             errorCode: 'AGENT_MEDIA_MESSAGE_NOT_FOUND',
           };
         }
-        if (store.projectExecutionContext?.modelGeneration === 1
-          && store.messages.some((message) => message.id === assistantMessageId && (message.mediaResult || message.archiveMedia))) {
+        const messageAvailable = () => {
+          const current = useAppStore.getState();
+          return current.currentProjectId === context.projectId && current.messages.some((message) =>
+            message.id === assistantMessageId && message.agentTaskId === context.taskId && message.role === 'assistant'
+              && message.conversationId === context.conversationId && !message.mediaResult && !message.archiveMedia);
+        };
+        const previousMessage = store.messages.find((message) => message.id === assistantMessageId
+          && message.conversationId === context.conversationId && message.agentTaskId === context.taskId);
+        if (!previousMessage || previousMessage.archiveMedia || previousMessage.mediaResult
+          && (store.projectExecutionContext?.modelGeneration === 1 || previousMessage.mediaResult.persistence === 'failed')) {
           return { status: 'error', summary: '此消息已有媒体产物，请从新消息发起生成', modelContent: '原产物保留，未提交新的生成请求。', errorCode: 'AGENT_MEDIA_SLOT_OCCUPIED' };
         }
 
@@ -901,7 +906,22 @@ export function registerMediaAgentTools(): Array<() => void> {
             throw new Error('媒体操作的项目、消息或画布租约已变化，请只读核实');
           }
         };
+        const mediaContext = { projectId: context.projectId, conversationId: context.conversationId,
+          messageId: assistantMessageId, deliveryMode: input.deliveryMode };
+        const release = reserveMediaMessage(mediaContext);
+        if (!release) return { status: 'error', summary: '原消息正在处理媒体任务', modelContent: '未重复提交，请等待原任务。',
+          errorCode: 'AGENT_MEDIA_SLOT_OCCUPIED' };
         try {
+          if (!originalNativeContext && hasPendingMessageTask(getPendingTasksForProject(context.projectId), assistantMessageId)) {
+            return { status: 'error', summary: '原消息已有待取回的任务', modelContent: '请核对原回执，勿再次生成。',
+              errorCode: 'AGENT_MEDIA_RECOVERY_PENDING' };
+          }
+          if (previousMessage.mediaResult) {
+            if (tracksOperation) return { status: 'error', summary: '原操作已有媒体产物',
+              modelContent: '请读取原操作回执，未重复生成。', errorCode: 'AGENT_MEDIA_SLOT_OCCUPIED' };
+            await preservePreviousAgentMedia(previousMessage, context.projectId, context.signal);
+          }
+          if (!messageAvailable()) throw new Error('原消息已变化，未提交请求');
           if (tracksOperation) {
             // 占位本身也是写入；先留下消息身份，不能在持久化失败后继续创建或提交。
             await recordMcpOperationProgress(context.taskId, { mediaStage: 'preparing', messageId: assistantMessageId, persistence: 'pending' });
@@ -938,7 +958,7 @@ export function registerMediaAgentTools(): Array<() => void> {
             context.projectId,
             context.signal,
             targetNodeId,
-            { projectId: context.projectId, conversationId: context.conversationId, messageId: assistantMessageId, deliveryMode: input.deliveryMode },
+            mediaContext,
           );
           generatedArtifact = result;
           if (tracksOperation) {
@@ -955,6 +975,7 @@ export function registerMediaAgentTools(): Array<() => void> {
             throw new DOMException('请求已取消', 'AbortError');
           }
           const currentStore = useAppStore.getState();
+          if (!messageAvailable()) throw new Error('原媒体消息已变化，未覆盖现有内容');
           if (isMediaDeliveryGroup(result)) {
             let grouped: Awaited<ReturnType<typeof deliverMediaMessageGroup>>;
             try {
@@ -994,7 +1015,6 @@ export function registerMediaAgentTools(): Array<() => void> {
           deliveredToCanvas = nodeCreated;
           if (nodeCreated && targetNodeId && ['runninghubwf', 'runninghub'].includes(result.provider)) {
             currentStore.updateNodeDataTransient(targetNodeId, { runninghubOutputs: result.runninghubOutputs });
-            completeRunningHubNodeTask(targetNodeId);
           }
           currentStore.updateMessage(assistantMessageId, {
             mediaResult: result,
@@ -1005,13 +1025,11 @@ export function registerMediaAgentTools(): Array<() => void> {
             canvasError: targetNodeId && !nodeCreated
               ? MEDIA_PLACEHOLDER_STALE_ERROR
               : undefined,
-          });
-          await completeMediaMessageDelivery(assistantMessageId, result, !targetNodeId || nodeCreated);
-          if (!targetNodeId && ['runninghubwf', 'runninghub'].includes(result.provider)) completeRunningHubNodeTask(`runninghub-message-${assistantMessageId}`);
-          if (result.workflowApiTaskId && (!targetNodeId || nodeCreated)) {
-            if (targetNodeId) currentStore.updateNodeDataTransient(targetNodeId, { workflowApiOutputs: result.workflowApiOutputs });
-            completeWorkflowApiNodeTask(targetNodeId ?? `workflow-api-message-${assistantMessageId}`, result.workflowApiTaskId);
+          }, result.taskReceipt && result.persistence !== 'failed' && (!targetNodeId || nodeCreated) ? { persistence: 'manual' } : undefined);
+          if (targetNodeId && nodeCreated && result.workflowApiTaskId) {
+            currentStore.updateNodeDataTransient(targetNodeId, { workflowApiOutputs: result.workflowApiOutputs });
           }
+          await completeMediaMessageDelivery(assistantMessageId, result, !targetNodeId || nodeCreated);
           // 落盘失败时产物只有临时地址，必须让用户和模型都看到，而不是报告纯成功
           const unsaved = result.persistence === 'failed';
           const deliveryPending = Boolean(result.taskReceipt && getPendingTasksForProject(context.projectId).some((task) =>
@@ -1134,8 +1152,7 @@ export function registerMediaAgentTools(): Array<() => void> {
             // 生成后的取消、租约变化或回执异常不能抹掉产物，也不能清除原媒体恢复身份。
             const current = useAppStore.getState();
             if (placeholderLifecycle && !deliveredToCanvas) failMediaPlaceholderLifecycle(placeholderLifecycle, MEDIA_PLACEHOLDER_STALE_ERROR);
-            if (current.currentProjectId === context.projectId && current.messages.some((message) =>
-              message.id === assistantMessageId && message.conversationId === context.conversationId)) {
+            if (messageAvailable()) {
               current.updateMessage(assistantMessageId, { mediaResult: generatedArtifact, mediaStatus: 'succeeded',
                 canvasStatus: targetNodeId ? deliveredToCanvas ? 'created' : 'failed' : 'none', canvasNodeId: targetNodeId,
                 canvasError: targetNodeId && !deliveredToCanvas ? MEDIA_PLACEHOLDER_STALE_ERROR : undefined });
@@ -1157,6 +1174,14 @@ export function registerMediaAgentTools(): Array<() => void> {
             ? '已停止本地跟踪；供应商未确认远端取消，任务可能继续并产生费用'
             : error instanceof Error ? error.message : '未知错误';
           const currentStore = useAppStore.getState();
+          if (!messageAvailable()) {
+            if (placeholderLifecycle) completeCanvasDerivation(placeholderLifecycle.guard);
+            const errorCode = enteredGeneration ? 'AGENT_MEDIA_RESULT_UNCONFIRMED' : 'AGENT_MEDIA_NOT_STARTED';
+            if (tracksOperation) await recordMcpOperationProgress(context.taskId, {
+              phase: enteredGeneration ? 'unknown' : 'failed', errorCode,
+            }).catch(() => undefined);
+            return { status: 'error', summary: '原媒体消息已变化，未覆盖原内容', modelContent: '请先核对原任务，勿重新提交。', errorCode };
+          }
           if (placeholderLifecycle && recoverable) completeCanvasDerivation(placeholderLifecycle.guard);
           else if (placeholderLifecycle) failMediaPlaceholderLifecycle(placeholderLifecycle, message);
           else if (targetNodeId) currentStore.failMediaPlaceholder(targetNodeId, message);
@@ -1179,7 +1204,7 @@ export function registerMediaAgentTools(): Array<() => void> {
               ? 'AGENT_MEDIA_TRACKING_STOPPED'
               : recoverable ? 'AGENT_MEDIA_RECOVERY_PENDING' : 'AGENT_MEDIA_GENERATION_FAILED',
           };
-        }
+        } finally { release(); }
       },
     }),
   ];

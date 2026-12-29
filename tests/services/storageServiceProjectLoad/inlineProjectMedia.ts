@@ -1,18 +1,17 @@
 import { expect, it } from 'vitest';
+import { initialModelView } from '../../../src/types/model3d';
 import { IDBFactory } from 'fake-indexeddb';
-import { getProjectById, saveProjectToDb } from '../../../src/services/indexedDbService';
 import {
-  loadProjectData,
   restoreProjectRecord,
-  saveProject,
   serializeProjectRecord,
   type ProjectSaveData,
 } from '../../../src/services/storageService';
 import type { BaseNodeData } from '../../../src/types';
 import { createNativeProject, readNativeProjectCapture, saveNativeProjectView } from '../../../src/services/indexedDb/nativeProjectRepository';
-import type { ProjectLoadMocks } from '../storageServiceProjectLoad.test';
+import type { ProjectLoadMocks, projectLoadHarness } from '../storageServiceProjectLoad.test';
 
-export function registerInlineMediaTests(mocks: ProjectLoadMocks) {
+export function registerInlineMediaTests(mocks: ProjectLoadMocks, harness: typeof projectLoadHarness) {
+  const { getProjectById, loadProjectData, saveProject, saveProjectToDb } = harness;
   it('moves legacy inline generated media to a project file before saving', async () => {
     mocks.exists.mockResolvedValueOnce(false).mockResolvedValue(true);
     mocks.identifyAsset.mockImplementation(async (path: string) => ({
@@ -72,6 +71,33 @@ export function registerInlineMediaTests(mocks: ProjectLoadMocks) {
       { source: 'save-materialization', projectId: record.id },
     ]));
     expect(record.nodes).toMatchObject([{ data: { mattingMask: 'data:image/png;base64,AQID' } }]);
+  });
+
+  it('3D 机位与仅供显示的封面经过项目序列化、持久化和恢复，不成为图片引用', async () => {
+    const factory = new IDBFactory();
+    const initial = await createNativeProject({ name: '3D',
+      projectId: 'p2-11111111-1111-4111-8111-111111111111', canvasId: 'c2-22222222-2222-4222-8222-222222222222' }, { factory });
+    const model3d = { binding: { kind: 'glb', modelId: 'box', revision: 'a'.repeat(64) },
+      view: initialModelView('9:16'), bookmarks: [{ view: initialModelView('16:9') }] };
+    mocks.getNativeProjectOwner.mockReturnValue(initial.project.id);
+    mocks.nativeSelection.mockResolvedValue({ project: initial.project, canvas: initial.canvas });
+    mocks.exists.mockResolvedValue(true);
+    mocks.identifyAsset.mockResolvedValue({ assetId: 'cover-id', relativePath: 'cover.png' });
+    const serialized = await serializeProjectRecord({ id: initial.canvas!.id, name: '3D', createdAt: 1, updatedAt: 2,
+      edges: [], nodes: [{ id: 'node', type: 'ai-3d', position: { x: 1, y: 1 }, data: {
+        label: '模型', type: 'ai-3d', model3d, filePath: '/project/data/cover.png', role: 'source' } }] });
+    expect(JSON.stringify(serialized.nodes)).not.toContain('/project/data/');
+    expect(serialized.nodes).toMatchObject([{ data: { relativePath: 'cover.png', model3d } }]);
+    await saveNativeProjectView({ projectId: initial.project.id, expectedProjectEpoch: initial.project.epoch,
+      canvasId: initial.canvas!.id, episodeId: null, expectedCanvasEpoch: initial.canvas!.epoch,
+      expectedCanvasRevision: initial.canvas!.revision,
+      document: { nodes: serialized.nodes as unknown[], edges: [], groups: [] } }, { factory });
+    const capture = await readNativeProjectCapture(initial.project.id, { factory });
+    const restored = await restoreProjectRecord({ ...serialized, nodes: capture!.aggregate.canvases[0].nodes });
+    const [{ data }] = restored.nodes as { data: BaseNodeData }[];
+    expect(data).toMatchObject({ model3d, filePath: '/project/data/cover.png' });
+    expect(data.imageUrl).toBeUndefined();
+    expect(data.thumbnailUrl).toBeUndefined();
   });
 
   it('新项目扩图垫图独立落盘并可保存重开，不替换结果媒体或增加素材节点', async () => {
@@ -224,7 +250,7 @@ export function registerInlineMediaTests(mocks: ProjectLoadMocks) {
     expect(await getProjectById(projectId)).toMatchObject(original);
   });
 
-  it('automatically migrates inline media when an existing project is loaded', async () => {
+  it('materializes inline video media on save and restores it on reload', async () => {
     mocks.exists.mockResolvedValueOnce(false).mockResolvedValue(true);
     mocks.identifyAsset.mockImplementation(async (path: string) => ({
       assetId: 'asset-loaded',
@@ -232,16 +258,16 @@ export function registerInlineMediaTests(mocks: ProjectLoadMocks) {
     }));
     const projectId = `project-inline-load-${Date.now()}`;
     const inline = 'data:video/mp4;base64,AQID';
-    await saveProjectToDb({
+    await saveProject({
       id: projectId,
-      name: 'Legacy inline video',
+      name: 'Inline video',
       createdAt: 1,
       updatedAt: 2,
       nodes: [{
         id: 'video-node',
         data: {
           type: 'ai-video',
-          label: '旧生成视频',
+          label: '生成视频',
           videoUrl: inline,
           sourceUrl: inline,
           output: inline,

@@ -6,13 +6,26 @@ import { copyLocalFileStreamed, ensureProjectDataDir, getProjectDataDir, getRela
   type FileTransferOptions, type NativeMediaResultStaging } from '../../fileService';
 import { exists, lstat, mkdir, readDir, remove } from '@tauri-apps/plugin-fs';
 import { safeExchangePath } from '../../projectTransfer/projectExchangeDomain';
+import { verifyGeneratedImage } from '../../fs/generatedImageValidation';
 import { resolveUniqueDestPath } from '../../fs/core';
 import { withOriginalRootLock } from '../../fs/managedOriginal';
 import { mediaFileAllocationKey, retiredMediaPaths } from '../../indexedDb/mediaRelocations';
 import { isNativeMediaContentPath, isNativeMediaLocalResultPath, isNativeNamedMediaResult } from './nativeMediaContentPath';
+import type { FolderProjectOverview } from '../../projectStore/folderProjectRepository';
+import { projectStoreCommit, projectStoreRead } from '../../projectStore/client';
+import { ProjectStoreClientError } from '../../projectStore/types';
+import { mediaUpgradeForScope } from '../../projectStore/mediaMigration';
+import { ensureFolderRegistryLoaded, getConnectedFolderProjectId, isFolderStoreEnabled, resolveFolderProjectOwner,
+  withFolderMediaPublication } from '../../projectStore/registryCache';
+import { readVideoResultDirectory } from '../videoDownloadRecovery';
 
 type InspectRow = { path: string; bytes: number; sha256: string };
-type PublicationOptions = Pick<FileTransferOptions, 'signal' | 'assertCurrent'>;
+type PublicationOptions = Pick<FileTransferOptions, 'signal' | 'assertCurrent' | 'retryVideoDownload'>;
+
+function resultRoot(canvasId: string, options: PublicationOptions, ensure = false) {
+  const read = () => ensure ? ensureProjectDataDir(canvasId, { throwOnError: true }) : getProjectDataDir(canvasId);
+  return options.retryVideoDownload ? readVideoResultDirectory(read, options) : read();
+}
 type FileInfo = Awaited<ReturnType<typeof lstat>>;
 type StagedFile = { info: FileInfo; proof?: NativeMediaLocalResult };
 
@@ -34,29 +47,37 @@ function validInspection(rows: InspectRow[], relativePath: string): rows is [Ins
     && Number.isSafeInteger(rows[0].bytes) && rows[0].bytes > 0;
 }
 
-export async function readNativeMediaLocalResult(canvasId: string, expected: NativeMediaLocalResult): Promise<void> {
-  const root = await getProjectDataDir(canvasId);
+/** 仅受控目录内的检查明确返回空列表时，允许区分缺失与暂时不可读。 */
+export class NativeMediaResultMissingError extends Error {}
+
+export async function readNativeMediaLocalResult(canvasId: string, expected: NativeMediaLocalResult, options: PublicationOptions = {}): Promise<void> {
+  const root = await resultRoot(canvasId, options);
   if (!root || !isNativeMediaLocalResultPath(expected)) throw new Error('原同步产物缺少受控内容身份');
   const rows = await inspect(root, expected.relativePath);
+  if (rows.length === 0) throw new NativeMediaResultMissingError('原同步产物缺失或已变化，原操作保留，不会重新生成');
   if (rows.length !== 1 || rows[0].path !== expected.relativePath || rows[0].bytes !== expected.bytes
     || rows[0].sha256 !== expected.sha256) throw new Error('原同步产物缺失或已变化，原操作保留，不会重新生成');
+  if (expected.storage === 'project-root-image-v1' || 'category' in expected && expected.category === 'image') {
+    await verifyGeneratedImage(joinPath(root, expected.relativePath), options.signal);
+    await options.assertCurrent?.();
+  }
 }
 
-export async function isMissingNativeMediaLocalResult(canvasId: string, expected: NativeMediaLocalResult): Promise<boolean> {
-  const root = await getProjectDataDir(canvasId);
+export async function isMissingNativeMediaLocalResult(canvasId: string, expected: NativeMediaLocalResult, options: PublicationOptions = {}): Promise<boolean> {
+  const root = await resultRoot(canvasId, options);
   if (!root || !isNativeMediaLocalResultPath(expected)) throw new Error('原同步产物缺少受控内容身份');
   return (await inspect(root, expected.relativePath)).length === 0;
 }
 
 export async function captureNativeMediaLocalResult(canvasId: string, filePath: string,
-  storage?: NativeMediaLocalResultStorage, publicationKey?: string): Promise<NativeMediaLocalResult> {
-  const root = await getProjectDataDir(canvasId), relativePath = root && getRelativeAssetPath(filePath, root);
+  storage?: NativeMediaLocalResultStorage, publicationKey?: string, options: PublicationOptions = {}): Promise<NativeMediaLocalResult> {
+  const root = await resultRoot(canvasId, options), relativePath = root && getRelativeAssetPath(filePath, root);
   if (!root || !relativePath || safeExchangePath(relativePath) !== relativePath) throw new Error('同步结果尚未保存为原项目内容文件');
   const rows = await inspect(root, relativePath);
   if (!validInspection(rows, relativePath)) throw new Error('同步结果文件身份无法核验');
   const { bytes, sha256 } = rows[0];
   if (publicationKey !== undefined) {
-    const expected = await namedCheckpoint(publicationKey);
+    const expected = await namedCheckpoint(canvasId, publicationKey);
     if (!expected || expected.storage !== storage || expected.relativePath !== relativePath
       || expected.bytes !== bytes || expected.sha256 !== sha256) throw new Error('原候选文件已变化，未绑定到原任务');
   }
@@ -123,10 +144,67 @@ const publications = new Map<string, Promise<NativeMediaLocalResult>>();
 
 // A crash between exclusive publication and the task receipt must not
 // allocate a second name. Reserve only relative paths and content proofs.
-async function namedCheckpoint(key: string, proposed?: NativeMediaLocalResult): Promise<NativeMediaLocalResult | undefined> {
+async function namedCheckpoint(canvasId: string, key: string, proposed?: NativeMediaLocalResult,
+  detached?: { ownerProjectId: string; publish: () => Promise<NativeMediaLocalResult> }): Promise<NativeMediaLocalResult | undefined> {
+  const category = 'native-named-result-v1';
+  const id = category + ':' + key;
+  if (!isFolderStoreEnabled()) return legacyNamedCheckpoint(id, proposed);
+  await ensureFolderRegistryLoaded();
+  const upgrade = mediaUpgradeForScope(canvasId);
+  if (upgrade) await upgrade;
+  const owner = resolveFolderProjectOwner(canvasId);
+  if (!owner) return legacyNamedCheckpoint(id, proposed);
+
+  type Checkpoint = { key: string; category: string; payload: { ownerProjectId: string; canvasId: string; file: NativeMediaLocalResult } };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const { meta, project, canvases }: FolderProjectOverview = await projectStoreRead(owner, { op: 'projectOverview' });
+    const canvas: FolderProjectOverview['canvases'][number] | undefined = canvases.find(item => item.id === canvasId);
+    if (!canvas || canvas.projectId !== owner || project?.id !== owner || meta.projectId !== owner
+      || !Number.isSafeInteger(meta.changeRevision) || !Number.isSafeInteger(project.epoch)
+      || !Number.isSafeInteger(canvas.epoch) || !Number.isSafeInteger(canvas.revision)) {
+      throw new Error('原任务候选画布归属已变化');
+    }
+    const rows = await projectStoreRead<Checkpoint[]>(owner, { op: 'projectKv', key: id });
+    if (rows.length) {
+      const row = rows[0];
+      if (rows.length !== 1 || row?.key !== id || row.category !== category || row.payload?.ownerProjectId !== owner
+        || row.payload.canvasId !== canvasId || !isNativeNamedMediaResult(row.payload.file)) throw new Error('原任务候选记录不可用');
+      return row.payload.file;
+    }
+    // 仅原位升级的旧项目可接续旧命名证明。旧 key 已包含项目、画布、根、任务及候选序号。
+    const legacy = meta.migratedFromIdbAt ? await legacyNamedCheckpoint(id) : undefined;
+    const file = legacy ?? proposed;
+    if (!file) return;
+    if (!isNativeNamedMediaResult(file)) throw new Error('原任务候选记录不可用');
+    const { relativePath, bytes, sha256, storage } = file;
+    try {
+      const receipt = await projectStoreCommit(owner, {
+        expectedChangeRevision: meta.changeRevision, expectedProjectEpoch: project.epoch,
+        expectedCanvas: { canvasId, expectedEpoch: canvas.epoch, expectedRevision: canvas.revision },
+        bumpChangeRevision: true,
+        operations: [{ op: 'putProjectKv', key: id, category, payloadJson: JSON.stringify({
+          ownerProjectId: owner, canvasId, file: { relativePath, bytes, sha256, storage },
+        }) }],
+      });
+      if (receipt.projectId !== owner || receipt.projectEpoch !== project.epoch
+        || receipt.changeRevision !== meta.changeRevision + 1) throw new Error('原任务候选记录不可用');
+      return file;
+    } catch (error) {
+      // 只有新图片的预留写入被明确判定为原库未打开，才可改用摘要路径。旧凭据和其它异常仍按原规则处理。
+      if (detached?.ownerProjectId === owner && !legacy && proposed?.storage === 'project-root-image-v1'
+        && error instanceof ProjectStoreClientError && error.code === 'notFound' && error.message === '目标项目尚未打开，无法保存'
+        && getConnectedFolderProjectId() !== owner && resolveFolderProjectOwner(canvasId) === owner) {
+        return detached.publish();
+      }
+      if (!(attempt < 2 && error instanceof Error && 'code' in error && error.code === 'versionConflict')) throw error;
+    }
+  }
+  throw new Error('原任务候选画布版本已变化');
+}
+
+async function legacyNamedCheckpoint(id: string, proposed?: NativeMediaLocalResult): Promise<NativeMediaLocalResult | undefined> {
   const { openDB, STORE_METADATA } = await import('../../indexedDb/schema');
   const db = await openDB();
-  const id = 'native-named-result-v1:' + key;
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_METADATA, proposed ? 'readwrite' : 'readonly', { durability: 'strict' });
     const store = tx.objectStore(STORE_METADATA);
@@ -146,7 +224,7 @@ async function namedCheckpoint(key: string, proposed?: NativeMediaLocalResult): 
 }
 
 /** Named results retain their display names and independent task identities. */
-export async function publishNamedNativeMediaOnce(
+async function publishNamedResult(
   canvasId: string, key: string, options: FileTransferOptions,
   download: (stage: NativeMediaResultStaging) => Promise<string>,
 ): Promise<string> {
@@ -154,12 +232,12 @@ export async function publishNamedNativeMediaOnce(
     throw new Error('原任务候选标识无效');
   }
   const storage = options.namedRootImage ? 'project-root-image-v1' : 'project-root-video-v1';
-  const root = await ensureProjectDataDir(canvasId, { throwOnError: true });
+  const root = await resultRoot(canvasId, options, true);
   if (!root) throw new Error('原项目媒体目录不可用');
   const check = async () => {
     options.signal?.throwIfAborted();
     await options.assertCurrent?.();
-    if (await getProjectDataDir(canvasId) !== root) throw new Error('生成产物项目目录已变化');
+    if (await resultRoot(canvasId, options) !== root) throw new Error('生成产物项目目录已变化');
   };
   const verified = async (file: NativeMediaLocalResult): Promise<string | undefined> => {
     if (file.storage !== storage || !isNativeNamedMediaResult(file)) throw new Error('候选存储位置已变化');
@@ -174,22 +252,49 @@ export async function publishNamedNativeMediaOnce(
     return path;
   };
   await check();
-  const existing = await namedCheckpoint(key);
+  const existing = await namedCheckpoint(canvasId, key);
   if (existing) {
     const path = await verified(existing);
-    if (path) return path;
+    if (path) {
+      if (options.namedRootImage) await verifyGeneratedImage(path, options.signal);
+      await check();
+      return path;
+    }
   }
   return withNativeMediaResultStaging(canvasId, async (stage) => {
-    const { relativePath, bytes, sha256 } = await inspectStagedNativeMediaResult(stage, await download(stage));
+    const stagedPath = await download(stage);
+    const { relativePath, bytes, sha256 } = await inspectStagedNativeMediaResult(stage, stagedPath);
+    // 校验失败不能写入不可变候选摘要，否则原任务重新取回正确字节时会被当作文件被替换。
+    if (options.namedRootImage) await verifyGeneratedImage(stagedPath, options.signal);
     await check();
     return withOriginalRootLock(root, async () => {
       await check();
-      let file = existing ?? await namedCheckpoint(key);
+      let file = existing ?? await namedCheckpoint(canvasId, key);
       if (!file) {
         const path = await resolveUniqueDestPath(root, relativePath, true);
         const proposed = { relativePath: stagedFileName(path, root), bytes, sha256, storage } as const;
         if (!isNativeNamedMediaResult(proposed)) throw new Error('原任务候选文件名无效');
-        file = await namedCheckpoint(key, proposed);
+        const detached = options.namedRootImage && options.detachedImage;
+        if (!detached) file = await namedCheckpoint(canvasId, key, proposed);
+        else {
+          const { ownerProjectId, onPublished } = detached;
+          const checkOwner = async () => {
+            await check();
+            if (resolveFolderProjectOwner(canvasId) !== ownerProjectId) throw new Error('原任务候选画布归属已变化');
+          };
+          file = await namedCheckpoint(canvasId, key, proposed, {
+            ownerProjectId,
+            publish: () => publishStagedResult(stage, { relativePath, bytes, sha256 }, { signal: options.signal, assertCurrent: checkOwner }),
+          });
+          if (file && file.storage === undefined) {
+            await checkOwner();
+            if (file.bytes !== bytes || file.sha256 !== sha256 || !isNativeMediaContentPath(file.relativePath, sha256)) {
+              throw new Error('重试的候选内容与原任务不一致');
+            }
+            onPublished({ ownerProjectId, canvasId, publicationKey: key, file });
+            return joinPath(root, file.relativePath);
+          }
+        }
       }
       if (!file || file.bytes !== bytes || file.sha256 !== sha256) throw new Error('重试的候选内容与原任务不一致');
       const prior = await verified(file);
@@ -205,14 +310,23 @@ export async function publishNamedNativeMediaOnce(
 }
 
 /** 流式独占保存摘要文件，同一内容的并发下载只复用已核验的产物。 */
+export async function publishNamedNativeMediaOnce(...args: Parameters<typeof publishNamedResult>): Promise<string> {
+  return withFolderMediaPublication(args[0], () => publishNamedResult(...args));
+}
+
 export async function publishStagedNativeMediaResult(stage: NativeMediaResultStaging, file: NativeMediaLocalResult,
   options: PublicationOptions = {}): Promise<NativeMediaLocalResult> {
+  return withFolderMediaPublication(stage.projectId, () => publishStagedResult(stage, file, options));
+}
+
+async function publishStagedResult(stage: NativeMediaResultStaging, file: NativeMediaLocalResult,
+  options: PublicationOptions): Promise<NativeMediaLocalResult> {
   const { relativePath: sourceName, bytes, sha256 } = file;
   const captured = stagedFiles.get(stage)?.get(sourceName)?.proof;
   if (!captured || captured.bytes !== bytes || captured.sha256 !== sha256) throw new Error('本轮生成字节缺少可核验证明');
   const assertCurrent = async () => { options.signal?.throwIfAborted(); await options.assertCurrent?.(); };
   await assertCurrent();
-  const root = await ensureProjectDataDir(stage.projectId, { throwOnError: true });
+  const root = await resultRoot(stage.projectId, options, true);
   if (!root) throw new Error('原项目媒体目录不可用');
   const key = JSON.stringify([root, sha256]);
   const publication = Promise.resolve(publications.get(key)).catch(() => undefined).then(async () => {
@@ -230,6 +344,7 @@ export async function publishStagedNativeMediaResult(stage: NativeMediaResultSta
     const relativePath = `media/${names[0] ?? `${sha256}.${extension}`}`;
     const destinationPath = joinPath(root, relativePath);
     if (!names.length) {
+      if (await resultRoot(stage.projectId, options) !== root) throw new Error('生成产物项目目录已变化');
       try { await copyLocalFileStreamed(joinPath(stage.directory, sourceName), destinationPath, { ...options, assertCurrent,
         expectedContent: { bytes, sha256 } }); }
       catch (error) {
@@ -242,7 +357,7 @@ export async function publishStagedNativeMediaResult(stage: NativeMediaResultSta
       throw new Error('已保留产物与原字节不一致，未覆盖文件');
     }
     await assertCurrent();
-    if (await getProjectDataDir(stage.projectId) !== root) throw new Error('生成产物项目目录已变化');
+    if (await resultRoot(stage.projectId, options) !== root) throw new Error('生成产物项目目录已变化');
     if (!names.length) notifyProjectDiskChanged();
     return { relativePath, bytes, sha256 };
   });

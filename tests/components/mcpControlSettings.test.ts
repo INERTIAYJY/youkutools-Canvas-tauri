@@ -9,9 +9,13 @@ const settingsState = vi.hoisted(() => ({
   config: {} as { mcpToolExposure?: string; mcpPort?: number }, updateConfig: vi.fn(), saveConfig: vi.fn(),
 }));
 const hooks = vi.hoisted(() => ({ cursor: 0, slots: [] as unknown[], effects: [] as Array<() => void | (() => void)> }));
+const bridgeStarted = vi.hoisted(() => ({ subscribe: vi.fn(), unsubscribe: vi.fn() }));
+const runningPortMode = vi.hoisted(() => vi.fn());
 const tokenMocks = vi.hoisted(() => ({ start: vi.fn(), rotate: vi.fn(), read: vi.fn(), status: vi.fn(), stop: vi.fn(), persistence: vi.fn() }));
 vi.mock('../../src/services/mcp/mcpSessionConfig', async (original) => ({
   ...await original<typeof import('../../src/services/mcp/mcpSessionConfig')>(),
+  subscribeMcpBridgeStarted: bridgeStarted.subscribe,
+  getRunningMcpPortMode: runningPortMode,
   startConfiguredMcpBridge: tokenMocks.start, rotateMcpSessionToken: tokenMocks.rotate,
   readRunningMcpToken: tokenMocks.read, getMcpTokenPersistence: tokenMocks.persistence,
 }));
@@ -35,11 +39,16 @@ vi.mock('react', async (original) => ({
 vi.mock('../../src/store/useAppStore', () => ({
   useAppStore: Object.assign((selector: (state: unknown) => unknown) => selector(settingsState), { getState: () => settingsState }),
 }));
-vi.mock('../../src/i18n', () => ({ useT: () => (text: string) => text }));
+vi.mock('../../src/i18n', () => ({
+  useT: () => (text: string, values?: Record<string, string | number>) =>
+    text.replace(/\{(\w+)\}/g, (raw, key) => String(values?.[key] ?? raw)),
+}));
 vi.mock('zustand/react/shallow', () => ({ useShallow: <T>(selector: T) => selector }));
 
 beforeEach(() => {
   hooks.cursor = 0; hooks.slots = []; hooks.effects = [];
+  bridgeStarted.subscribe.mockReset().mockReturnValue(bridgeStarted.unsubscribe.mockReset());
+  runningPortMode.mockReset();
   vi.stubGlobal('window', { __TAURI__: {} });
   tokenMocks.persistence.mockReset().mockReturnValue('persistent');
   tokenMocks.start.mockReset(); tokenMocks.rotate.mockReset(); tokenMocks.read.mockReset();
@@ -195,6 +204,69 @@ describe('MCP control settings helpers', () => {
     expect(tree.find((element) => element.type === 'pre')).toBeUndefined();
     expect(tokenMocks.start).not.toHaveBeenCalled();
     expect(tokenMocks.rotate).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['fixed', 0, '（固定）'],
+    ['random', 43123, '（随机）'],
+    ['random', 43124, '（随机）'],
+  ] as const)('keeps the active %s mode when changing the next port to %i', async (mode, next, label) => {
+    settingsState.config = { mcpPort: mode === 'fixed' ? 43123 : 0 };
+    runningPortMode.mockReturnValue(mode);
+    tokenMocks.start.mockResolvedValue({
+      token: 'ca'.repeat(32), session: { sessionId: 'active', transport: 'stdio', port: 43123, adapterPath: 'fixture.mjs' },
+    });
+    await click(await renderSettings(), '开启');
+    const hint = ' 新端口在下次开启会话时生效。';
+    const text = (tree: Awaited<ReturnType<typeof renderSettings>>) =>
+      tree.flatMap((element) => element.props.children).filter((child) => typeof child === 'string').join('');
+    expect(text(await renderSettings())).not.toContain(hint);
+    settingsState.config = { mcpPort: next };
+    const tree = await renderSettings();
+    expect(text(tree)).toContain('回环端口 43123' + label);
+    expect(text(tree)).toContain(hint);
+    expect(tree.find((element) => element.type === 'pre')?.props.children).toContain('43123');
+    expect(runningPortMode).toHaveBeenCalledWith('active');
+    expect(tokenMocks.start).toHaveBeenCalledOnce();
+  });
+
+  it('shows a running session when auto-start finishes while the settings panel is open', async () => {
+    let finish!: (status: null) => void;
+    tokenMocks.status.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    const token = 'ab'.repeat(32);
+    tokenMocks.read.mockResolvedValue(token);
+    await renderSettings();
+    const cleanup = hooks.effects[0]();
+    expect(bridgeStarted.subscribe).toHaveBeenCalledOnce();
+    bridgeStarted.subscribe.mock.calls[0][0]({ sessionId: 'auto', transport: 'stdio', port: 43125, adapterPath: 'fixture.mjs' });
+    finish(null);
+    await vi.waitFor(() => expect(hooks.slots).toContain(token));
+    const tree = await renderSettings();
+    expect(tree.find((element) => element.type === 'pre')?.props.children).toContain('43125');
+    expect(tokenMocks.read).toHaveBeenCalledExactlyOnceWith('auto');
+    await click(tree, '停止');
+    expect(tokenMocks.stop).toHaveBeenCalledOnce();
+    expect(tokenMocks.start).not.toHaveBeenCalled();
+    cleanup?.();
+    expect(bridgeStarted.unsubscribe).toHaveBeenCalledOnce();
+  });
+
+  it('ignores a late automatic session token after the user has stopped it', async () => {
+    let finish!: (token: string) => void;
+    tokenMocks.read.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    await renderSettings();
+    const cleanup = hooks.effects[0]();
+    await Promise.resolve();
+    expect(bridgeStarted.subscribe).toHaveBeenCalledOnce();
+    bridgeStarted.subscribe.mock.calls[0][0]({ sessionId: 'auto', transport: 'stdio', port: 43125, adapterPath: 'fixture.mjs' });
+    await vi.waitFor(() => expect(tokenMocks.read).toHaveBeenCalledWith('auto'));
+    await click(await renderSettings(), '停止');
+    const token = 'ab'.repeat(32);
+    finish(token);
+    await Promise.resolve();
+    expect(hooks.slots).not.toContain(token);
+    expect((await renderSettings()).find((element) => element.type === 'pre')).toBeUndefined();
+    cleanup?.();
   });
 
   it('ignores an old status query completed after a new start', async () => {

@@ -180,6 +180,45 @@ describe('model protocol editor interactions', () => {
     expect(props.onChange).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['成功状态', 'done, ready', { response: { successValues: ['done', 'ready'] } }],
+    ['失败状态', 'failed,error', { response: { failureValues: ['failed', 'error'] } }],
+    ['重试 HTTP 状态码', '429,503', { retry: { httpStatuses: [429, 503] } }],
+  ] as const)('逐字输入%s时保留分隔符，保存分开的轮询选项', async (label, text, expected) => {
+    props.model.category = 'video';
+    const protocol = getDefaultCustomProtocol('video');
+    protocol.submit.path = '/custom-videos';
+    protocol.poll!.path = '/custom-videos/{{submit.task_id}}';
+    props.model.executionProfile = { preset: 'custom', protocol };
+    render();
+    await click(find((element) => element.props.role === 'tab' && element.props.children === '表单'));
+    const input = () => {
+      const field = find((item) => item.type === 'label' && elements(item.props.children)
+        .some((child) => child.type === 'span' && child.props.children === label));
+      return elements(field.props.children).find((item) => item.type === 'input')!;
+    };
+    change(input(), '');
+    for (const character of text) {
+      change(input(), String(input().props.value) + character);
+    }
+    expect(props.onValidityChange).toHaveBeenLastCalledWith(true);
+    expect(vi.mocked(props.onChange).mock.calls.at(-1)?.[0]?.protocol?.poll).toMatchObject(expected);
+    expect(input().props.value).toBe(text);
+    (input().props.onBlur as () => void)();
+    render();
+    expect(input().props.value).toBe(text.split(',').map((value) => value.trim()).join(', '));
+    if (label === '重试 HTTP 状态码') {
+      const calls = vi.mocked(props.onChange).mock.calls.length;
+      change(input(), '429,600');
+      expect(props.onValidityChange).toHaveBeenLastCalledWith(false);
+      expect(props.onChange).toHaveBeenCalledTimes(calls);
+      change(input(), '429, 502, 504');
+      expect(vi.mocked(props.onChange).mock.calls.at(-1)?.[0]?.protocol?.poll?.retry?.httpStatuses)
+        .toEqual([429, 502, 504]);
+    }
+    expect(driver.execute).not.toHaveBeenCalled();
+  });
+
   it('maps keyframes and image, video and audio references in the video JSON and form editors', async () => {
     props.model.category = 'video';
     const protocol = getDefaultCustomProtocol('video');
@@ -374,6 +413,110 @@ describe('model protocol editor interactions', () => {
     expect(JSON.parse(protocolField().props.value as string).submit.path).toBeTruthy();
   });
 
+  it.each([
+    { mode: '仅文本', inputModalities: ['text'] as Array<'text' | 'image'>, allowed: false },
+    { mode: '已启用图片', inputModalities: ['text', 'image'] as Array<'text' | 'image'>, allowed: true },
+    { mode: '旧模型未声明', inputModalities: undefined, allowed: true },
+  ])('按文本模型的图片输入设置试跑多轮消息（$mode）', async ({ inputModalities, allowed }) => {
+    const messages = [
+      { role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,YQ==' } }] },
+      { role: 'assistant', content: '已收到' }, { role: 'user', content: '描述第一轮的图' },
+    ];
+    props.model = { id: 'gpt-4o', name: '图片测试', category: 'text', provider: 'custom', inputModalities,
+      executionProfile: { preset: 'custom', protocol: getDefaultCustomProtocol('text') } };
+    props.initialPreviewVariables = { messages, stream: false };
+    driver.execute.mockResolvedValue({ text: 'ok' });
+    render();
+    await click(button('试跑'));
+    expect(driver.execute).toHaveBeenCalledTimes(allowed ? 1 : 0);
+    if (!allowed) {
+      expect(elements(tree).some((element) => typeof element.props.children === 'string'
+        && element.props.children.includes('当前模型未启用图片输入'))).toBe(true);
+    }
+  });
+
+  it.each([
+    ['custom-openai', 2_048, 1_024],
+    ['custom-openai', 12_576, 1_572],
+    ['custom-openai', 64_000, 4_096],
+    ['custom-openai', undefined, 4_096],
+    ['custom-openai', 1, 0],
+    ['magpie', 12_576, 671],
+  ] as const)('%s 试跑 Anthropic 时窗口 %s 对应输出上限 %s', async (catalogId, contextWindow, limit) => {
+    props.catalogId = catalogId;
+    props.model = {
+      id: 'qa-claude', name: '测试', category: 'text', provider: 'custom', contextWindow,
+      executionProfile: { preset: 'anthropic-chat' },
+      ...(catalogId === 'magpie' ? {
+        catalogTextLimits: { source: 'magpie' as const, contextWindow: 64_000, maxOutputTokens: 671 },
+      } : {}),
+    };
+    const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ content: [{ type: 'text', text: '完成' }] }),
+      { headers: { 'Content-Type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetch);
+    try {
+      render();
+      await click(button('试跑'));
+      if (!limit) {
+        expect(fetch).not.toHaveBeenCalled();
+        expect(elements(tree).some((item) => String(item.props.children).includes('请增大上下文窗口'))).toBe(true);
+        return;
+      }
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(fetch.mock.calls[0][0]).toBe('https://gateway.example/v1/messages');
+      expect(JSON.parse(String(fetch.mock.calls[0][1].body))).toMatchObject({ model: 'qa-claude', max_tokens: limit });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('uses the edited trial prompt as a single user message unless messages are explicitly supplied', async () => {
+    props.model = { id: 'local', name: 'Local', category: 'text', provider: 'custom',
+      executionProfile: { preset: 'openai-chat' } };
+    driver.execute.mockResolvedValue({ text: 'ok' });
+    render();
+    const label = find((element) => element.type === 'label' && elements(element.props.children).some((child) => child.props.children === '试跑参数 JSON'));
+    const trial = find((element) => element.type === 'textarea' && element.props.id === label.props.htmlFor);
+    const edited = { ...JSON.parse(String(trial.props.value)), prompt: '核对提示词' };
+    change(trial, JSON.stringify(edited));
+    await click(button('试跑'));
+    expect(driver.execute).toHaveBeenCalledWith(expect.objectContaining({
+      variables: expect.objectContaining({ prompt: edited.prompt, messages: [{ role: 'user', content: edited.prompt }] }),
+    }));
+    const messages = [{ role: 'system', content: '规则' }, { role: 'user', content: '显式消息' }];
+    change(trial, JSON.stringify({ ...edited, messages }));
+    await click(button('试跑'));
+    expect(driver.execute).toHaveBeenLastCalledWith(expect.objectContaining({
+      variables: expect.objectContaining({ prompt: edited.prompt, messages }),
+    }));
+  });
+
+  it('uses the current connection draft for text previews and trials without rewriting the variables', async () => {
+    const messages = [
+      { role: 'system', content: 'first' }, { role: 'user', content: 'question' }, { role: 'system', content: 'second' },
+    ];
+    props.model = { id: 'local', name: 'Local', category: 'text', provider: 'custom',
+      executionProfile: { preset: 'custom', protocol: getDefaultCustomProtocol('text') } };
+    props.initialPreviewVariables = { model: 'local', messages, stream: false };
+    driver.execute.mockResolvedValue({ text: 'ok' });
+    const preview = () => JSON.parse(find((element) => element.type === 'pre'
+      && String(element.props.children).includes('"messages"')).props.children as string).messages;
+    render();
+    expect(preview()).toEqual(messages);
+    props.mergeSystemMessages = true;
+    render();
+    expect(preview()).toEqual([{ role: 'system', content: 'first\n\nsecond' }, messages[1]]);
+    await click(button('试跑'));
+    expect(driver.execute).toHaveBeenCalledWith(expect.objectContaining({
+      mergeSystemMessages: true, variables: expect.objectContaining({ messages }),
+    }));
+    props.mergeSystemMessages = false;
+    render();
+    expect(preview()).toEqual(messages);
+    await click(button('试跑'));
+    expect(driver.execute.mock.calls[1][0]).not.toHaveProperty('mergeSystemMessages');
+  });
+
   it('keeps preview-only edits out of real trial variables', async () => {
     render();
     const previewLabel = find((element) => element.type === 'label' && element.props.children === '示例变量 JSON');
@@ -384,6 +527,41 @@ describe('model protocol editor interactions', () => {
       model: 'image-model', prompt: 'A cinematic product shot',
     }) }));
     expect(driver.execute.mock.calls[0][0].variables.imageUrls).toBeUndefined();
+  });
+
+  it('uses video trial aliases and frame counts without shadowing them with preview defaults', async () => {
+    await import('../../src/services/ai/generateVideo');
+    const protocol = getDefaultCustomProtocol('video');
+    protocol.submit.path = '/video/jobs';
+    protocol.submit.body = {
+      model: '{{model}}', prompt: '{{prompt}}', seconds: '{{duration}}', fps: '{{fps}}',
+      resolution: '{{resolution}}', ratio: '{{aspectRatio}}',
+    };
+    protocol.poll!.path = '/video/jobs/{{submit.task_id}}';
+    props.model = { id: 'custom-video', name: 'Video', category: 'video', provider: 'custom',
+      executionProfile: { preset: 'custom', protocol }, videoCapability: {
+        operations: ['text-to-video'], durations: [4, 5, 7], defaultDuration: 4, frameRates: [24, 30], defaultFrameRate: 24,
+        resolutions: ['720p', '1080p'], defaultResolution: '720p', ratios: ['16:9', '9:16'], defaultRatio: '16:9',
+      } };
+    driver.execute.mockResolvedValue({ urls: ['https://cdn.example/result.mp4'] });
+    render();
+    const label = find((element) => element.type === 'label' && elements(element.props.children).some((child) => child.props.children === '试跑参数 JSON'));
+    const trial = find((element) => element.type === 'textarea' && element.props.id === label.props.htmlFor);
+    const initial = JSON.parse(String(trial.props.value));
+    const submit = async (edits: Record<string, string | number>) => {
+      change(trial, JSON.stringify({ ...initial, ...edits }));
+      await click(button('试跑'));
+    };
+    await submit({});
+    expect(driver.execute.mock.calls[0][0].variables).toMatchObject({ duration: 4, fps: 24, resolution: '720p', aspectRatio: '16:9' });
+    await submit({ seedanceDuration: 7, videoFps: 30, resolution: '1080p', seedanceRatio: '9:16' });
+    expect(driver.execute.mock.calls[1][0].variables).toMatchObject({
+      duration: 7, fps: 30, resolution: '1080p', aspectRatio: '9:16', frames: 211,
+    });
+    await submit({ videoFrames: 121, videoFps: 24 });
+    expect(driver.execute.mock.calls[2][0].variables).toMatchObject({ duration: 5, fps: 24, frames: 121 });
+    await submit({ duration: 4, videoFrames: 121, videoFps: 24 });
+    expect(driver.execute).toHaveBeenCalledTimes(3);
   });
 
   it('offers one first-frame URL for Kling Flash and uses the connection’s effective duration in a trial', async () => {
@@ -456,6 +634,212 @@ describe('model protocol editor interactions', () => {
     const materialLabels = elements(tree).filter((element) => element.type === 'span'
       && typeof element.props.children === 'string' && /帧.*地址|参考.*地址/.test(element.props.children));
     expect(materialLabels.map((element) => element.props.children)).toEqual(labels);
+  });
+
+  it('recomputes trial pixels when only image size and ratio change in the initial JSON', async () => {
+    props.model = { ...props.model, imageCapability: { resolutions: ['1K', '2K'], ratios: ['1:1', '3:2'] } };
+    render();
+    const trialLabel = find((element) => element.type === 'label' && elements(element.props.children).some((child) => child.props.children === '试跑参数 JSON'));
+    const trial = find((element) => element.type === 'textarea' && element.props.id === trialLabel.props.htmlFor);
+    change(trial, JSON.stringify({ ...JSON.parse(String(trial.props.value)), imageSize: '2K', aspectRatio: '3:2' }));
+    await click(button('试跑'));
+    expect(driver.execute).toHaveBeenCalledWith(expect.objectContaining({
+      variables: expect.objectContaining({ imageSize: '2K', aspectRatio: '3:2', size: '3072x2048', width: 3072, height: 2048 }),
+    }));
+  });
+
+  it.each(['batchCount', 'n'])('按试跑 JSON 中单独编辑的 %s 传递张数', async (field) => {
+    const protocol = getDefaultCustomProtocol('image');
+    protocol.submit.body = { model: '{{model}}', prompt: '{{prompt}}', n: '{{' + field + '}}' };
+    props.model = { ...props.model, executionProfile: { preset: 'custom', protocol },
+      imageCapability: { supportsBatch: true, minBatchCount: 2, maxBatchCount: 4 } };
+    render();
+    const label = find((element) => element.type === 'label' && elements(element.props.children).some((child) => child.props.children === '试跑参数 JSON'));
+    const trial = find((element) => element.type === 'textarea' && element.props.id === label.props.htmlFor);
+    change(trial, JSON.stringify({ ...JSON.parse(String(trial.props.value)), [field]: 3 }));
+    await click(button('试跑'));
+    expect(driver.execute).toHaveBeenCalledWith(expect.objectContaining({
+      variables: expect.objectContaining({ n: 3, batchCount: 3 }),
+    }));
+  });
+
+  it('drops generated GIF-only defaults when switching the trial format to PNG', async () => {
+    const protocol = getDefaultCustomProtocol('image');
+    protocol.submit.body = { model: '{{model}}', prompt: '{{prompt}}', output_format: '{{imageOutputFormat}}' };
+    props.model = { ...props.model, executionProfile: { preset: 'custom', protocol }, imageCapability: {
+      outputFormats: ['gif', 'png'], defaultOutputFormat: 'gif', supportsGifTransparency: true,
+      gifFrameCount: { min: 2, max: 16, default: 9 },
+    } };
+    render();
+    const label = find((element) => element.type === 'label' && elements(element.props.children).some((child) => child.props.children === '试跑参数 JSON'));
+    const trial = find((element) => element.type === 'textarea' && element.props.id === label.props.htmlFor);
+    change(trial, JSON.stringify({ ...JSON.parse(String(trial.props.value)), imageOutputFormat: 'png' }));
+    await click(button('试跑'));
+    expect(driver.execute).toHaveBeenCalledTimes(1);
+    const { variables } = driver.execute.mock.calls[0][0];
+    expect(variables.imageOutputFormat).toBe('png');
+    expect(variables.imageFrameCount).toBeUndefined();
+    expect(variables.imageTransparent).toBeUndefined();
+  });
+
+  it('用当前草稿核对可调图片参数，修正漏掉的映射后才能试跑', async () => {
+    props.catalogId = 'custom-openai';
+    props.model.imageCapability = { qualities: ['low', 'high'], defaultQuality: 'high' };
+    render();
+    const protocol = getDefaultCustomProtocol('image');
+    protocol.submit.body = { model: '{{model}}', prompt: '{{prompt}}' };
+    change(protocolField(), JSON.stringify(protocol));
+    await click(button('试跑'));
+    expect(driver.execute).not.toHaveBeenCalled();
+    expect(elements(tree).some((item) => String(item.props.children).includes('没有映射 {{imageQuality}}'))).toBe(true);
+    protocol.submit.body = { ...protocol.submit.body, quality: '{{imageQuality}}' };
+    change(protocolField(), JSON.stringify(protocol));
+    await click(button('试跑'));
+    expect(driver.execute).toHaveBeenCalledTimes(1);
+    expect(driver.execute.mock.calls[0][0].variables.imageQuality).toBe('high');
+  });
+
+  it('视频时长映射缺失时，试跑在准备素材前就停止', async () => {
+    await import('../../src/services/ai/generateVideo');
+    const protocol = getDefaultCustomProtocol('video');
+    protocol.submit.path = '/video/jobs';
+    protocol.submit.bodyEncoding = 'multipart';
+    protocol.poll!.path = '/video/jobs/{{submit.task_id}}';
+    props.catalogId = 'magpie';
+    props.model = { ...props.model, category: 'video', executionProfile: { preset: 'custom', protocol },
+      videoCapability: { operations: ['text-to-video'], durations: [4, 7], defaultDuration: 4 } };
+    render();
+    expect(button('试跑').props.disabled).toBe(false);
+    await click(button('试跑'));
+    expect(driver.prepareFiles).not.toHaveBeenCalled();
+    expect(driver.execute).not.toHaveBeenCalled();
+    expect(elements(tree).some((item) => String(item.props.children).includes('声明可调时长'))).toBe(true);
+  });
+
+  it('builds Google trial parts from the edited prompt and ordered image URLs using the current protocol draft', async () => {
+    render();
+    const protocol = getDefaultCustomProtocol('image');
+    protocol.submit.body = { contents: [{ role: 'user', parts: '{{googleImageParts}}' }] };
+    change(protocolField(), JSON.stringify(protocol));
+    const trialLabel = find((element) => element.type === 'label' && elements(element.props.children).some((child) => child.props.children === '试跑参数 JSON'));
+    const trial = find((element) => element.type === 'textarea' && element.props.id === trialLabel.props.htmlFor);
+    const imageUrls = ['data:image/png;base64,YQ==', 'data:image/jpeg;base64,Yg=='];
+    change(trial, JSON.stringify({ ...JSON.parse(String(trial.props.value)), prompt: '新的提示词', imageUrls }));
+    await click(button('试跑'));
+    expect(driver.execute).toHaveBeenCalledWith(expect.objectContaining({
+      variables: expect.objectContaining({ googleImageParts: [
+        { text: '新的提示词' }, { inlineData: { mimeType: 'image/png', data: 'YQ==' } },
+        { inlineData: { mimeType: 'image/jpeg', data: 'Yg==' } },
+      ] }),
+    }));
+    change(trial, JSON.stringify({ prompt: '直接提交原生参数', googleImageParts: [{ text: '用户提供的 parts' }] }));
+    await click(button('试跑'));
+    expect(driver.execute).toHaveBeenLastCalledWith(expect.objectContaining({
+      variables: expect.objectContaining({ googleImageParts: [{ text: '用户提供的 parts' }] }),
+    }));
+  });
+
+  it.each(['inlineReferences', 'referenceUrls'])('试跑 %s 只递交符合参考图张数限制的请求', async (field) => {
+    props.model = { ...props.model, imageCapability: { supportsImageReference: true, minImageReferences: 1, maxImageReferences: 1 } };
+    render();
+    const protocol = getDefaultCustomProtocol('image');
+    protocol.submit.body = { images: `{{${field}}}` };
+    change(protocolField(), JSON.stringify(protocol));
+    const label = find((element) => element.type === 'label' && elements(element.props.children).some((child) => child.props.children === '试跑参数 JSON'));
+    const trial = find((element) => element.type === 'textarea' && element.props.id === label.props.htmlFor);
+    const url = field === 'referenceUrls' ? 'https://cdn.local/a.png' : 'data:image/png;base64,YQ==';
+    change(trial, JSON.stringify({ [field]: [url, url] }));
+    await click(button('试跑'));
+    expect(driver.execute).not.toHaveBeenCalled();
+    change(trial, JSON.stringify({ [field]: [url] }));
+    await click(button('试跑'));
+    expect(driver.execute).toHaveBeenCalledTimes(1);
+    expect(driver.execute).toHaveBeenCalledWith(expect.objectContaining({ variables: expect.objectContaining({ [field]: [url] }) }));
+  });
+
+  it('试跑前按条件展开结果检查图片数量，不提前准备文件或请求生成', async () => {
+    props.model = { ...props.model, imageCapability: { supportsImageReference: true, minImageReferences: 2, maxImageReferences: 2 } };
+    render();
+    const protocol = getDefaultCustomProtocol('image');
+    protocol.submit.body = { images: ['{{imageUrls.0}}', { $whenPresent: '{{imageUrls.2}}', $value: '{{imageUrls.1}}' }] };
+    change(protocolField(), JSON.stringify(protocol));
+    const label = find((element) => element.type === 'label' && elements(element.props.children).some((child) => child.props.children === '试跑参数 JSON'));
+    const trial = find((element) => element.type === 'textarea' && element.props.id === label.props.htmlFor);
+    const first = ['https://cdn.local/a.png', 'https://cdn.local/b.png'];
+    change(trial, JSON.stringify({ imageUrls: first }));
+    await click(button('试跑'));
+    expect(driver.execute).not.toHaveBeenCalled();
+    expect(driver.prepareFiles).not.toHaveBeenCalled();
+    const imageUrls = [...first, 'https://cdn.local/gate.png'];
+    change(trial, JSON.stringify({ imageUrls }));
+    await click(button('试跑'));
+    expect(driver.execute).toHaveBeenCalledTimes(1);
+    expect(driver.execute).toHaveBeenCalledWith(expect.objectContaining({ variables: expect.objectContaining({ imageUrls }) }));
+  });
+
+  it('关闭 Base64 时，图片试跑不能把手填的图片数据通过网址字段发送', async () => {
+    props.model = { ...props.model, imageCapability: { supportsImageReference: true, supportsDataUrlReference: false } };
+    render();
+    const protocol = getDefaultCustomProtocol('image');
+    protocol.submit.body = { images: '{{imageUrls}}' };
+    change(protocolField(), JSON.stringify(protocol));
+    const label = find((element) => element.type === 'label' && elements(element.props.children).some((child) => child.props.children === '试跑参数 JSON'));
+    const trial = find((element) => element.type === 'textarea' && element.props.id === label.props.htmlFor);
+    change(trial, JSON.stringify({ imageUrls: ['data:image/png;base64,YQ=='] }));
+    await click(button('试跑'));
+    expect(driver.execute).not.toHaveBeenCalled();
+    expect(driver.prepareFiles).not.toHaveBeenCalled();
+    const imageUrls = ['https://cdn.local/photo.png'];
+    change(trial, JSON.stringify({ imageUrls }));
+    await click(button('试跑'));
+    expect(driver.execute).toHaveBeenCalledTimes(1);
+    expect(driver.execute).toHaveBeenCalledWith(expect.objectContaining({ variables: expect.objectContaining({ imageUrls }) }));
+  });
+
+  it('按草稿映射的 Google 图片块下标试跑，提示词不算参考图', async () => {
+    props.model = { ...props.model, imageCapability: { minImageReferences: 1, maxImageReferences: 1 } };
+    render();
+    const protocol = getDefaultCustomProtocol('image');
+    const run = async (part: string, imageUrls: string[]) => {
+      protocol.submit.body = { contents: [{ role: 'user', parts: [part] }] };
+      change(protocolField(), JSON.stringify(protocol));
+      const label = find((element) => element.type === 'label' && elements(element.props.children).some((child) => child.props.children === '试跑参数 JSON'));
+      const trial = find((element) => element.type === 'textarea' && element.props.id === label.props.htmlFor);
+      change(trial, JSON.stringify({ prompt: '只选一个块', imageUrls }));
+      await click(button('试跑'));
+    };
+    const image = 'data:image/png;base64,YQ==';
+    await run('{{googleImageParts.0}}', [image]);
+    expect(driver.execute).not.toHaveBeenCalled();
+    await run('{{googleImageParts.2}}', [image, 'data:image/jpeg;base64,Yg==']);
+    expect(driver.execute).toHaveBeenCalledTimes(1);
+    expect(driver.execute).toHaveBeenCalledWith(expect.objectContaining({
+      variables: expect.objectContaining({ googleImageParts: [
+        { text: '只选一个块' }, { inlineData: { mimeType: 'image/png', data: 'YQ==' } },
+        { inlineData: { mimeType: 'image/jpeg', data: 'Yg==' } },
+      ] }),
+    }));
+  });
+
+  it('counts only inline images in explicitly edited Google parts against the configured reference limits', async () => {
+    props.model = { ...props.model, imageCapability: { minImageReferences: 1, maxImageReferences: 1 } };
+    render();
+    const protocol = getDefaultCustomProtocol('image');
+    protocol.submit.body = { contents: [{ role: 'user', parts: '{{googleImageParts}}' }] };
+    change(protocolField(), JSON.stringify(protocol));
+    const label = find((element) => element.type === 'label' && elements(element.props.children).some((child) => child.props.children === '试跑参数 JSON'));
+    const trial = find((element) => element.type === 'textarea' && element.props.id === label.props.htmlFor);
+    const text = { text: '编辑参考图' };
+    const image = { inlineData: { mimeType: 'image/png', data: 'YQ==' } };
+    change(trial, JSON.stringify({ googleImageParts: [text] }));
+    await click(button('试跑'));
+    expect(driver.execute).not.toHaveBeenCalled();
+    change(trial, JSON.stringify({ googleImageParts: [text, image] }));
+    await click(button('试跑'));
+    expect(driver.execute).toHaveBeenCalledTimes(1);
+    change(trial, JSON.stringify({ googleImageParts: [text, image, image] }));
+    await click(button('试跑'));
+    expect(driver.execute).toHaveBeenCalledTimes(1);
   });
 
   it('blocks placeholder trial media locally and does not report text-only media results as success', async () => {

@@ -10,11 +10,10 @@ import { subscribeAgentLifecycle } from './agentLifecycle';
  */
 import { completeMediaMessageDelivery, deliverMediaMessageGroup, isMediaDeliveryGroup, MEDIA_PERSIST_FAILED_MESSAGE, runMediaGeneration } from '../ai/generationRuntime';
 import { getPendingTasksForProject, isMediaTaskPausedError } from '../pollManager';
+import { hasPendingMessageTask } from '../ai/mediaTaskReceipt';
+import { claimMediaSubmission, reserveMediaMessage } from '../ai/mediaSubmissionGuard';
 import { completeCanvasDerivation } from '../canvasDerivationGuard';
-import { completeRunningHubNodeTask } from '../ai/providers/runninghubWorkflow';
-import { persistMessage } from './chatHistoryService';
 import { workflowExecution } from '../workflowExecutionService';
-import { completeWorkflowApiNodeTask } from '../workflowApi/workflowApiAdapter';
 import {
   buildAssistantSystemPrompt,
   resolveAssistantModel,
@@ -63,6 +62,12 @@ import {
 import { extendAgentSegmentBudget } from './agentBudgetService';
 import type { AssistantExecutionSelection } from '../../types/agentTeam';
 import { normalizeExecutionSelection } from './teams/teamProfileService';
+import {
+  canSendAntigravityChat,
+  canSendCodexChat,
+  runAntigravityChat,
+  runCodexChat,
+} from './externalAgents/codexChatExecution';
 import { appendTeamInstruction, resumeTeamInvocation, submitTeamInvocation } from './teams/teamInvocationService';
 import { captureCreationProfile, intersectCreationTools } from '../creationProfiles/creationProfileService';
 import { beginAgentDispatch, settleAgentDispatch } from './agentDurabilityService';
@@ -113,6 +118,8 @@ export type SubmitConversationMessageResult =
     };
 
 interface StartAgentMessageExecutionOptions {
+  codexChat?: AgentTask['codexChat'];
+  antigravityChat?: AgentTask['antigravityChat'];
   workbenchTarget?: AgentTask['workbenchTarget'];
   text: string;
   projectId: string;
@@ -275,6 +282,26 @@ export function submitConversationMessage({
   const executionProjectId = workbenchTarget?.episodeId ?? (isGeneralAssistantScope(conversation?.projectId)
     ? GENERAL_ASSISTANT_SCOPE_ID : projectId ?? currentCanvas ?? conversation?.projectId ?? store.currentProjectId ?? '');
   const selection = normalizeExecutionSelection(executionSelection ?? conversation?.executionSelection);
+  if (selection.kind === 'codex' || conversation?.executionSelection?.kind === 'codex') {
+    if (selection.kind !== 'codex' || !canSendCodexChat(executionProjectId, conversationId, selection)) {
+      store.showToast(t('请刷新 Codex 连接并重新选择模型'), 'error');
+      return { status: 'ignored' };
+    }
+    if (images.length || parseChatImageReferences(text).length || dispatchMode === 'interject' || workbenchTarget) {
+      store.showToast(t('Codex 仅支持排队发送文字，请移除附件或切换执行方式'), 'error');
+      return { status: 'ignored' };
+    }
+  }
+  if (selection.kind === 'antigravity' || conversation?.executionSelection?.kind === 'antigravity') {
+    if (selection.kind !== 'antigravity' || !canSendAntigravityChat(executionProjectId, conversationId, selection)) {
+      store.showToast(t('请刷新 Antigravity 连接并重新选择模型'), 'error');
+      return { status: 'ignored' };
+    }
+    if (images.length || parseChatImageReferences(text).length || dispatchMode === 'interject' || workbenchTarget) {
+      store.showToast(t('Antigravity 仅支持排队发送文字，请移除附件或切换执行方式'), 'error');
+      return { status: 'ignored' };
+    }
+  }
   if (workbenchTarget) {
     const scope = readEpisodeWorkspaceScope(store, workbenchTarget.episodeId);
     if (!scope || scope.owner.id !== workbenchTarget.seriesId
@@ -289,6 +316,14 @@ export function submitConversationMessage({
     if (!boundTarget) store.updateConversation(conversationId, { workbenchTarget: { ...workbenchTarget } });
   }
   const activeTaskId = dispatchMode === 'interject' ? getActiveConversationAgentTaskId(conversationId) : undefined;
+  if (activeTaskId && store.agentTasks.some((task) => task.id === activeTaskId && task.executionKind === 'codex')) {
+    store.showToast(t('Codex 仅支持排队发送文字，请移除附件或切换执行方式'), 'error');
+    return { status: 'ignored' };
+  }
+  if (activeTaskId && store.agentTasks.some((task) => task.id === activeTaskId && task.executionKind === 'antigravity')) {
+    store.showToast(t('Antigravity 仅支持排队发送文字，请移除附件或切换执行方式'), 'error');
+    return { status: 'ignored' };
+  }
   if (activeTaskId && store.agentTasks.some((task) => task.id === activeTaskId && task.executionKind === 'team')
     && parseChatImageReferences(text).length > 0) {
     store.showToast('团队首期仅处理文字材料，追加要求前请先移除参考图', 'error');
@@ -338,11 +373,13 @@ export function submitConversationMessage({
     role: 'assistant',
     content: '',
     timestamp: Date.now(),
-    status: resolveAssistantModel(executionProjectId) ? 'streaming' : 'parsing',
+    status: selection.kind === 'codex' || selection.kind === 'antigravity' || resolveAssistantModel(executionProjectId) ? 'streaming' : 'parsing',
   };
   store.addMessage(assistantMessage);
 
   const taskId = startAgentMessageExecution({
+    codexChat: selection.kind === 'codex' ? selection : undefined,
+    antigravityChat: selection.kind === 'antigravity' ? selection : undefined,
     workbenchTarget,
     text,
     projectId: executionProjectId,
@@ -363,6 +400,8 @@ export function submitConversationMessage({
 }
 
 function startAgentMessageExecution({
+  codexChat,
+  antigravityChat,
   workbenchTarget,
   text,
   projectId,
@@ -376,6 +415,22 @@ function startAgentMessageExecution({
   let taskId: string | undefined;
 
   try {
+    if (codexChat) {
+      const task = store.createAgentTask({ projectId, conversationId, userMessageId, mode, goal: text,
+        executionKind: 'codex', codexChat, toolAllowlist: [] });
+      taskId = task.id;
+      store.updateMessage(assistantMessageId, { agentTaskId: task.id });
+      scheduleAgentTaskExecution(task.id, assistantMessageId, onProgress);
+      return task.id;
+    }
+    if (antigravityChat) {
+      const task = store.createAgentTask({ projectId, conversationId, userMessageId, mode, goal: text,
+        executionKind: 'antigravity', antigravityChat, toolAllowlist: [] });
+      taskId = task.id;
+      store.updateMessage(assistantMessageId, { agentTaskId: task.id });
+      scheduleAgentTaskExecution(task.id, assistantMessageId, onProgress);
+      return task.id;
+    }
     ensureAgentToolsRegistered();
     const runtimeSkills = [...store.userSkills, ...store.agentPackageSkills];
     const referencedSkills = resolveReferencedSkills(text, runtimeSkills);
@@ -471,7 +526,7 @@ function scheduleAgentTaskExecution(
       const message = store.messages.find((item) => item.id === assistantMessageId);
       if (message && message.status === 'queued') {
         store.updateMessage(assistantMessageId, {
-          status: resolveAssistantModel(task.projectId) ? 'streaming' : 'parsing',
+          status: task.executionKind === 'codex' || task.executionKind === 'antigravity' || resolveAssistantModel(task.projectId) ? 'streaming' : 'parsing',
         });
       }
     },
@@ -495,6 +550,14 @@ export function resumeAgentTaskExecution(
 
   const store = useAppStore.getState();
   const task = store.agentTasks.find((item) => item.id === taskId)!;
+  if (task.executionKind === 'codex' && task.dispatches?.some((record) => record.phase !== 'not_started'
+    && !(record.phase === 'settled' && record.outcome === 'failed'))) {
+    return { ok: false, errorCode: 'AGENT_RESUME_NOT_RESUMABLE', message: t('请先核实 Codex 上次请求，再发送新消息') };
+  }
+  if (task.executionKind === 'antigravity' && task.dispatches?.some((record) => record.phase !== 'not_started'
+    && !(record.phase === 'settled' && record.outcome === 'failed'))) {
+    return { ok: false, errorCode: 'AGENT_RESUME_NOT_RESUMABLE', message: t('请先核实 Antigravity 上次请求，再发送新消息') };
+  }
   if (task.executionKind === 'team') {
     try { resumeTeamInvocation(taskId); onProgress?.(); return { ok: true }; }
     catch (error) { return { ok: false, errorCode: 'TEAM_RESUME_FAILED',
@@ -550,9 +613,19 @@ function driveAgentTask(
   onProgress?: () => void,
 ): Promise<void> {
   const store = useAppStore.getState();
-  ensureAgentToolsRegistered();
   const task = store.agentTasks.find((item) => item.id === taskId);
   if (!task) return Promise.resolve();
+  if (task.executionKind === 'codex') {
+    if (task.status !== 'queued') return Promise.resolve();
+    return runAgentTask(taskId, (signal) => runCodexChat(task, assistantMessageId, signal,
+      createStreamingMessageBuffer(assistantMessageId, onProgress))).then(() => undefined);
+  }
+  if (task.executionKind === 'antigravity') {
+    if (task.status !== 'queued') return Promise.resolve();
+    return runAgentTask(taskId, (signal) => runAntigravityChat(task, assistantMessageId, signal,
+      createStreamingMessageBuffer(assistantMessageId, onProgress))).then(() => undefined);
+  }
+  ensureAgentToolsRegistered();
   const { projectId, conversationId, userMessageId, goal: text } = task;
   const mode = store.conversations.find((item) => item.id === conversationId)?.agentMode
     ?? task.mode;
@@ -812,15 +885,41 @@ export async function triggerMediaGeneration(
   const store = useAppStore.getState();
   const projectId = store.currentProjectId;
   const originMessage = store.messages.find((message) => message.id === messageId);
-  if (store.projectExecutionContext?.modelGeneration === 1 && (originMessage?.mediaResult || originMessage?.archiveMedia)) {
+  if (!originMessage || originMessage.role !== 'assistant') return;
+  if (originMessage.mediaResult || originMessage.archiveMedia) {
     store.showToast('此消息已有媒体产物，请从新消息发起生成', 'info'); return;
   }
-  const apiWorkflow = store.workflows.find((workflow) => workflow.adapterType === 'workflow-api' && `workflow-api/${workflow.id}` === intent.modelRef);
-  const taskContext = projectId && originMessage ? {
+  if (projectId && store.projectExecutionContext?.modelGeneration !== 1) {
+    try {
+      if (hasPendingMessageTask(getPendingTasksForProject(projectId), messageId)) {
+        store.showToast('原消息有待取回或待核对的任务，请勿重新提交', 'info');
+        return;
+      }
+    } catch {
+      store.showToast('无法核对原消息的任务记录，已停止提交，请先检查本地存储', 'error');
+      return;
+    }
+  }
+  const taskContext = projectId ? {
     projectId, conversationId: originMessage.conversationId, messageId, deliveryMode: intent.deliveryMode,
   } : undefined;
-  const isCurrentApiMessage = () => useAppStore.getState().currentProjectId === projectId
-    && useAppStore.getState().messages.some((message) => message.id === messageId && message.conversationId === originMessage?.conversationId);
+  const release = taskContext ? reserveMediaMessage(taskContext) : claimMediaSubmission(projectId, [], messageId);
+  if (!release) return;
+  try { await generateForMessage(originMessage, intent, projectId, taskContext); }
+  finally { release(); }
+}
+
+async function generateForMessage(
+  originMessage: ChatMessage, intent: MediaGenerationIntent, projectId: string | null,
+  taskContext?: import('../../types/runninghub').RunningHubTaskContext,
+) {
+  const store = useAppStore.getState();
+  const messageId = originMessage.id;
+  const apiWorkflow = store.workflows.find((workflow) => workflow.adapterType === 'workflow-api' && `workflow-api/${workflow.id}` === intent.modelRef);
+  const isCurrentApiMessage = (allowDelivered = false) => useAppStore.getState().currentProjectId === projectId
+    && useAppStore.getState().messages.some((message) => message.id === messageId && message.conversationId === originMessage.conversationId
+      && message.archiveMedia === originMessage.archiveMedia && (allowDelivered
+        || message.mediaResult === originMessage.mediaResult && message.canvasNodeId === targetNodeId));
   const needsCanvas = intent.deliveryMode === 'canvas' || intent.deliveryMode === 'both';
   let targetNodeId: string | undefined;
   let placeholderLifecycle: MediaPlaceholderLifecycle | null = null;
@@ -845,11 +944,14 @@ export async function triggerMediaGeneration(
   try {
     store.updateMessage(messageId, { mediaStatus: 'generating' });
     const result = await runMediaGeneration(intent, projectId, undefined, targetNodeId, taskContext);
-    if (!isCurrentApiMessage()) return;
+    if (!isCurrentApiMessage()) {
+      if (placeholderLifecycle) completeCanvasDerivation(placeholderLifecycle.guard);
+      return;
+    }
     if (isMediaDeliveryGroup(result)) {
       try {
         const delivered = await deliverMediaMessageGroup(messageId, result, { targetNodeId,
-          guard: placeholderLifecycle?.guard, isCurrent: isCurrentApiMessage,
+          guard: placeholderLifecycle?.guard, isCurrent: () => isCurrentApiMessage(true),
           allowCanvas: !targetNodeId || Boolean(placeholderLifecycle) });
         if (targetNodeId && delivered.canvasReady) useAppStore.getState().incrementRevision();
         if (!delivered.complete) store.showToast('候选图片已生成，部分保存或回填尚未完成，可继续取回原结果', 'info');
@@ -868,26 +970,8 @@ export async function triggerMediaGeneration(
       canvasStatus: targetNodeId ? (nodeCreated ? 'created' : 'failed') : 'none',
       canvasNodeId: targetNodeId,
       canvasError: targetNodeId && !nodeCreated ? MEDIA_PLACEHOLDER_STALE_ERROR : undefined,
-    });
+    }, result.taskReceipt && result.persistence !== 'failed' && (!targetNodeId || nodeCreated) ? { persistence: 'manual' } : undefined);
     await completeMediaMessageDelivery(messageId, result, !targetNodeId || nodeCreated);
-    if (projectId && ['runninghub', 'runninghubwf'].includes(result.provider)
-      && result.persistence !== 'failed' && (!targetNodeId || nodeCreated)) {
-      const trackingId = targetNodeId ?? `runninghub-message-${messageId}`;
-      const originalTask = getPendingTasksForProject(projectId).find((task) => task.nodeId === trackingId
-        && task.runninghubMessage?.messageId === messageId);
-      const deliveredMessage = useAppStore.getState().messages.find((message) => message.id === messageId
-        && message.mediaResult?.id === result.id);
-      if (originalTask && deliveredMessage) {
-        await persistMessage(deliveredMessage, projectId, deliveredMessage.conversationId);
-        if (isCurrentApiMessage()
-          && useAppStore.getState().messages.some((message) => message.id === messageId && message.mediaResult?.id === result.id)
-          && getPendingTasksForProject(projectId).some((task) => task.nodeId === trackingId
-            && task.taskId === originalTask.taskId && task.attemptId === originalTask.attemptId)) {
-          completeRunningHubNodeTask(trackingId);
-        }
-      }
-    }
-    if (result.workflowApiTaskId && (!targetNodeId || nodeCreated)) completeWorkflowApiNodeTask(targetNodeId ?? `workflow-api-message-${messageId}`, result.workflowApiTaskId);
     // 生成成功不代表已可靠保存，落盘失败必须让用户知道并能重试
     if (result.persistence === 'failed') {
       store.showToast(
@@ -896,7 +980,10 @@ export async function triggerMediaGeneration(
       );
     }
   } catch (error) {
-    if (!isCurrentApiMessage()) return;
+    if (!isCurrentApiMessage()) {
+      if (placeholderLifecycle) completeCanvasDerivation(placeholderLifecycle.guard);
+      return;
+    }
     const { captureLegacyCanvasContext } = await import('../projectExecutionContext');
     const nativeContext = captureLegacyCanvasContext(useAppStore.getState());
     if (nativeContext?.modelGeneration === 1 && nativeContext.canvasId === projectId && originMessage) {

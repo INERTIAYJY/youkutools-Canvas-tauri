@@ -8,170 +8,33 @@
  * 流事件驱动消息状态更新。
  */
 import { useAppStore } from '../../store/useAppStore';
+import { t } from '../../i18n';
 import { parseStream, parseNonStream } from './streamParsers';
 import type { AssistantStreamEvent } from '../../types/chat';
 import type { ChatApiMessage } from './chatApiProtocol';
-import type { ChatApiProtocol } from '../../types';
-import type { ModelExecutionProfile, ModelExecutionProtocol, ProtocolJsonValue } from '../../types/aiTypes';
+import type { ProtocolJsonValue } from '../../types/aiTypes';
+import { resolveConfiguredAssistantModel, type ResolvedModelConfig } from './assistantModelSelection';
 import type { PluginProtocolLease } from '../plugins/pluginProtocolPresetService';
 import { resolvePluginModelProtocol } from './pluginModelProtocol';
-import {
-  findMediaModelOption,
-  getConfiguredModelGroups,
-} from './modelCatalog';
-import {
-  hasVisionInputCapability,
-  isVisionCapableTextModel,
-  resolveTextModelContextSpec,
-} from './textModelCapabilities';
-import { DEFAULT_BASE_URLS } from '../../constants/api';
-import { extractModelName, resolveGeneralModelConnection } from './helpers';
+import { findMediaModelOption } from './modelCatalog';
 import { corsSafeFetch } from './httpTransport';
 import { redactModelProtocolError, redactModelProtocolErrorText } from './modelProtocolHttp';
 import { redactVolcengineError, redactVolcengineErrorText } from './providers/volcengineError';
 import { getProviderPolicy, resolveProviderCatalogId } from './providerPolicies';
 import { resolveContentImageUrls } from './imageUtils';
 import { buildAssistantToolGuidance, buildMediaPrompt } from '../chat/agentPromptGuidance';
-import {
-  buildModelProtocolRequest,
-  getModelProtocolPreset,
-  resolveModelExecutionProfile,
-} from './modelProtocol';
-import { getAssistantTextModelCandidates } from '../projectSettingsService';
+import { buildModelProtocolRequest } from './modelProtocol';
 import { isGeneralAssistantScope } from '../chat/assistantScope';
 import { prepareAssistantVisualMessages } from '../chat/assistantVisualContext';
-import { buildChatApiRequest, ChatRequestBudgetError, getMagpieChatBudgetOptions, resolveChatApiProtocol, resolveNativeTextChatProtocol } from './chatApiProtocol';
-import { MUSE_BASE_URL, MUSE_TEXT_MODEL } from './museModels';
+import { buildChatApiRequest, ChatRequestBudgetError, getChatBudgetOptions } from './chatApiProtocol';
+import type { CodexTextScope } from './codexTextModel';
 
-// ============================================
-// Config resolution
-// ============================================
-
-interface ResolvedModelConfig {
-  selectionId: string;
-  providerConfigId: string;
-  baseUrl: string;
-  apiKey: string;
-  modelName: string;
-  protocol: ModelExecutionProtocol;
-  chatApiProtocol: ChatApiProtocol;
-  usesChatApiProtocol: boolean;
-  supportsVision: boolean;
-  /** 网页问答没有原生 function calling；省略时沿用既有模型工具能力。 */
-  supportsTools?: boolean;
-  transport?: 'muse-webview';
-  pluginProfile?: ModelExecutionProfile;
-  budget?: ReturnType<typeof resolveTextModelContextSpec>;
-  catalogOutputDeclared?: boolean;
-  contextSpec?: ReturnType<typeof resolveTextModelContextSpec>;
-  connectionBaseUrl?: string;
-  connectionCatalogId?: string;
-}
-
-/**
- * 查找已配置的助手模型，返回 API 连接参数。
- * 返回 null 表示未配置助手模型，应回退到本地规则引擎。
- */
+/** 返回 null 表示未配置可用的助手模型，应回退到本地规则引擎。 */
 export function resolveAssistantModel(projectId?: string | null, modelId?: string): ResolvedModelConfig | null {
-  if (modelId !== undefined) return resolveAssistantModelById(modelId);
   const state = useAppStore.getState();
-  const project = state.projects.find((item) => item.id === (projectId ?? state.currentProjectId));
-  const candidates = getAssistantTextModelCandidates(
-    project?.settings,
-    state.config.assistantModelId,
-  );
-  for (const candidate of candidates) {
-    const resolved = resolveAssistantModelById(candidate);
-    if (resolved) return resolved;
-  }
-  return null;
-}
-
-function resolveAssistantModelById(assistantModelId: string): ResolvedModelConfig | null {
-  const config = useAppStore.getState().config;
-
-  const generalModelId = assistantModelId.replace(/^general\//, '');
-  const gm = config.generalModels?.find(
-    (model) => model.id === generalModelId && model.category === 'text',
-  );
-
-  if (gm) {
-    const connection = resolveGeneralModelConnection(assistantModelId);
-    if (!connection?.baseUrl || !gm.modelId) return null;
-    const { provider, baseUrl } = connection;
-
-    const nativeTextProtocol = resolveNativeTextChatProtocol(gm.executionProfile, provider.catalogId);
-    let protocol: ModelExecutionProtocol;
-    try {
-      protocol = gm.executionProfile && gm.executionProfile.preset !== 'plugin' && !nativeTextProtocol
-        ? resolveModelExecutionProfile(gm.executionProfile) ?? getModelProtocolPreset('openai-chat')
-        : getModelProtocolPreset('openai-chat');
-    } catch {
-      return null;
-    }
-
-    return {
-      selectionId: assistantModelId,
-      providerConfigId: connection.providerConfigId,
-      baseUrl: baseUrl.replace(/\/+$/, ''),
-      apiKey: provider.apiKey || '',
-      modelName: gm.modelId,
-      protocol,
-      chatApiProtocol: nativeTextProtocol ?? resolveChatApiProtocol(provider.chatApiProtocol),
-      usesChatApiProtocol: !gm.executionProfile || !!nativeTextProtocol || gm.executionProfile.preset === 'plugin',
-      pluginProfile: gm.executionProfile?.preset === 'plugin' ? gm.executionProfile : undefined,
-      supportsVision: hasVisionInputCapability(gm),
-      contextSpec: resolveTextModelContextSpec(gm),
-      connectionBaseUrl: provider.baseUrl, connectionCatalogId: provider.catalogId,
-      ...(provider.catalogId === 'magpie' && gm.executionProfile?.preset !== 'plugin' ? {
-        budget: resolveTextModelContextSpec(gm), catalogOutputDeclared: gm.catalogMaxOutputTokens !== undefined,
-      } : {}),
-    };
-  }
-
-  const builtInModel = getConfiguredModelGroups(config, 'ai-text')
-    .flatMap((group) => group.models)
-    .find((model) => model.value === assistantModelId);
-  if (!builtInModel) return null;
-  const provider = config.providers[builtInModel.provider];
-  if (builtInModel.provider === 'muse') {
-    if (!provider || (provider.catalogId ?? 'muse') !== 'muse'
-      || extractModelName(builtInModel.value, 'muse') !== MUSE_TEXT_MODEL) return null;
-    return {
-      selectionId: assistantModelId,
-      providerConfigId: builtInModel.provider,
-      baseUrl: MUSE_BASE_URL,
-      apiKey: '',
-      modelName: MUSE_TEXT_MODEL,
-      protocol: getModelProtocolPreset('openai-chat'),
-      chatApiProtocol: 'openai-compatible',
-      usesChatApiProtocol: true,
-      supportsVision: builtInModel.inputModalities?.includes('image') ?? true,
-      supportsTools: false,
-      transport: 'muse-webview',
-      contextSpec: resolveTextModelContextSpec({ modelId: builtInModel.value }),
-      connectionBaseUrl: provider.baseUrl, connectionCatalogId: provider.catalogId,
-    };
-  }
-  const baseUrl = provider?.baseUrl || DEFAULT_BASE_URLS[builtInModel.provider] || '';
-  if (!provider?.apiKey || !baseUrl) return null;
-  const modelName = extractModelName(builtInModel.value, builtInModel.provider);
-
-  return {
-    selectionId: assistantModelId,
-    providerConfigId: builtInModel.provider,
-    baseUrl: baseUrl.replace(/\/+$/, ''),
-    apiKey: provider.apiKey,
-    modelName,
-    protocol: getModelProtocolPreset('openai-chat'),
-    chatApiProtocol: resolveChatApiProtocol(provider.chatApiProtocol),
-    usesChatApiProtocol: true,
-    contextSpec: resolveTextModelContextSpec({ modelId: builtInModel.value }),
-    connectionBaseUrl: provider.baseUrl, connectionCatalogId: provider.catalogId,
-    supportsVision: provider.selectedModels?.find((model) => (
-      `${builtInModel.provider}/${model.id}` === assistantModelId || model.id === modelName
-    ))?.inputModalities?.includes('image') ?? isVisionCapableTextModel(assistantModelId),
-  };
+  const project = modelId === undefined
+    ? state.projects.find((item) => item.id === (projectId ?? state.currentProjectId)) : undefined;
+  return resolveConfiguredAssistantModel(state.config, project?.settings, modelId);
 }
 
 // ============================================
@@ -204,6 +67,8 @@ export interface StreamingCallOptions {
   projectId?: string;
   /** 本次调用显式选择的文本模型；不可用时拒绝，不回退或修改默认配置。 */
   modelId?: string;
+  /** 只由业务调用方提供。未指定稳定对象时不继承其他业务对话。 */
+  codexScope?: CodexTextScope;
   /** Agent 每轮复用同一个模型选择与能力快照，只在内存中使用。 */
   resolvedModel?: ResolvedModelConfig | null;
   /** 冻结材料的无工具执行器设 false，避免参考文本中的 @ 再读取文件或发起视觉描述。 */
@@ -288,11 +153,39 @@ function buildAssistantTools(userMessage: string): AssistantToolDefinition[] {
   }];
 }
 
-/**
- * 流式请求助手模型。
- *
- * @returns 完整响应文本
- */
+async function streamCodexText(options: StreamingCallOptions, model: string, messages: AssistantModelMessage[],
+  signal: AbortSignal, emit: StreamingCallOptions['onEvent']): Promise<string> {
+  const { executeCodexText, assertCodexTextOnly, resolveCodexTextPrompt } = await import('./codexTextExecution');
+  signal.throwIfAborted();
+  if (options.tools?.length || messages.some((message) => message.role === 'tool' || message.tool_calls?.length || message.tool_call_id)) {
+    throw new Error(t('Codex 文字模型不支持工具调用，请切换模型。'));
+  }
+  const parts: string[] = [];
+  for (const { role, content } of messages) {
+    if (Array.isArray(content)) assertCodexTextOnly(content.some((part) => part.type !== 'text'));
+    let text = typeof content === 'string' ? content : content.map((part) => part.text ?? '').join('\n');
+    if (role === 'user' && options.resolveVisualReferences !== false && text.includes('@')) {
+      text = await resolveCodexTextPrompt(text, { projectId: options.projectId, signal });
+    }
+    parts.push(messages.length === 1 && role === 'user' ? text : `[${role}]\n${text}`);
+  }
+  let emitted = '';
+  const result = await executeCodexText({
+    model, prompt: parts.join('\n\n'), scope: options.codexScope, signal,
+    onDelta: options.nonStream ? undefined : (delta) => {
+      if (!delta || signal.aborted) return;
+      emitted += delta;
+      emit({ type: 'text.delta', delta });
+    },
+  });
+  signal.throwIfAborted();
+  if (!result.startsWith(emitted)) throw new Error(t('Codex 返回的内容与已显示的片段不一致，请核对后重试。'));
+  if (result.length > emitted.length) emit({ type: 'text.delta', delta: result.slice(emitted.length) });
+  emit({ type: 'done', finishReason: 'stop' });
+  return result;
+}
+
+/** 流式请求助手模型，返回完整响应文本。 */
 export async function streamAssistantReply(options: StreamingCallOptions): Promise<string> {
   const resolved = options.resolvedModel === undefined ? resolveAssistantModel(options.projectId, options.modelId) : options.resolvedModel;
   if (!resolved) {
@@ -311,7 +204,7 @@ export async function streamAssistantReply(options: StreamingCallOptions): Promi
   if (!modelConfig.usesChatApiProtocol && modelConfig.protocol.streamFormat !== 'openai-sse') {
     throw new Error('当前助手模型协议未声明 OpenAI SSE 兼容能力，不能用于对话助手或 Agent 工具调用');
   }
-  const usesVolcengineTos = getProviderPolicy(resolveProviderCatalogId(modelConfig.providerConfigId,
+  const usesVolcengineTos = modelConfig.transport !== 'codex' && getProviderPolicy(resolveProviderCatalogId(modelConfig.providerConfigId,
     useAppStore.getState().config.providers[modelConfig.providerConfigId])).upload === 'volcengine-tos';
 
   const {
@@ -327,10 +220,20 @@ export async function streamAssistantReply(options: StreamingCallOptions): Promi
     projectId,
   } = options;
 
-  // 解析器会先发错误事件，再抛异常；两条出口都要在交给消息层前脱敏。
-  const onEvent = (event: AssistantStreamEvent) => emitEvent(event.type === 'error'
-    ? { ...event, message: (usesVolcengineTos ? redactVolcengineErrorText : redactModelProtocolErrorText)(event.message, modelConfig.apiKey) }
-    : event);
+  // 解析器会先发错误再抛异常。保留首次错误的类型和重试标志，插件暂存的结束事件仍需补发。
+  let errorReported = false;
+  let finished = false;
+  const onEvent = (event: AssistantStreamEvent) => {
+    if (finished || (errorReported && event.type !== 'done')) return;
+    if (event.type === 'done') finished = true;
+    if (event.type === 'error') {
+      errorReported = true;
+      const redact = usesVolcengineTos ? redactVolcengineErrorText : redactModelProtocolErrorText;
+      emitEvent({ ...event, message: redact(event.message, modelConfig.apiKey) });
+      return;
+    }
+    emitEvent(event);
+  };
 
   const requestId = `req-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   onEvent({ type: 'start', requestId, modelId: modelConfig.modelName });
@@ -351,12 +254,15 @@ export async function streamAssistantReply(options: StreamingCallOptions): Promi
   else signal?.addEventListener('abort', cancelFromCaller, { once: true });
   if (trackAbort) useAppStore.getState().setActiveRequestAbort(controller);
 
-  const tools = providedTools ?? buildAssistantTools(toolContextMessage ?? userMessage);
+  const tools = providedTools ?? (modelConfig.transport === 'codex' ? [] : buildAssistantTools(toolContextMessage ?? userMessage));
   let pluginLease: PluginProtocolLease | undefined;
   const terminalEvents: AssistantStreamEvent[] = [];
 
   try {
     controller.signal.throwIfAborted();
+    if (modelConfig.transport === 'codex') {
+      return await streamCodexText(options, modelConfig.selectionId, messages, controller.signal, onEvent);
+    }
     assertConnectionCurrent();
     if (modelConfig.pluginProfile) {
       pluginLease = await resolvePluginModelProtocol(modelConfig.pluginProfile, () => useAppStore.getState().installedPlugins, controller);
@@ -401,6 +307,7 @@ export async function streamAssistantReply(options: StreamingCallOptions): Promi
       onEvent({ type: 'done', finishReason: 'stop' });
       return result;
     }
+    const mergeSystemMessages = state.config.providers[modelConfig.providerConfigId]?.mergeSystemMessages === true;
     const builtRequest = modelConfig.usesChatApiProtocol
       ? buildChatApiRequest({
           protocol: modelConfig.chatApiProtocol,
@@ -408,15 +315,21 @@ export async function streamAssistantReply(options: StreamingCallOptions): Promi
           baseUrl: modelConfig.baseUrl,
           model: modelConfig.modelName,
           messages: requestMessages,
+          mergeSystemMessages,
           tools,
           stream: !nonStream,
-          ...getMagpieChatBudgetOptions(modelConfig.chatApiProtocol, modelConfig.budget, modelConfig.catalogOutputDeclared === true),
+          ...getChatBudgetOptions(
+            modelConfig.chatApiProtocol,
+            pluginLease ? undefined : modelConfig.budget ?? modelConfig.contextSpec,
+            modelConfig.budget ? { outputDeclared: modelConfig.catalogOutputDeclared === true } : undefined,
+          ),
           signal: controller.signal,
         })
       : buildModelProtocolRequest({
           apiKey: modelConfig.apiKey,
           baseUrl: modelConfig.baseUrl,
           protocol: modelConfig.protocol,
+          mergeSystemMessages,
           signal: controller.signal,
           variables: {
             model: modelConfig.modelName,
@@ -469,7 +382,7 @@ export async function streamAssistantReply(options: StreamingCallOptions): Promi
     const safeError = (usesVolcengineTos ? redactVolcengineError : redactModelProtocolError)(error, modelConfig.apiKey);
     const msg = safeError instanceof Error ? safeError.message : typeof safeError === 'string' ? safeError : '未知错误';
     const budgetError = error instanceof ChatRequestBudgetError;
-    onEvent({ type: 'error', code: budgetError ? error.code : 'FETCH_ERROR', message: msg, retryable: !budgetError });
+    onEvent({ type: 'error', code: budgetError ? error.code : 'FETCH_ERROR', message: msg, retryable: !budgetError && modelConfig.transport !== 'codex' });
     onEvent({ type: 'done', finishReason: 'error' });
     throw budgetError && safeError !== error ? new ChatRequestBudgetError(msg) : safeError;
   } finally {

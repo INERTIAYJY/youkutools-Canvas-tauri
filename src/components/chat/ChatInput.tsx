@@ -9,6 +9,18 @@ import { Icon } from '@iconify/react';
 import LazyLoadBoundary from '../shared/LazyLoadBoundary';
 import SendShortcutMenu from '../shared/SendShortcutMenu';
 import ModelSelector from '../nodes/shared/ModelSelector';
+import { codexEffortLabel } from '../nodes/shared/useCodexTextModels';
+import { parseCodexTextRef } from '../../services/ai/codexTextModel';
+import Select from '../shared/Select';
+import {
+  ANTIGRAVITY_EXTERNAL_PROVIDER_ID,
+  CODEX_EXTERNAL_PROVIDER_ID,
+  isAntigravityEffort,
+  isCodexEffort,
+  supportsCodexModel,
+  supportsExternalAgentModel,
+  type ExternalAgentDescriptor,
+} from '../../types/externalAgent';
 import ContextUsageIndicator from './ContextUsageIndicator';
 import ChatComposerEditor, { getChatComposerNodeIds, type ChatComposerEditorHandle, type ChatComposerReference } from './ChatComposerEditor';
 import ChatImageAttachments from './ChatImageAttachments';
@@ -56,8 +68,33 @@ const MEDIA_KIND_ICONS: Record<string, string> = {
   audio: 'mdi:music-note-outline',
 };
 
+const codexMenuValue = (id: string) => `${CODEX_EXTERNAL_PROVIDER_ID}/${id}`;
+const antigravityMenuValue = (id: string) => `${ANTIGRAVITY_EXTERNAL_PROVIDER_ID}/${id}`;
+function externalEffortLabel(effort: string, t: typeof translate): string {
+  switch (effort.toLowerCase()) {
+    case 'none': return t('无（None）');
+    case 'extra': return t('超高（Extra）');
+    case 'low':
+    case 'medium':
+    case 'high':
+    case 'xhigh':
+    case 'max':
+    case 'ultra':
+    case 'persistent':
+      return codexEffortLabel(effort.toLowerCase(), t);
+    default:
+      return effort;
+  }
+}
 const REFERENCE_SUGGESTION_LIST_ID = 'chat-reference-suggestions';
 const SKILL_SUGGESTION_LIST_ID = 'chat-skill-suggestions';
+/** `@` / `/` 补全由键入触发：只做极短淡入淡出，不做位移和缩放，避免打断输入节奏。 */
+const KEYBOARD_SUGGESTION_MOTION = {
+  initial: { opacity: 0 },
+  animate: { opacity: 1 },
+  exit: { opacity: 0 },
+  transition: { duration: 0.1 },
+} as const;
 
 // 主/独立助手复用节点胶囊；构造时读取当前镜像，避免画布更新重建输入 DOM、打断光标。
 const CHAT_REFERENCE_PRESENTATION = {
@@ -170,6 +207,16 @@ interface ChatInputProps {
   /** 独立窗口由主窗口下发的脱敏文本模型分组。 */
   assistantModelGroups?: ModelGroup[];
   executionSelection?: AssistantExecutionSelection;
+  codexConversationId?: string;
+  codexProvider?: ExternalAgentDescriptor;
+  codexRefreshing?: boolean;
+  codexRefreshFailed?: boolean;
+  onRefreshCodex?: (force: boolean) => void;
+  antigravityProvider?: ExternalAgentDescriptor;
+  antigravityRefreshing?: boolean;
+  antigravityRefreshFailed?: boolean;
+  onRefreshAntigravity?: (force: boolean) => void;
+  onCodexChange?: (selection: AssistantExecutionSelection) => void;
   teamConfiguration?: ReactNode;
   teamContextHint?: string;
   appearanceMode: 'dark' | 'light';
@@ -208,6 +255,16 @@ export default function ChatInput({
   assistantModelHint,
   assistantModelGroups,
   executionSelection,
+  codexConversationId,
+  codexProvider,
+  codexRefreshing = false,
+  codexRefreshFailed = false,
+  onRefreshCodex,
+  antigravityProvider,
+  antigravityRefreshing = false,
+  antigravityRefreshFailed = false,
+  onRefreshAntigravity,
+  onCodexChange,
   teamConfiguration,
   teamContextHint,
   appearanceMode,
@@ -235,6 +292,9 @@ export default function ChatInput({
   onSkillUsed,
 }: ChatInputProps) {
   const t = useT();
+  const codex = executionSelection?.kind === 'codex' ? executionSelection : undefined;
+  const antigravity = executionSelection?.kind === 'antigravity' ? executionSelection : undefined;
+  const externalChat = codex ?? antigravity;
   const inputRef = useRef<ChatComposerEditorHandle>(null);
   const reduceMotion = useReducedMotion();
   const performanceMode = useSyncExternalStore(subscribePerformanceMode, getPerformanceModeEnabled, getPerformanceModeEnabled);
@@ -512,7 +572,7 @@ export default function ChatInput({
   }, [insertDramaMention, insertModelMention, insertNodeMention]);
 
   const handleSuggestionKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
-    if (disabled) return false;
+    if (disabled || externalChat) return false;
     const suggestionsOpen = modelMenuOpen || skillMenuOpen;
     if (!suggestionsOpen) return false;
     if (!['ArrowDown', 'ArrowUp', 'Enter', 'Escape'].includes(event.key)) return false;
@@ -549,6 +609,7 @@ export default function ChatInput({
     }
     return true;
   }, [
+    externalChat,
     disabled,
     insertSkillReference,
     modelMenuOpen,
@@ -611,8 +672,8 @@ export default function ChatInput({
     }),
   ];
 
-  const modelMenuVisible = !disabled && modelMenuOpen;
-  const skillMenuVisible = !disabled && skillMenuOpen;
+  const modelMenuVisible = !disabled && !externalChat && modelMenuOpen;
+  const skillMenuVisible = !disabled && !externalChat && skillMenuOpen;
   const activeSuggestionId = modelMenuVisible
     ? (referenceSuggestions.length > 0
       ? `chat-reference-suggestion-${resolvedActiveSuggestionIndex}`
@@ -656,16 +717,140 @@ export default function ChatInput({
     return () => window.removeEventListener('chat-open-reference-menu', openModelReferences);
   }, [disabled]);
 
+  const codexConnected = codexProvider?.available && !!codexProvider.executionFingerprint;
+  const codexModel = codexConnected && codex?.executionFingerprint === codexProvider.executionFingerprint
+    ? codexProvider.models.find((model) => model.id === codex.modelId) : undefined;
+  const codexEfforts = codexModel?.reasoningEfforts?.filter(isCodexEffort) ?? [];
+  const codexEffort = codex?.effort ?? codexModel?.defaultReasoningEffort;
+  const invalidEffort = !!codexModel && codexEffort !== undefined && !codexEfforts.includes(codexEffort);
+  const codexBlocked = !!codex && (codexRefreshing || !codexModel || invalidEffort);
+  const codexLocked = disabled || hasActiveTask || codexRefreshing;
+  const catalogFailed = codexRefreshFailed || !!codexProvider?.modelCatalogError;
+  const catalogEmpty = !codexProvider?.models.length;
+  const showApiBilling = codexConnected && codexProvider.authMode !== 'chatgpt';
+  const staleModel = codexConnected && !catalogEmpty && !!codex?.modelId && !codexModel;
+  const catalogHint = codexRefreshing ? t('正在刷新 Codex 模型…')
+    : catalogFailed && catalogEmpty && !codex ? t('模型列表加载失败，请重新打开菜单重试。')
+    : catalogFailed ? (catalogEmpty ? t('模型列表刷新失败，请重试。') : t('刷新失败，正在使用上次的模型列表。'))
+      : !codexConnected ? t('请在设置里的「外部 Agent」连接 Codex')
+        : catalogEmpty ? t('没有可用的 Codex 模型，请刷新。') : undefined;
+  const showCodexStatus = codex && (showApiBilling || catalogHint || invalidEffort || staleModel);
+  // 临时切回普通模型时，仅在同一对话、同一执行身份下沿用推理档位。
+  const lastCodex = useRef<{ conversationId: string; fingerprint: string; effort: string } | null>(null);
+  const lastAntigravity = useRef<{ conversationId: string; fingerprint: string; effort: string } | null>(null);
+  const antigravityConnected = antigravityProvider?.available && !!antigravityProvider.executionFingerprint;
+  const antigravityModel = antigravityConnected && antigravity?.executionFingerprint === antigravityProvider.executionFingerprint
+    ? antigravityProvider.models.find((model) => model.id === antigravity.modelId) : undefined;
+  const antigravityEfforts = antigravityModel?.reasoningEfforts?.filter(isAntigravityEffort) ?? [];
+  const antigravityEffort = antigravity?.effort ?? antigravityModel?.defaultReasoningEffort;
+  const invalidAntigravityEffort = !!antigravityModel && antigravityEffort !== undefined && !antigravityEfforts.includes(antigravityEffort);
+  const antigravityBlocked = !!antigravity && (antigravityRefreshing || !antigravityModel || invalidAntigravityEffort);
+  const antigravityLocked = disabled || hasActiveTask || antigravityRefreshing;
+  const antigravityCatalogFailed = antigravityRefreshFailed || !!antigravityProvider?.modelCatalogError;
+  const antigravityCatalogEmpty = !antigravityProvider?.models.length;
+  const showAntigravityApiBilling = antigravityConnected && antigravityProvider.authMode !== 'google';
+  const staleAntigravityModel = antigravityConnected && !antigravityCatalogEmpty && !!antigravity?.modelId && !antigravityModel;
+  const antigravityCatalogHint = antigravityRefreshing ? t('正在刷新 Antigravity 模型…')
+    : antigravityCatalogFailed && antigravityCatalogEmpty && !antigravity ? t('模型列表加载失败，请重新打开菜单重试。')
+    : antigravityCatalogFailed ? (antigravityCatalogEmpty ? t('模型列表刷新失败，请重试。') : t('刷新失败，正在使用上次的模型列表。'))
+      : !antigravityConnected ? t('请在设置里的「外部 Agent」连接 Antigravity')
+        : antigravityCatalogEmpty ? t('没有可用的 Antigravity 模型，请刷新。') : undefined;
+  const showAntigravityStatus = antigravity && (showAntigravityApiBilling || antigravityCatalogHint || invalidAntigravityEffort || staleAntigravityModel);
+  const selectCodexModel = (value: string) => {
+    if (codexLocked || !codexProvider?.available || !codexProvider.executionFingerprint) return;
+    const target = codexProvider.models.find((model) => codexMenuValue(model.id) === value);
+    if (!target) return;
+    if (antigravity) {
+      lastAntigravity.current = codexConversationId && antigravityModel && antigravityEffort && !invalidAntigravityEffort
+        ? { conversationId: codexConversationId, fingerprint: antigravity.executionFingerprint, effort: antigravityEffort }
+        : null;
+    }
+    const cached = lastCodex.current;
+    const previous = codexModel ? codexEffort
+      : !codex && cached && cached.conversationId === codexConversationId && cached.fingerprint === codexProvider.executionFingerprint
+        ? cached.effort : undefined;
+    const effort = previous && target.reasoningEfforts?.includes(previous) ? previous : target.defaultReasoningEffort;
+    if (!supportsCodexModel(codexProvider.models, target.id, effort)) return;
+    onCodexChange?.({ kind: 'codex', modelId: target.id, executionFingerprint: codexProvider.executionFingerprint,
+      ...(effort ? { effort } : {}) });
+    if (previous && effort && previous !== effort) showToast(t('已切换到该模型的默认思考强度「{effort}」', { effort: codexEffortLabel(effort, t) }));
+  };
+  const selectAntigravityModel = (value: string) => {
+    if (antigravityLocked || !antigravityProvider?.available || !antigravityProvider.executionFingerprint) return;
+    const target = antigravityProvider.models.find((model) => antigravityMenuValue(model.id) === value);
+    if (!target) return;
+    if (codex) {
+      lastCodex.current = codexConversationId && codexModel && codexEffort && !invalidEffort
+        ? { conversationId: codexConversationId, fingerprint: codex.executionFingerprint, effort: codexEffort }
+        : null;
+    }
+    const cached = lastAntigravity.current;
+    const previous = antigravityModel ? antigravityEffort
+      : !antigravity && cached && cached.conversationId === codexConversationId && cached.fingerprint === antigravityProvider.executionFingerprint
+        ? cached.effort : undefined;
+    const effort = previous && target.reasoningEfforts?.includes(previous) ? previous : target.defaultReasoningEffort;
+    if (!supportsExternalAgentModel(ANTIGRAVITY_EXTERNAL_PROVIDER_ID, antigravityProvider.models, target.id, effort)) return;
+    onCodexChange?.({ kind: 'antigravity', modelId: target.id, executionFingerprint: antigravityProvider.executionFingerprint,
+      ...(effort ? { effort } : {}) });
+    if (previous && effort && previous !== effort) showToast(t('已切换到该模型的默认思考强度「{effort}」', { effort: externalEffortLabel(effort, t) }));
+  };
+  const projectCodex = !externalChat && parseCodexTextRef(selectedTextModel);
+  const projectCodexLabel = projectCodex && (codexProvider?.executionFingerprint === projectCodex.executionFingerprint
+    ? codexProvider.models.find((model) => model.id === projectCodex.modelId)?.name : undefined);
+  const allowExternalGroups = !assistantModelDisabled && executionSelection?.kind !== 'team';
+  const showCodexGroup = allowExternalGroups && !!(codex || onCodexChange);
+  const showAntigravityGroup = allowExternalGroups && !!(antigravity || antigravityProvider || onRefreshAntigravity);
+  const codexGroups = showCodexGroup ? [{
+    id: CODEX_EXTERNAL_PROVIDER_ID,
+    label: 'Codex',
+    badgeText: 'CX',
+    activeLabel: codex ? codexModel?.name ?? t('选择 Codex 模型')
+      : projectCodex ? projectCodexLabel || projectCodex.modelId : undefined,
+    description: catalogHint ?? t('与 Codex 文字对话，不调用画布工具'),
+    disabled: codexLocked || !codexConnected || catalogEmpty,
+    disabledReason: catalogHint,
+    items: codexConnected && !catalogEmpty
+      ? codexProvider.models.map(({ id, name, isDefault }) => ({
+        value: codexMenuValue(id), label: isDefault ? `${name} · ${t('默认')}` : name,
+      }))
+      : [{ value: codexMenuValue(''), label: catalogHint ?? t('选择 Codex 模型'), disabled: true }],
+    onMenuOpen: !codex && !codexLocked && (!codexConnected || catalogEmpty) ? () => onRefreshCodex?.(false) : undefined,
+    onSelect: selectCodexModel,
+  }] : [];
+  const antigravityGroups = showAntigravityGroup ? [{
+    id: ANTIGRAVITY_EXTERNAL_PROVIDER_ID,
+    label: 'Antigravity',
+    badgeText: 'AG',
+    activeLabel: antigravity ? antigravityModel?.name ?? t('选择 Antigravity 模型') : undefined,
+    description: antigravityCatalogHint ?? t('与 Antigravity 文字对话，不调用画布工具'),
+    disabled: antigravityLocked || !antigravityConnected || antigravityCatalogEmpty,
+    disabledReason: antigravityCatalogHint,
+    items: antigravityConnected && !antigravityCatalogEmpty
+      ? antigravityProvider.models.map(({ id, name, isDefault }) => ({
+        value: antigravityMenuValue(id), label: isDefault ? `${name} · ${t('默认')}` : name,
+      }))
+      : [{ value: antigravityMenuValue(''), label: antigravityCatalogHint ?? t('选择 Antigravity 模型'), disabled: true }],
+    onMenuOpen: !antigravity && !antigravityLocked && (!antigravityConnected || antigravityCatalogEmpty)
+      ? () => onRefreshAntigravity?.(false) : undefined,
+    onSelect: selectAntigravityModel,
+  }] : [];
+  const extraModelGroups = showCodexGroup || showAntigravityGroup
+    ? [...codexGroups, ...antigravityGroups] : undefined;
+  const externalBlocked = codexBlocked || antigravityBlocked;
+  const codexLabel = (label: string, isDefault?: boolean) => isDefault
+    ? <>{label}<span className="text-canvas-text-muted [.ui-select__trigger-text_&]:hidden"> · {t('默认')}</span></>
+    : label;
   const inputImages = parseChatImageReferences(inputValue);
   const images = [...new Map([...inputImages, ...imageDrafts].map((image) => [image.fileName, image])).values()];
-  const sendDisabled = (!inputValue.trim() && !images.length) || disabled;
+  const sendDisabled = (!inputValue.trim() && !images.length) || disabled || externalBlocked;
   const sendButton = (
     <button type="button" disabled={sendDisabled} onClick={onSend}
       className="ui-ai-input__icon-btn ui-ai-input__submit chat-panel-send-btn"
       aria-haspopup="menu" aria-expanded={!disabled && !!shortcutMenuAnchor}
       aria-label={hasActiveTask ? t('将消息加入队列') : t('发送消息')}
       title={`${hasActiveTask ? t('当前任务完成后发送') : t('发送消息')} · ${getPromptSubmitShortcutHint(submitShortcut)} · ${t('右键设置发送快捷键')}`}>
-      <Icon icon={hasActiveTask ? 'mdi:playlist-plus' : 'lucide:arrow-up'} width={16} height={16} aria-hidden="true" />
+      {/* 输入框失焦时图标路径可能重建，让按钮始终接收按下和松开。 */}
+      <Icon icon={hasActiveTask ? 'mdi:playlist-plus' : 'lucide:arrow-up'} className="pointer-events-none" width={16} height={16} aria-hidden="true" />
     </button>
   );
 
@@ -680,7 +865,7 @@ export default function ChatInput({
             if (nextValue !== inputValue) onInputChange(nextValue);
             onRemoveImage?.(fileName);
           }} />
-          {localFileGrants.length > 0 && (
+          {!externalChat && localFileGrants.length > 0 && (
             <div className="mb-2 flex max-h-16 flex-wrap gap-1.5 overflow-y-auto">
               {localFileGrants.map((grant) => (
                 <span
@@ -711,13 +896,13 @@ export default function ChatInput({
             ref={inputRef}
             value={inputValue}
             onChange={(value) => { if (!disabled) onInputChange(value); }}
-            onSubmit={onSend}
+            onSubmit={externalBlocked ? () => undefined : onSend}
             canSubmitEmpty={imageDrafts.length > 0}
             submitShortcut={submitShortcut}
             nodeDisplayIds={nodeDisplayIds}
             referencePresentation={CHAT_REFERENCE_PRESENTATION}
             onMentionQueryChange={(query) => {
-              if (disabled) return;
+              if (disabled || externalChat) return;
               setModelMenuOpen(query != null);
               setActiveSuggestionIndex(0);
               const nextQuery = query ?? '';
@@ -730,7 +915,7 @@ export default function ChatInput({
               if (query != null) setSkillMenuOpen(false);
             }}
             onSlashQueryChange={(query) => {
-              if (disabled) return;
+              if (disabled || externalChat) return;
               setSkillMenuOpen(query != null);
               setActiveSuggestionIndex(0);
               setSkillQuery(query ?? '');
@@ -740,7 +925,7 @@ export default function ChatInput({
             suggestionListId={modelMenuOpen ? REFERENCE_SUGGESTION_LIST_ID : SKILL_SUGGESTION_LIST_ID}
             activeSuggestionId={activeSuggestionId}
             suggestionsOpen={modelMenuVisible || skillMenuVisible}
-            placeholder={`${t('输入消息，@n 节点 · @a 资产 · @m 模型 · / 调用 Skill')}\n${getPromptSubmitShortcutHint(submitShortcut)}`}
+            placeholder={`${codex ? t('与 Codex 文字对话，不调用画布工具') : antigravity ? t('与 Antigravity 文字对话，不调用画布工具') : t('输入消息，@n 节点 · @a 资产 · @m 模型 · / 调用 Skill')}\n${getPromptSubmitShortcutHint(submitShortcut)}`}
             disabled={disabled}
           />
         </div>
@@ -749,16 +934,23 @@ export default function ChatInput({
           <p className="min-w-0 px-2 pb-1 text-xs leading-relaxed text-canvas-text-secondary">{teamContextHint}</p>
         )}
         {assistantModelHint && <p className="ui-hint px-2 pb-1">{assistantModelHint}</p>}
+        {showCodexStatus && <div className="ui-hint flex flex-wrap items-center gap-x-2 gap-y-1 px-2 pb-1" role="status">
+          {showApiBilling && t('使用 OpenAI API Key，按 API 用量计费')}
+          {catalogHint}
+          {!codexRefreshing && invalidEffort && t('请重新选择思考强度。')}
+          {!codexRefreshing && staleModel && t('请刷新 Codex 连接并重新选择模型')}
+        </div>}
+        {showAntigravityStatus && <div className="ui-hint flex flex-wrap items-center gap-x-2 gap-y-1 px-2 pb-1" role="status">
+          {showAntigravityApiBilling && t('使用 Gemini API Key，按 API 用量计费')}
+          {antigravityCatalogHint}
+          {!antigravityRefreshing && invalidAntigravityEffort && t('请重新选择思考强度。')}
+          {!antigravityRefreshing && staleAntigravityModel && t('请刷新 Antigravity 连接并重新选择模型')}
+        </div>}
         <div className="ui-ai-input__footer ui-ai-input__footer--single-row chat-panel-input-toolbar">
           <AnimatePresence>
             {modelMenuVisible && (
             <motion.div
-              initial={reduceMotion ? { opacity: 0 } : { opacity: 0, y: 6, scale: 0.97 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={reduceMotion ? { opacity: 0 } : { opacity: 0, y: 6, scale: 0.97 }}
-              transition={reduceMotion
-                ? { duration: 0.1 }
-                : { type: 'spring', visualDuration: 0.22, bounce: 0 }}
+              {...KEYBOARD_SUGGESTION_MOTION}
               className="absolute bottom-[calc(100%+8px)] left-0 right-0 z-20"
             >
               <MentionPicker
@@ -799,12 +991,7 @@ export default function ChatInput({
           <AnimatePresence>
           {skillMenuVisible && (
             <motion.div
-              initial={reduceMotion ? { opacity: 0 } : { opacity: 0, y: 6, scale: 0.97 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={reduceMotion ? { opacity: 0 } : { opacity: 0, y: 6, scale: 0.97 }}
-               transition={reduceMotion
-                 ? { duration: 0.1 }
-                 : { type: 'spring', visualDuration: 0.22, bounce: 0 }}
+              {...KEYBOARD_SUGGESTION_MOTION}
                id={SKILL_SUGGESTION_LIST_ID}
                role="listbox"
                aria-label={t('Skill 引用')}
@@ -882,21 +1069,72 @@ export default function ChatInput({
 
           {teamConfiguration}
 
-          {/* 助手只显示实际绑定；不能借用节点历史偏好冒充已选择的对话模型。 */}
+          {/* 外部执行器只在对话内选择，不进入普通模型目录或节点偏好。 */}
           {executionSelection?.kind !== 'team' && <ModelSelector
             appearance="pill"
             theme={appearanceMode}
             nodeType="ai-text"
-            selectedModel={selectedTextModel ?? ''}
-            disabled={disabled || assistantModelDisabled}
-            onSelect={handleTextModelSelect}
+            selectedModel={codex ? codexModel && codexMenuValue(codexModel.id)
+              : antigravity ? antigravityModel && antigravityMenuValue(antigravityModel.id)
+                : selectedTextModel ?? ''}
+            disabled={disabled || assistantModelDisabled || (!!codex && codexLocked) || (!!antigravity && antigravityLocked)}
+            onSelect={(model) => {
+              if (codex) {
+                lastCodex.current = codexConversationId && codexModel && codexEffort && !invalidEffort
+                  ? { conversationId: codexConversationId, fingerprint: codex.executionFingerprint, effort: codexEffort }
+                  : null;
+              }
+              if (antigravity) {
+                lastAntigravity.current = codexConversationId && antigravityModel && antigravityEffort && !invalidAntigravityEffort
+                  ? { conversationId: codexConversationId, fingerprint: antigravity.executionFingerprint, effort: antigravityEffort }
+                  : null;
+              }
+              handleTextModelSelect(model);
+            }}
+            extraGroups={extraModelGroups}
             configuredGroupsOverride={assistantModelGroups}
             generalModelsOverride={assistantModelGroups ? [] : mediaModels}
             groupAvailability={modelGroupAvailability}
           />}
 
+          {codex && <div className="flex min-w-0 items-center gap-1">
+            {codexModel && codexEfforts.length > 0 && <Select size="sm" className="min-w-0 flex-[0_1_8rem]"
+              aria-label={t('思考强度')} placeholder={t('思考强度')} disabled={codexLocked}
+              title={codexEffort && !invalidEffort ? t('思考强度 · {effort}', { effort: codexEffortLabel(codexEffort, t) }) : t('思考强度')}
+              value={invalidEffort ? '' : codexEffort ?? ''}
+              options={codexEfforts.map((value) => ({
+                value, label: codexLabel(codexEffortLabel(value, t), value === codexModel.defaultReasoningEffort),
+              }))}
+              onChange={(effort) => {
+                if (!codexLocked && codexEfforts.includes(effort)) onCodexChange?.({ ...codex, effort });
+              }} />}
+            <button type="button" className="ui-ai-input__icon-btn shrink-0" onClick={() => onRefreshCodex?.(true)}
+              aria-label={t('刷新 Codex 模型')} title={t('刷新 Codex 模型')} disabled={codexLocked} aria-busy={codexRefreshing}>
+              <Icon icon={codexRefreshing ? 'mdi:loading' : 'mdi:refresh'} width="14"
+                className={codexRefreshing ? 'animate-spin motion-reduce:animate-none' : undefined} />
+            </button>
+          </div>}
+
+          {antigravity && <div className="flex min-w-0 items-center gap-1">
+            {antigravityModel && antigravityEfforts.length > 0 && <Select size="sm" className="min-w-0 flex-[0_1_8rem]"
+              aria-label={t('思考强度')} placeholder={t('思考强度')} disabled={antigravityLocked}
+              title={antigravityEffort && !invalidAntigravityEffort ? t('思考强度 · {effort}', { effort: externalEffortLabel(antigravityEffort, t) }) : t('思考强度')}
+              value={invalidAntigravityEffort ? '' : antigravityEffort ?? ''}
+              options={antigravityEfforts.map((value) => ({
+                value, label: codexLabel(externalEffortLabel(value, t), value === antigravityModel.defaultReasoningEffort),
+              }))}
+              onChange={(effort) => {
+                if (!antigravityLocked && antigravityEfforts.includes(effort)) onCodexChange?.({ ...antigravity, effort });
+              }} />}
+            <button type="button" className="ui-ai-input__icon-btn shrink-0" onClick={() => onRefreshAntigravity?.(true)}
+              aria-label={t('刷新 Antigravity 模型')} title={t('刷新 Antigravity 模型')} disabled={antigravityLocked} aria-busy={antigravityRefreshing}>
+              <Icon icon={antigravityRefreshing ? 'mdi:loading' : 'mdi:refresh'} width="14"
+                className={antigravityRefreshing ? 'animate-spin motion-reduce:animate-none' : undefined} />
+            </button>
+          </div>}
+
           <div className="ui-ai-input__tools">
-            <div className="ui-ai-input__actions">
+            {!externalChat && <div className="ui-ai-input__actions">
               <button
                 type="button"
                 disabled={disabled}
@@ -943,12 +1181,12 @@ export default function ChatInput({
                   <Icon icon="mdi:paperclip" width="14" />
                 </button>
               )}
-            </div>
-            <div className="flex h-7 w-7 items-center justify-center">
+            </div>}
+            {!externalChat && <div className="flex h-7 w-7 items-center justify-center">
               <ContextUsageIndicator usage={contextUsage ?? null} />
-            </div>
+            </div>}
 
-            {hasActiveTask && onInterject && (inputValue.trim() || images.length > 0) && !disabled && (
+            {!externalChat && hasActiveTask && onInterject && (inputValue.trim() || images.length > 0) && !disabled && (
               <button
                 type="button"
                 onClick={onInterject}

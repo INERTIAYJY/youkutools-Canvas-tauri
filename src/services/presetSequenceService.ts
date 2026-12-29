@@ -13,6 +13,7 @@ import { generateId } from '../store/store.utils';
 import { useAppStore } from '../store/useAppStore';
 import { getGenerationNodeType } from '../utils/nodeGeneration';
 import { executeGeneration } from './generationService';
+import { presetCloudWorkflowId } from './workflowExecutionService';
 import {
   MAX_PRESET_CONCURRENCY,
   composeStepPrompt,
@@ -107,6 +108,7 @@ export function buildPresetSequencePlan({
   const nodes: Node<BaseNodeData>[] = [];
   const edges: Edge[] = [];
   const currentPrompt = String(sourceNode.data.prompt ?? '');
+  const workflows = useAppStore.getState().workflows;
   let previousNode = sourceNode;
   let nextX = sourceNode.position.x
     + (Number(sourceNode.data.nodeWidth) || DEFAULT_DIMENSIONS[preset.nodeType].width)
@@ -124,6 +126,13 @@ export function buildPresetSequencePlan({
     const modelType = previousType === 'ai-markdown' ? getGenerationNodeType(previousType) : previousType;
     const canInheritModel = modelType === step.nodeType;
     const provider = step.provider || (canInheritModel ? previousNode.data.provider : undefined);
+    const model = step.model || (canInheritModel ? previousNode.data.model : undefined);
+    // 引用来源只影响提示词和连线，工作流与模型从同一个步骤继承。
+    const inheritedWorkflowId = canInheritModel && provider === previousNode.data.provider && model === previousNode.data.model
+      ? previousNode.data.workflowId : undefined;
+    const inheritsBinding = canInheritModel && !step.model && !step.provider && !step.workflowId;
+    const workflowId = provider === 'comfyui' ? step.workflowId || inheritedWorkflowId
+      : presetCloudWorkflowId(step.nodeType, inheritsBinding ? previousNode.data : step, workflows);
 
     const data: BaseNodeData = {
       type: step.nodeType,
@@ -131,12 +140,9 @@ export function buildPresetSequencePlan({
       prompt,
       role: 'generator',
       status: 'idle',
-      model: step.model || (canInheritModel ? previousNode.data.model : undefined),
+      model,
       provider,
-      // ComfyUI 靠 workflowId 走本地执行路径，只带 provider 会在生成时找不到工作流（同 createPresetNode）
-      ...(provider === 'comfyui' && (step.workflowId || sourceNode.data.workflowId)
-        ? { workflowId: step.workflowId || sourceNode.data.workflowId }
-        : {}),
+      ...(workflowId ? { workflowId } : {}),
       imageSize: step.imageSize || (canInheritModel ? previousNode.data.imageSize : undefined),
       aspectRatio: step.aspectRatio || (canInheritModel ? previousNode.data.aspectRatio : undefined),
       ...dimensions,

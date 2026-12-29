@@ -27,6 +27,8 @@ const hooks = vi.hoisted(() => ({
   dirty: false,
   container: null as HTMLDivElement | null,
   panelState: {} as AppState,
+  executeManaged: vi.fn(),
+  assistantGroups: [] as NonNullable<ChatStateSnapshot['assistantModelGroups']>,
   estimateUsage: vi.fn((_messages: unknown, _summary: unknown, _model: unknown) => null),
   submit: vi.fn((_options: { content: string; conversationId: string; onProgress?: () => void }) => ({
     status: 'started', userMessageId: 'sent-user', assistantMessageId: 'sent-assistant',
@@ -115,7 +117,8 @@ vi.mock('../../src/services/ai/generationRuntime', () => ({
 }));
 vi.mock('../../src/services/chat/contextManager', () => ({ estimateConversationUsage: hooks.estimateUsage }));
 vi.mock('../../src/services/chat/detachedChatSyncController', () => ({
-  buildChatModelCatalog: () => ({ assistantModelGroups: [], mediaModelOptions: [], mediaModelAvailability: {} }),
+  executeManagedChatOperation: hooks.executeManaged,
+  buildChatModelCatalog: () => ({ assistantModelGroups: hooks.assistantGroups, mediaModelOptions: [], mediaModelAvailability: {} }),
   createDetachedChatSyncController: () => ({ start: async () => {}, dispose: () => {} }),
 }));
 vi.mock('../../src/components/chat/ChatInput', () => ({ default: 'chat-input' }));
@@ -134,6 +137,7 @@ import MessageBubble from '../../src/components/chat/MessageBubble';
 import CreationProfilePicker from '../../src/components/shared/creationProfiles/CreationProfilePicker';
 import type { ChatStateSnapshot } from '../../src/services/chat/chatWindowService';
 import * as chatWindowService from '../../src/services/chat/chatWindowService';
+import { CODEX_EXTERNAL_CAPABILITIES } from '../../src/services/chat/externalAgents/externalAgentRegistry';
 import { setLocale } from '../../src/i18n';
 
 function createMessage(
@@ -220,8 +224,10 @@ function scrollContainer(): HTMLDivElement {
 
 function renderPanel(props: ComponentProps<typeof ChatPanel> = {}): ReactElement {
   hooks.stateCursor = hooks.refCursor = hooks.memoCursor = hooks.effectCursor = 0;
+  hooks.layoutEffects = [];
   hooks.pendingEffects = [];
   const tree = ChatPanel(props);
+  hooks.layoutEffects.forEach((effect) => effect());
   hooks.pendingEffects.forEach((effect) => effect());
   return tree;
 }
@@ -263,6 +269,7 @@ describe('ChatMessages', () => {
     hooks.container = null;
     hooks.submit.mockClear();
     hooks.estimateUsage.mockClear();
+    hooks.assistantGroups = [];
     frames.clear();
     vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
       const id = ++nextFrame;
@@ -622,6 +629,175 @@ describe('ChatMessages', () => {
     });
     expect(render(bindConversation(second, 'conversation-b')).inputValue).toBe('');
     expect(render(bindConversation(first, 'conversation-a')).inputValue).toBe('只属于 A 页的欢迎建议');
+  });
+
+  it('主窗合并重复的 Codex 冷加载，切换会话后旧请求不再锁定菜单或回填失败状态', async () => {
+    preparePanel([]);
+    let rejectOld!: (reason: Error) => void;
+    const pending = new Promise<never>((_, reject) => { rejectOld = reject; });
+    hooks.executeManaged.mockResolvedValue([]).mockReturnValueOnce(pending);
+    const input = () => panelChild<{
+      onRefreshCodex: (force: boolean) => Promise<void>;
+      codexRefreshing: boolean;
+      codexRefreshFailed: boolean;
+    }>(renderPanel(), 'chat-input');
+    const first = input().onRefreshCodex(false);
+    const second = input().onRefreshCodex(false);
+    await Promise.resolve();
+    expect(hooks.executeManaged).toHaveBeenCalledTimes(1);
+    expect(hooks.executeManaged.mock.calls[0].slice(0, 3)).toEqual([
+      { kind: 'refresh_external_agents', preferCache: true }, 'project', 'conversation-1',
+    ]);
+    expect(input().codexRefreshing).toBe(true);
+
+    const next = { ...hooks.panelState.conversations[0], id: 'conversation-2' };
+    hooks.panelState = { ...hooks.panelState, activeConversationId: next.id,
+      conversations: [...hooks.panelState.conversations, next] };
+    renderPanel();
+    await Promise.resolve();
+    expect(input().codexRefreshing).toBe(false);
+    rejectOld(new Error('旧会话加载失败'));
+    await Promise.all([first, second]);
+    expect(input().codexRefreshFailed).toBe(false);
+    await input().onRefreshCodex(false);
+    expect(hooks.executeManaged).toHaveBeenCalledTimes(2);
+    expect(hooks.executeManaged.mock.calls[1][2]).toBe(next.id);
+  });
+
+  it('独立助手选中快照中的 Codex 模型不重复读取，手动刷新才强制探测', async () => {
+    preparePanel([]);
+    const selection = { kind: 'codex' as const, modelId: 'astra', effort: 'low', executionFingerprint: 'a'.repeat(64) };
+    const snapshot: ChatStateSnapshot = {
+      conversations: hooks.panelState.conversations, activeConversationId: 'conversation-1',
+      messages: [], agentTasks: [], projectId: 'project', generalModels: [], assistantModelGroups: [],
+      mediaModelOptions: [], nodes: [], dramaAssets: { version: 2, characters: [], scenes: [], props: [] },
+      skillOptions: [], composerDraft: '', composerDrafts: {}, panelView: 'chat',
+      externalAgents: [{ id: 'codex-app-server', name: 'Codex', available: true, authMode: 'chatgpt',
+        executionFingerprint: selection.executionFingerprint, capabilities: CODEX_EXTERNAL_CAPABILITIES,
+        models: [{ id: 'astra', name: 'Astra', reasoningEfforts: ['low'], defaultReasoningEffort: 'low' }] }],
+    };
+    const emit = vi.spyOn(chatWindowService, 'emitAction').mockResolvedValue(undefined);
+    const request = vi.spyOn(chatWindowService, 'requestManagedChatOperation').mockResolvedValue(snapshot.externalAgents);
+    const input = () => panelChild<{
+      onCodexChange: (value: typeof selection) => void;
+      onRefreshCodex: (force: boolean) => Promise<void>;
+      executionSelection: typeof selection;
+      codexRefreshing: boolean;
+      codexRefreshFailed: boolean;
+    }>(renderPanel({ detached: true, detachedSnapshot: snapshot }), 'chat-input');
+    input().onCodexChange(selection);
+    expect(emit.mock.calls[0][0]).toMatchObject({ type: 'set_execution_selection', selection });
+    snapshot.conversations = [{ ...snapshot.conversations[0], executionSelection: selection }];
+    expect(input().executionSelection).toEqual(selection);
+    await Promise.resolve();
+    expect(input().codexRefreshing).toBe(false);
+    expect(request).not.toHaveBeenCalled();
+    await input().onRefreshCodex(true);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0].slice(0, 3)).toEqual(['project', 'conversation-1', { kind: 'refresh_external_agents' }]);
+    expect(hooks.executeManaged).not.toHaveBeenCalled();
+
+    // 同一身份的设置查询先推送了可用目录，仍未返回的空目录读取不能继续锁住菜单。
+    const ready = snapshot.externalAgents!;
+    let fail!: () => void;
+    request.mockReturnValueOnce(new Promise((_, reject) => { fail = () => reject(new Error('过期查询')); }));
+    snapshot.externalAgents = [{ ...ready[0], models: [] }];
+    input();
+    await Promise.resolve();
+    expect(input().codexRefreshing).toBe(true);
+    snapshot.externalAgents = ready;
+    expect(input().codexRefreshing).toBe(false);
+    fail();
+    await Promise.resolve();
+    expect(input().codexRefreshFailed).toBe(false);
+  });
+
+  it('switches between Codex and the project model in the same conversation', () => {
+    preparePanel([createMessage('m1', 'user', '继续')]);
+    hooks.effectsEnabled = false;
+    const updateConversation = vi.fn();
+    const updateProjectSettings = vi.fn();
+    hooks.panelState = { ...hooks.panelState, updateConversation, updateProjectSettings };
+    const selection = { kind: 'codex' as const, modelId: 'astra', effort: 'low', executionFingerprint: 'a'.repeat(64) };
+    const input = () => panelChild<{
+      onCodexChange: (value: typeof selection) => void;
+      onAssistantModelChange: (modelId: string) => void;
+    }>(renderPanel(), 'chat-input');
+    input().onCodexChange(selection);
+    expect(updateConversation).toHaveBeenCalledWith('conversation-1', { executionSelection: selection });
+    expect(updateProjectSettings).not.toHaveBeenCalled();
+    hooks.panelState.conversations = [{ ...hooks.panelState.conversations[0], executionSelection: selection }];
+    input().onAssistantModelChange('ordinary');
+    expect(updateConversation).toHaveBeenLastCalledWith('conversation-1', { executionSelection: { kind: 'single' } });
+    expect(updateProjectSettings).toHaveBeenCalledWith({ defaultModels: { text: 'ordinary' } });
+  });
+
+  it('只隐藏文本节点分类时，内嵌对话输入框显示当前型号和手填窗口', async () => {
+    preparePanel([createMessage('m1', 'user', '核对选中项')]);
+    hooks.effectsEnabled = false;
+    const { buildChatModelCatalog } = await vi.importActual<typeof import('../../src/services/chat/detachedChatSyncController')>(
+      '../../src/services/chat/detachedChatSyncController',
+    );
+    const id = 'apimart/gpt-5.4';
+    const config: AppState['config'] = { ...hooks.panelState.config, assistantModelId: id, providers: {
+      apimart: { name: '内置', apiKey: 'fixture', visibleModelCategories: [], selectedModels: [
+        { provider: 'apimart', id, name: '项目文本', category: 'text', contextWindow: 42_113 },
+      ] },
+    } };
+    hooks.panelState = { ...hooks.panelState, config };
+    hooks.assistantGroups = buildChatModelCatalog({ config, workflows: [] }).assistantModelGroups!;
+    const input = panelChild<{ assistantModelId: string; assistantModelGroups: typeof hooks.assistantGroups }>(
+      renderPanel(), 'chat-input',
+    );
+    expect(input.assistantModelId).toBe(id);
+    expect(input.assistantModelGroups.flatMap((group) => group.models)).toContainEqual(
+      expect.objectContaining({ value: id, contextWindow: 42_113 }),
+    );
+    expect(hooks.estimateUsage).toHaveBeenLastCalledWith(expect.any(Array), undefined,
+      expect.objectContaining({ modelId: id, contextWindow: 42_113 }));
+  });
+
+  it('内嵌模型和占用跟随可用的回退连接，恢复原连接后仍使用项目选择', () => {
+    preparePanel([createMessage('m1', 'user', '检查回退')]);
+    hooks.effectsEnabled = false;
+    const app = { id: 'app', name: '同名', category: 'text' as const, modelId: 'm', providerConfigId: 'app', contextWindow: 2_048 };
+    const preferred = { ...app, id: 'preferred', providerConfigId: 'original', contextWindow: 42_113 };
+    const provider = { name: '应用', baseUrl: 'https://app.example/v1', apiKey: 'fixture' };
+    const settings = { defaultModels: { text: 'general/preferred' } };
+    for (const available of [false, true, false]) {
+      hooks.panelState = { ...hooks.panelState, projects: [{ ...hooks.panelState.projects[0], settings }],
+        config: { ...hooks.panelState.config, assistantModelId: 'app', generalModels: [preferred, app],
+          providers: { app: provider, ...(available ? { original: provider } : {}) } } };
+      const input = panelChild<{ assistantModelId: string }>(renderPanel(), 'chat-input');
+      expect(input.assistantModelId).toBe(available ? 'general/preferred' : 'app');
+      expect(hooks.estimateUsage).toHaveBeenLastCalledWith(expect.any(Array), undefined, available ? preferred : app);
+      expect(settings.defaultModels.text).toBe('general/preferred');
+    }
+  });
+
+  it.each([false, true])('内置模型的占用估算跟随当前窗口的目录，修改和清空后立即重算 (detached: %s)', (detached) => {
+    preparePanel([createMessage('m1', 'user', '检查占用')]);
+    hooks.effectsEnabled = false;
+    const id = 'apimart/gpt-5.4';
+    const groups = (contextWindow?: number): NonNullable<ChatStateSnapshot['assistantModelGroups']> => [{
+      id: 'apimart', name: 'APIMart', description: '', models: [
+        { value: 'apimart/other', provider: 'apimart', label: '同名', nodeTypes: ['ai-text'], contextWindow: 9999 },
+        { value: id, provider: 'apimart', label: '同名', nodeTypes: ['ai-text'], contextWindow },
+      ],
+    }];
+    const snapshot: ChatStateSnapshot = {
+      conversations: hooks.panelState.conversations, activeConversationId: 'conversation-1',
+      messages: hooks.panelState.messages, agentTasks: [], projectId: 'project', generalModels: [],
+      assistantModelId: id, assistantModelGroups: [], mediaModelOptions: [], nodes: [], skillOptions: [],
+      dramaAssets: { version: 2, characters: [], scenes: [], props: [] }, composerDraft: '', composerDrafts: {}, panelView: 'chat',
+    };
+    for (const contextWindow of [17000, 42000, undefined]) {
+      hooks.assistantGroups = groups(detached ? 8000 : contextWindow);
+      hooks.panelState = { ...hooks.panelState, config: { ...hooks.panelState.config, assistantModelId: id } };
+      renderPanel(detached ? { detached, detachedSnapshot: { ...snapshot, assistantModelGroups: groups(contextWindow) } } : {});
+      expect(hooks.estimateUsage).toHaveBeenLastCalledWith(expect.any(Array), undefined,
+        { modelId: id, name: '同名', contextWindow });
+    }
   });
 
   it.each([false, true])('uses the bound episode model and locks model and bundle controls (detached: %s)', (detached) => {

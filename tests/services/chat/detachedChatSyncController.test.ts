@@ -2,6 +2,7 @@
  * detachedChatSyncController — 回归测试：detached chat sync controller。
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { getModelProtocolPreset } from '../../../src/services/ai/modelProtocolPresets';
 import type { ChatAction, ChatComposerHandoff } from '../../../src/services/chat/chatWindowService';
 
 const conversationControllerMocks = vi.hoisted(() => ({
@@ -337,6 +338,29 @@ describe('独立助手关闭与草稿交接', () => {
 });
 
 describe('detached chat sync controller', () => {
+  it('独立窗口同步自定义文本协议的兼容标记，保留已选名称并隔离协议和密钥', () => {
+    const state = useAppStore.getState();
+    for (const streamFormat of [undefined, 'openai-sse', undefined] as const) {
+      const config = {
+        ...state.config,
+        assistantModelId: 'general/fixture',
+        providers: { custom: { name: '本地连接', apiKey: 'session-fixture', catalogId: 'custom-openai' } },
+        generalModels: [{
+          id: 'fixture', modelId: 'raw', category: 'text' as const, name: '已选文本', providerConfigId: 'custom',
+          executionProfile: { preset: 'custom' as const, protocol: { ...getModelProtocolPreset('openai-chat'), streamFormat } },
+        }],
+      };
+      const current = { ...state, config };
+      const options = buildChatModelCatalog(current).assistantModelGroups;
+      const snapshot = buildDetachedChatSnapshot(current);
+      expect(snapshot.assistantModelGroups).toEqual(options);
+      const selected = options?.flatMap((group) => group.models).find((option) => option.value === config.assistantModelId);
+      expect(selected?.label).toBe('已选文本');
+      expect(selected?.assistantProtocolUnsupported).toBe(streamFormat ? undefined : true);
+      expect(JSON.stringify(snapshot.assistantModelGroups)).not.toMatch(/session-fixture|executionProfile|streamFormat|chat\/completions/);
+    }
+  });
+
   it('旧窗已接收但尚未执行的异步请求不能在重开后获准执行', async () => {
     let releaseDigest!: (value: ArrayBuffer) => void;
     const hashing = new Promise<ArrayBuffer>((resolve) => { releaseDigest = resolve; });
@@ -764,6 +788,20 @@ describe('detached chat sync controller', () => {
     } finally { controller.dispose(); }
   });
 
+  it.each(['image', 'video', 'audio'] as const)('uses the selected provider default for imported %s models without syncing connection data', (category) => {
+    useAppStore.setState((state) => ({
+      config: { ...state.config, providers: {
+        imported: { name: '导入', catalogId: 'google', apiKey: 'do-not-sync-key' },
+        custom: { name: '自定义', catalogId: 'custom-openai', apiKey: '', baseUrl: '   ' },
+      }, generalModels: ['imported', 'custom'].map((id) => ({
+        id, name: id, modelId: 'test', category, providerConfigId: id,
+      })) },
+    }));
+    const snapshot = buildDetachedChatSnapshot(useAppStore.getState());
+    expect(snapshot.mediaModelAvailability).toMatchObject({ 'general/imported': true, 'general/custom': false });
+    expect(JSON.stringify(snapshot)).not.toContain('do-not-sync-key');
+  });
+
   it('uses the same branded and visible model options as the embedded chat, including workflows', () => {
     useAppStore.setState((state) => ({
       config: { ...state.config, providers: {
@@ -927,6 +965,22 @@ describe('detached chat sync controller', () => {
     controller.dispose();
   });
 
+  it('routes detached Codex and ordinary model choices through the same active conversation', () => {
+    const conversationId = 'conv-current';
+    const updateProjectSettings = vi.fn(async () => true);
+    useAppStore.setState((state) => ({
+      conversations: [{ ...state.conversations[0], id: conversationId }],
+      activeConversationId: conversationId, updateProjectSettings,
+    }));
+    const selection = { kind: 'codex' as const, modelId: 'astra', effort: 'low', executionFingerprint: 'a'.repeat(64) };
+    handleDetachedChatAction({ type: 'set_execution_selection', conversationId, scopeId: 'project-1', selection }, vi.fn());
+    expect(useAppStore.getState().conversations[0].executionSelection).toEqual(selection);
+    expect(updateProjectSettings).not.toHaveBeenCalled();
+    handleDetachedChatAction({ type: 'select_model', category: 'text', modelId: 'ordinary' }, vi.fn());
+    expect(useAppStore.getState().conversations[0]).toMatchObject({ id: conversationId, executionSelection: { kind: 'single' } });
+    expect(updateProjectSettings).toHaveBeenCalledWith({ defaultModels: { text: 'ordinary' } });
+  });
+
   it('publishes and updates the current project text model', async () => {
     const updateProjectSettings = vi.fn(async () => true);
     useAppStore.setState((state) => ({
@@ -960,6 +1014,31 @@ describe('detached chat sync controller', () => {
     controller.dispose();
   });
 
+  it('绑定分集的项目模型失效时只发布应用模型标识，恢复后按目标分集切回', () => {
+    const app = { id: 'app', name: '同名', category: 'text' as const, modelId: 'm', providerConfigId: 'app', contextWindow: 2_048 };
+    const target = { ...app, id: 'target', providerConfigId: 'target', contextWindow: 42_113 };
+    const connection = { name: '连接', baseUrl: 'https://fallback.example/v1', apiKey: 'private-fixture' };
+    useAppStore.setState((state) => ({
+      currentProjectId: 'episode-a',
+      projects: [...state.projects,
+        { id: 'episode-a', parentId: 'project-1', name: '画布', createdAt: 1, updatedAt: 1,
+          settings: { defaultModels: { text: 'general/canvas' } } },
+        { id: 'episode-b', parentId: 'project-1', name: '目标', createdAt: 1, updatedAt: 1,
+          settings: { defaultModels: { text: 'general/target' } } }],
+      conversations: state.conversations.map((c) => ({ ...c, workbenchTarget: { seriesId: 'project-1', episodeId: 'episode-b' } })),
+      config: { ...state.config, generalModels: [app, target, { ...app, id: 'canvas' }], assistantModelId: 'general/app',
+        providers: { app: connection } },
+    }));
+    for (const available of [false, true, false]) {
+      useAppStore.setState(({ config }) => ({ config: { ...config,
+        providers: { app: connection, ...(available ? { target: connection } : {}) } } }));
+      const snapshot = buildDetachedChatSnapshot(useAppStore.getState());
+      expect(snapshot.assistantModelId).toBe(available ? 'general/target' : 'general/app');
+      expect(snapshot.projectId).toBe('episode-a');
+      expect(JSON.stringify(snapshot)).not.toMatch(/private-fixture|fallback\.example/);
+    }
+  });
+
   it('publishes the bound workbench episode model while preserving canvas scope and rejects text model changes', () => {
     const updateSettings = vi.fn(async () => true);
     useAppStore.setState((state) => ({ currentProjectId: 'episode-a',
@@ -983,6 +1062,32 @@ describe('detached chat sync controller', () => {
     expect(useAppStore.getState().currentProjectId).toBe('episode-a');
   });
 
+  it('只隐藏文本节点分类时，两种对话菜单保留已勾选模型和窗口，取消勾选后同步移除', () => {
+    const id = 'apimart/gpt-5.4';
+    for (const selected of [true, false, true]) {
+      useAppStore.setState(({ config }) => ({
+        config: { ...config, assistantModelId: id, providers: {
+          apimart: { name: '内置', apiKey: 'hidden-key', visibleModelCategories: [],
+            selectedModels: selected ? [{ id, name: '同名', provider: 'apimart', category: 'text', contextWindow: 17_000 }] : [] },
+          custom: { name: '通用', catalogId: 'custom-openai', apiKey: 'hidden-key',
+            baseUrl: 'https://hidden.example/v1', visibleModelCategories: ['image'] },
+        }, generalModels: [
+          { id: 'custom', name: '同名', modelId: 'text', category: 'text', providerConfigId: 'custom' },
+          { id: 'video', name: '视频', modelId: 'video', category: 'video', providerConfigId: 'custom' },
+        ] },
+      }));
+      const state = useAppStore.getState();
+      const { assistantModelGroups } = buildChatModelCatalog(state);
+      const next = buildDetachedChatSnapshot(state);
+      expect(next.assistantModelGroups).toBe(assistantModelGroups);
+      const models = assistantModelGroups!.flatMap((group) => group.models);
+      expect(models.map((model) => model.value)).toEqual(selected ? [id, 'general/custom'] : ['general/custom']);
+      if (selected) expect(models[0].contextWindow).toBe(17_000);
+      expect(next.mediaModelOptions.some((option) => option.value === 'general/video')).toBe(false);
+      expect(JSON.stringify(next)).not.toMatch(/hidden-key|hidden\.example/);
+    }
+  });
+
   it('projects configured text model groups without provider credentials', () => {
     useAppStore.setState((state) => ({
       config: {
@@ -997,6 +1102,7 @@ describe('detached chat sync controller', () => {
               name: 'GPT-5.4',
               category: 'text',
               provider: 'apimart',
+              contextWindow: 17_000,
             }],
           },
         },
@@ -1008,7 +1114,7 @@ describe('detached chat sync controller', () => {
     expect(snapshot.assistantModelGroups).toEqual([
       expect.objectContaining({
         id: 'apimart',
-        models: [expect.objectContaining({ value: 'apimart/gpt-5.4' })],
+        models: [expect.objectContaining({ value: 'apimart/gpt-5.4', contextWindow: 17_000 })],
       }),
     ]);
     expect(JSON.stringify(snapshot)).not.toContain('provider-secret-key');

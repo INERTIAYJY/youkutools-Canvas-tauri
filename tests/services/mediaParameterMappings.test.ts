@@ -57,7 +57,7 @@ describe('media parameter mappings', () => {
     })).toMatchObject({
       size: '2K',
       image: ['https://example.com/ref.png'],
-      watermark: true,
+      watermark: false,
     });
   });
 
@@ -84,6 +84,13 @@ describe('media parameter mappings', () => {
     expect(buildAudioMusicRequestBody({ soundPrompt: 'jazz', musicLyrics: 'la', musicTitle: 'demo', musicBpm: 120, musicDuration: 30 })).toEqual({
       model: 'flowmusic', sound_prompt: 'jazz', lyrics: 'la', title: 'demo', bpm: '120', length: 30,
     });
+  });
+
+  it('保留通用异步音频的提示词和生成数量', () => {
+    const prompt = '雨声渐弱。\n第二句保留换行。';
+    expect(mapAudioParameters('standard', 'sound-model', {
+      model: 'sound-model', prompt, batchCount: 1,
+    })).toEqual({ model: 'sound-model', prompt, n: 1 });
   });
 
   it('omits undefined fields instead of sending empty provider parameters', () => {

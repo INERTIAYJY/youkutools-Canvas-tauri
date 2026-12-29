@@ -9,6 +9,7 @@ import AnimatedButton from '../../shared/AnimatedButton';
 import Select from '../../shared/Select';
 import QwenSpeechControls from './QwenSpeechControls';
 import { AUDIO_SPEECH_PACES, AUDIO_SPEECH_VOICES, audioSpeechModeIssue, normalizeAudioSpeechSettings } from '../../../services/ai/audioSpeechSettings';
+import { DEFAULT_SPEECH_CAPABILITY } from '../../../services/ai/mediaModelCapabilities';
 import { useT } from '../../../i18n';
 
 interface AudioParamSelectorProps {
@@ -38,17 +39,6 @@ interface AudioParamSelectorProps {
   onChangeAutoGenerateLyrics?: (value: boolean) => void;
   onContinuousEditEnd?: () => void;
 }
-
-const VOICES: Array<{ value: AudioTtsVoice; label: string }> = [
-  { value: 'alloy', label: 'Alloy' },
-  { value: 'echo', label: 'Echo' },
-  { value: 'fable', label: 'Fable' },
-  { value: 'onyx', label: 'Onyx' },
-  { value: 'nova', label: 'Nova' },
-  { value: 'shimmer', label: 'Shimmer' },
-];
-
-const FORMATS: AudioOutputFormat[] = ['wav', 'opus', 'aac', 'flac', 'pcm'];
 
 function AudioParamSelector({
   capability,
@@ -104,13 +94,26 @@ function AudioParamSelector({
   const effectivePurpose = capability?.kind ?? purpose;
   if (!effectivePurpose) return null;
 
-  const selectedVoice = voice ?? capability?.defaultVoice ?? (capability ? '' : 'alloy');
-  const selectedFormat = format ?? capability?.defaultFormat ?? (capability ? undefined : 'wav');
-  const selectedSpeed = speed ?? capability?.speed?.default ?? (capability ? undefined : 1);
-  const voices = capability?.voices?.map((value) => ({ value, label: value })) ?? VOICES;
-  const formats = capability ? capability.formats ?? [] : FORMATS;
-  const speedControl: AudioModelCapability['speed'] = capability ? capability.speed : { min: 0.25, max: 4, step: 0.05, default: 1 };
+  const speechCapability: AudioModelCapability = capability ?? DEFAULT_SPEECH_CAPABILITY;
+  const selectedVoice = voice ?? speechCapability.defaultVoice ?? '';
+  const selectedFormat = format ?? speechCapability.defaultFormat;
+  const selectedSpeed = speed ?? speechCapability.speed?.default;
+  const voiceChoices = speechCapability.voices ?? DEFAULT_SPEECH_CAPABILITY.voices;
+  const voices = voiceChoices.map((value) => ({
+    value,
+    label: voiceChoices === DEFAULT_SPEECH_CAPABILITY.voices ? value.charAt(0).toUpperCase() + value.slice(1) : value,
+  }));
+  const formats = speechCapability.formats ?? [];
+  const speedControl = speechCapability.speed;
   const musicControls = capability?.musicControls;
+  // 旧节点若仍忽略手写歌词，只允许关闭该选项。未使用这项旧设置的型号照常显示歌词。
+  const legacyLyrics = musicControls?.autoGenerateLyrics === false && musicControls.allowDisableLegacyAutoLyrics && autoGenerateLyrics;
+  const showAutoLyrics = musicControls?.autoGenerateLyrics !== false || legacyLyrics;
+  const showLyrics = musicControls?.lyrics !== false && !(showAutoLyrics && autoGenerateLyrics);
+  const allowTitleAndDuration = !musicControls?.titleAndDurationRequireLyrics || (showLyrics && !!musicLyrics.trim());
+  const showTitle = musicControls?.title !== false && allowTitleAndDuration;
+  const showDuration = musicControls?.duration !== false && allowTitleAndDuration;
+  const showBpm = musicControls?.bpm !== false;
 
   const speech = { ...speechSettings, ...normalizeAudioSpeechSettings(speechSettings, speechControls?.duration) };
   const qwen = speechControls?.qwen;
@@ -125,7 +128,8 @@ function AudioParamSelector({
     : effectivePurpose === 'speech'
     ? [selectedVoice || t('请填写音色 ID'), ...(formats.length && selectedFormat ? [selectedFormat.toUpperCase()] : []),
       ...(speedControl && selectedSpeed !== undefined ? [`${selectedSpeed}x`] : [])].join(' · ')
-    : musicControls?.duration === false ? t('标题与歌词') : `${musicDuration}s${musicBpm ? ` · ${musicBpm} BPM` : ''}`;
+    : showDuration ? `${musicDuration}s${showBpm && musicBpm ? ` · ${musicBpm} BPM` : ''}`
+    : showTitle ? t('标题与歌词') : showLyrics ? t('歌词') : t('音乐参数');
 
   return (
     <div className="ui-schema-renderer" data-ui-schema-placement="audioParams" ref={ref}>
@@ -278,19 +282,19 @@ function AudioParamSelector({
               </div>
             ) : (
               <div className="rh-v5-meta-panel">
-                {musicControls?.title !== false ? <label className="rh-vram-adv-row">
+                {showTitle ? <label className="rh-vram-adv-row">
                   <span className="rh-vram-adv-label">{t('标题')}</span>
                   <input
                     className="ui-input ui-input--sm w-full"
                     value={musicTitle}
-                    maxLength={120}
+                    maxLength={musicControls?.titleMaxLength ?? 120}
                     onChange={(event) => onChangeMusicTitle?.(event.target.value)}
                     onBlur={onContinuousEditEnd}
                   />
                 </label> : null}
 
-                {musicControls?.bpm !== false || musicControls?.duration !== false ? <div className="grid grid-cols-2 gap-2">
-                  {musicControls?.bpm !== false ? <label className="rh-vram-adv-row">
+                {showBpm || showDuration ? <div className={`grid gap-2 ${showBpm && showDuration ? 'grid-cols-2' : 'grid-cols-1'}`}>
+                  {showBpm ? <label className="rh-vram-adv-row">
                     <span className="rh-vram-adv-label">BPM</span>
                     <input
                       type="number"
@@ -304,13 +308,13 @@ function AudioParamSelector({
                       onBlur={onContinuousEditEnd}
                     />
                   </label> : null}
-                  {musicControls?.duration !== false ? <label className="rh-vram-adv-row">
+                  {showDuration ? <label className="rh-vram-adv-row">
                     <span className="rh-vram-adv-label">{t('时长 {duration}s', { duration: musicDuration })}</span>
                     <input
                       type="range"
                       className="rh-duration-input"
-                      min={1}
-                      max={240}
+                      min={musicControls?.durationRange?.min ?? 1}
+                      max={musicControls?.durationRange?.max ?? 240}
                       step={1}
                       value={musicDuration}
                       onChange={(event) => onChangeMusicDuration?.(Number(event.target.value))}
@@ -319,11 +323,13 @@ function AudioParamSelector({
                   </label> : null}
                 </div> : null}
 
-                {musicControls?.autoGenerateLyrics !== false ? <div className="flex items-center justify-between gap-3">
-                  <span className="rh-vram-adv-label">{t('自动生成歌词')}</span>
-                  <label className="rh-toggle-switch" data-tooltip={t('先生成歌词，再继续生成音乐')}>
+                {showAutoLyrics ? <div className="flex items-center justify-between gap-3">
+                  <span className="rh-vram-adv-label">{t(legacyLyrics ? '忽略手写歌词' : '自动生成歌词')}</span>
+                  <label className="rh-toggle-switch" data-tooltip={t(legacyLyrics
+                    ? '关闭后可填写歌词，此型号无法重新开启旧选项。' : '先生成歌词，再继续生成音乐')}>
                     <input
                       type="checkbox"
+                      aria-label={t(legacyLyrics ? '忽略手写歌词' : '自动生成歌词')}
                       checked={autoGenerateLyrics}
                       onChange={(event) => onChangeAutoGenerateLyrics?.(event.target.checked)}
                     />
@@ -331,7 +337,7 @@ function AudioParamSelector({
                   </label>
                 </div> : null}
 
-                {musicControls?.lyrics !== false && (!autoGenerateLyrics || musicControls?.autoGenerateLyrics === false) ? (
+                {showLyrics ? (
                   <label className="rh-vram-adv-row">
                     <span className="rh-vram-adv-label">{t('歌词')}</span>
                     <textarea

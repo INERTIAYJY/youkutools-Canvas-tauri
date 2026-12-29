@@ -5,6 +5,9 @@ import type { AudioOutputFormat, AudioSpeechSettings, AudioTtsVoice, ModelExecut
 import type { AudioGenerationPurpose } from './media';
 import type { ImageAnnotationLayer } from '@tenney95/xiaoluo-image-editor';
 import type { CanvasNoteData } from './canvasNote';
+import type { Model3DState, ModelSnapshot } from './model3d';
+import type { WebPreview } from './webPreview';
+import type { CinemaReference } from './directorCinema';
 import type { DirectorPrevisReference } from './directorPrevis';
 import type { CinematographySettings } from './cinematography';
 import type {
@@ -124,6 +127,8 @@ export type NodeType =
   | 'ai-storyboard'
   | 'ai-shotlist'
   | 'ai-director'
+  | 'ai-3d'
+  | 'web-preview'
   | 'ai-app'
   | 'source-image'
   | 'source-video'
@@ -318,6 +323,7 @@ export interface BaseNodeData {
   generateInPlace?: boolean;
   /** 视频节点：不在此节点生成时的新建数量（1-4），默认 1。 */
   generateCount?: number;
+  sequentialImageBatchId?: string; // 外层逐张作业分组，交付单次作业的候选时保留
   /** Back-to-front layer ordinal and total for an image decomposition batch. */
   imageLayer?: { index: number; count: number };
   cameraSettings?: CameraGenerationSettings; // 生图/生视频摄影参数；字段缺省时由模型自动决定
@@ -358,6 +364,8 @@ export interface BaseNodeData {
   storyboardExtracted?: boolean[];      // 各格是否已被拖出提取（行优先），已提取的格显示空占位
   storyboardOverrides?: (StoryboardCellOverride | null)[]; // 各格被拖入的图片（覆盖源图裁片显示）
   // ── 分镜表（ai-shotlist）──
+  /** 未完成的补图绑定。镜头回填成功即移除，旧项目仍可按原连线查找待续任务。 */
+  shotlistFrameTarget?: { sheetId: string; rowId: string };
   shotlistRows?: ShotRow[];                 // 逐行镜头
   shotlistCinematography?: CinematographySettings; // 整表摄影默认；镜头逐项覆盖
   shotlistColumns?: ShotlistColumnKey[];    // 当前显示的列（常驻列恒在其中）
@@ -374,6 +382,14 @@ export interface BaseNodeData {
   directorCaptureFilePaths?: string[];   // 对应本地路径
   directorCaptureRelativePaths?: string[]; // 可迁移的项目内截图身份；加载时投影本机路径和 URL
   directorScene?: DirectorSceneReference; // 结构化 Director Scene 的不可变项目文件引用
+  directorCinemaScene?: CinemaReference; // 独立电影工程，保存相机、运动轨迹与可编辑造型
+  model3dInstanceId?: string;
+  model3d?: Model3DState;
+  model3dSnapshot?: ModelSnapshot;
+  webPreview?: WebPreview;
+  directorCinemaPrompt?: string;
+  directorCinemaModel?: string;
+  directorCinemaProvider?: string;
   directorPrevisScene?: DirectorPrevisReference; // AI 镜头预演；独立合同，不覆盖 Blender Scene
   directorPrevisPrompt?: string;
   directorPrevisModel?: string;
@@ -617,6 +633,8 @@ export interface ApiProviderConfig {
   baseUrl?: string;
   /** 文本/对话请求协议；旧配置缺失时按 openai-compatible 处理。 */
   chatApiProtocol?: ChatApiProtocol;
+  /** 兼容只接受首条 system 的文本模型，缺省关闭，仅在组装请求时合并。 */
+  mergeSystemMessages?: boolean;
   /** 需要公网图片链接时，使用此连接自己的图床。 */
   imageHosting?: import('./imageHosting').ImageHostingConfig;
   /** 火山官方连接的私有北京 TOS 参考素材上传，仅保存 AK/SK bundle 引用。 */
@@ -941,6 +959,7 @@ export interface AppConfig {
   windowAspectRatio?: WindowAspectRatio; // 窗口尺寸预设所用比例，默认 '16:9'
   windowAspectLocked?: boolean; // 拖拽缩放窗口时是否固定为上面的比例，默认 false
   windowSize?: { width: number; height: number }; // 上次退出时的窗口逻辑尺寸，启动时恢复
+  uiScale?: number; // 应用界面缩放比例（0.8–1.5），默认 1（100%）
   customCursor?: boolean; // 是否启用内置鼠标指针样式，默认 true
   customBackgroundUrl?: string;  // 自定义背景图片 data URL
   customBackgroundIsDark?: boolean; // 自定义背景是否为深色（自动识别）
@@ -1041,6 +1060,8 @@ export interface ModelOption {
   label: string;              // 展示名
   description?: string;       // 简介
   inputModalities?: Array<'text' | 'image'>; // 可验证的输入模态
+  contextWindow?: number;     // 已选文本模型的上下文窗口，留空按模型 ID 推断
+  assistantProtocolUnsupported?: true; // 仅用于助手目录，已选型号仍显示名称
   icon?: string;              // 图标路径或内置图标名
   iconType?: 'image' | 'badge';
   badgeText?: string;
@@ -1156,6 +1177,8 @@ export const NODE_TYPE_CONFIG: Record<string, NodeTypeVisualConfig> = {
   'ai-markdown': { icon: 'mdi:language-markdown-outline', color: 'text-purple-400',  bg: 'bg-purple-500/15',  label: 'Markdown' },
   'ai-storyboard': { icon: 'mdi:grid',                    color: 'text-pink-400',    bg: 'bg-pink-500/15',    label: '宫格分镜' },
   'ai-shotlist':   { icon: 'mdi:table-large',             color: 'text-amber-400',   bg: 'bg-amber-500/15',   label: '分镜表' },
+  'ai-3d':         { icon: 'lucide:box',                  color: 'text-violet-400',  bg: 'bg-violet-500/15',  label: '3D 模型' },
+  'web-preview':   { icon: 'mdi:web',                     color: 'text-sky-400',     bg: 'bg-sky-500/15',     label: '网页预览' },
   'ai-director':   { icon: 'mdi:video-3d',                color: 'text-violet-400',  bg: 'bg-violet-500/15',  label: '3D 导演台' },
   'plugin-node':   { icon: 'mdi:puzzle-outline',          color: 'text-indigo-400',  bg: 'bg-indigo-500/15',  label: '插件节点' },
   'canvas-note':   { icon: 'mdi:draw',                    color: 'text-sky-400',     bg: 'bg-sky-500/15',     label: '画布笔记' },
@@ -1193,7 +1216,7 @@ export interface PresetSequenceStep {
   referenceSource?: 'source' | 'previous';
   model?: string;
   provider?: string;
-  /** provider=comfyui 时指定本地工作流；缺省则沿用触发节点的工作流 */
+  /** 显式选择的工作流优先。沿用同类型模型时一并继承对应工作流，首步从触发节点继承。 */
   workflowId?: string;
   imageSize?: string;
   aspectRatio?: string;

@@ -11,8 +11,8 @@
  * 持久错误立即暂停，其余连续自动失败最多三次；暂停后由手动保存成功解除。
  */
 import { useEffect, useRef } from 'react';
-import { useAppStore, type AppState } from '../store/useAppStore';
-import { PROJECT_DISK_CHANGED_EVENT, type ProjectDiskChangedDetail } from '../services/fileService';
+import { hasLiveNamedImageMove, useAppStore, type AppState } from '../store/useAppStore';
+import { hasPendingNodeTrash, PROJECT_DISK_CHANGED_EVENT, type ProjectDiskChangedDetail } from '../services/fileService';
 import { subscribeManualProjectSaveSuccess, waitForPendingProjectSaves } from '../store/store.projects';
 import { t } from '../i18n';
 
@@ -84,8 +84,17 @@ const SAVE_RETRY_BASE_MS = 5_000;
 const MAX_AUTO_SAVE_FAILURES = 3;
 
 function mustPauseAfterFailure(failure: AppState['autoSaveFailure']): boolean {
-  return !!failure && (failure.kind === 'quota' || failure.kind === 'disk-full' || failure.kind === 'load-error'
-    || failure.reason === '新项目素材目录不可用或归属未能确认，原有文件已保留');
+  return !!failure && (
+    failure.kind === 'quota'
+    || failure.kind === 'disk-full'
+    || failure.kind === 'load-error'
+    || failure.kind === 'directory-unavailable'
+    || failure.kind === 'read-only'
+    || failure.kind === 'busy-locked'
+    || failure.kind === 'corrupt'
+    || failure.kind === 'version-conflict'
+    || failure.reason === '新项目素材目录不可用或归属未能确认，原有文件已保留'
+  );
 }
 
 export function useAutoSave() {
@@ -187,8 +196,25 @@ export function useAutoSave() {
       return operation;
     }
 
-    const isNavigating = (state: ReturnType<typeof useAppStore.getState>) => state.switchingProjectName != null
+    const navigating = (state: AppState) => state.switchingProjectName != null
       || state.isCreatingProject || state.isReturningToStartPage;
+    const shouldDeferSave = (state: AppState) => navigating(state)
+      || hasPendingNodeTrash(state.projectExecutionContext) || hasLiveNamedImageMove(useAppStore.getState);
+
+    // 切换时画布先就位，导航结束后才能取得派生守卫。只为本次打开的画布保留首次同步。
+    let pendingOpenSync: string | null = null;
+    function syncFilesOnOpen(state: AppState) {
+      pendingOpenSync = null;
+      if (!state.currentProjectId || state.currentProjectId === pausedProjectRef.current
+        || state.projectLoadStatus === 'readonly' || state.projectLoadStatus === 'error') return;
+      // 新建的空画布没有历史文件，避免目录检查与随后的首次编辑重叠。
+      if (state.isCreatingProject && state.projectLoadStatus === 'ready' && !state.nodes.length && !state.groups.length) return;
+      if (navigating(state) || state.projectLoadStatus !== 'ready' || state.projectExecutionContext === null) {
+        pendingOpenSync = state.currentProjectId;
+        return;
+      }
+      void state.syncGroupFiles();
+    }
 
     // 真正的结构指纹计算 + 保存判断，只在合并窗口到时执行一次，
     // 拖拽期间每帧只做一次极廉价的引用比较（见下方 subscribe 回调），
@@ -206,13 +232,13 @@ export function useAutoSave() {
         dataRefsRef.current = captureNodeDataReferences(state.nodes);
         forceSaveRef.current = false;
         resetFailureSession();
-        void state.syncGroupFiles();
+        syncFilesOnOpen(state);
         return;
       }
 
       if (pausedProjectRef.current === state.currentProjectId) return;
-      if (isNavigating(state)) {
-        // 导航刷新完成后再记录保存基线，分集结构事务期间的迟到编辑仍会落盘。
+      if (shouldDeferSave(state)) {
+        // 导航、回收核验和文件移动期间保留原基线，下一轮仍提交编辑和磁盘通知。
         timerRef.current = setTimeout(checkAndSave, 2000);
         return;
       }
@@ -248,7 +274,7 @@ export function useAutoSave() {
     async function flushCurrentProject(projectId: string): Promise<boolean> {
       const state = useAppStore.getState();
       if (!active || autoSaveRuntime.owner !== owner || state.currentProjectId !== projectId
-        || projectIdRef.current !== projectId || state.projectLoadStatus !== 'ready' || isNavigating(state)
+        || projectIdRef.current !== projectId || state.projectLoadStatus !== 'ready' || shouldDeferSave(state)
         || retryAtRef.current !== null || pausedProjectRef.current === projectId) return false;
       const fingerprint = structureFingerprint(state);
       const dataRefs = captureNodeDataReferences(state.nodes);
@@ -260,7 +286,7 @@ export function useAutoSave() {
       const afterSave = useAppStore.getState();
       // 点击前已存在的新输入可以接在旧在途保存后提交；等待中新来的编辑仍交回合并窗口。
       if (active && autoSaveRuntime.owner === owner && afterSave.currentProjectId === projectId
-        && !isNavigating(afterSave) && pausedProjectRef.current !== projectId && retryAtRef.current === null && forceSaveRef.current
+        && !shouldDeferSave(afterSave) && pausedProjectRef.current !== projectId && retryAtRef.current === null && forceSaveRef.current
         && diskVersionRef.current === diskVersion && structureFingerprint(afterSave) === fingerprint
         && !hasNodeDataReferenceChanges(afterSave.nodes, dataRefs)) {
         if (timerRef.current) clearTimeout(timerRef.current);
@@ -272,7 +298,7 @@ export function useAutoSave() {
       const latest = useAppStore.getState();
       // 等待中新来的改动留给原定时器，旧点击不能一边追存一边打开重预览。
       return active && autoSaveRuntime.owner === owner && latest.currentProjectId === projectId
-        && latest.projectLoadStatus === 'ready' && !isNavigating(latest) && !latest.autoSaveFailure && retryAtRef.current === null && pausedProjectRef.current !== projectId
+        && latest.projectLoadStatus === 'ready' && !shouldDeferSave(latest) && !latest.autoSaveFailure && retryAtRef.current === null && pausedProjectRef.current !== projectId
         && !forceSaveRef.current && diskVersionRef.current === diskVersion
         && structureFingerprint(latest) === fingerprint && !hasNodeDataReferenceChanges(latest.nodes, dataRefs);
     }
@@ -320,6 +346,7 @@ export function useAutoSave() {
         if (timerRef.current) clearTimeout(timerRef.current);
         timerRef.current = null;
         projectIdRef.current = null;
+        pendingOpenSync = null;
         forceSaveRef.current = false;
         retryAtRef.current = null;
         resetFailureSession();
@@ -336,10 +363,11 @@ export function useAutoSave() {
         forceSaveRef.current = false;
         retryAtRef.current = null;
         resetFailureSession();
-        if (state.projectLoadStatus !== 'readonly') void state.syncGroupFiles();
+        syncFilesOnOpen(state);
         return;
       }
 
+      if (pendingOpenSync === state.currentProjectId) syncFilesOnOpen(state);
       if (state.projectLoadStatus === 'readonly') {
         if (timerRef.current) clearTimeout(timerRef.current);
         timerRef.current = null;
@@ -374,8 +402,7 @@ export function useAutoSave() {
       if (timerRef.current === null) timerRef.current = setTimeout(checkAndSave, 2000);
     });
     // 初次打开也恢复未完成迁移；之后先确认有持久化改动，再走归档检查。
-    if (initialState.currentProjectId && initialState.projectLoadStatus !== 'readonly'
-      && pausedProjectRef.current !== initialState.currentProjectId) void initialState.syncGroupFiles();
+    syncFilesOnOpen(initialState);
     // StrictMode 或热更新重放 effect 时沿用基线与退避期限，不把待保存内容当作已保存。
     if (initialState.currentProjectId && initialState.projectLoadStatus !== 'readonly'
       && timerRef.current === null && pausedProjectRef.current !== initialState.currentProjectId) {

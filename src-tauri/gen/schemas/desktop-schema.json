@@ -2229,10 +2229,10 @@
           "markdownDescription": "Check the pinned Sculta CLI and manage temporary, constrained white-model previews."
         },
         {
-          "description": "Allows the fixed user-trusted Codex adviser through the local main window only.",
+          "description": "Allows the fixed user-trusted external agent runtimes (Codex and Antigravity ACP) through the local main window only.",
           "type": "string",
           "const": "allow-external-agent-commands",
-          "markdownDescription": "Allows the fixed user-trusted Codex adviser through the local main window only."
+          "markdownDescription": "Allows the fixed user-trusted external agent runtimes (Codex and Antigravity ACP) through the local main window only."
         },
         {
           "description": "Control a file job by opaque ID and review local completion markers.",
@@ -2301,6 +2301,12 @@
           "markdownDescription": "Only the native cold-maintenance window may inspect its exclusive fixture lease and managed backup materials."
         },
         {
+          "description": "主窗口的自包含文件夹项目工程库与注册表命令；命令内部复核本地来源、主窗口标签与目录路径闸门。",
+          "type": "string",
+          "const": "allow-project-store",
+          "markdownDescription": "主窗口的自包含文件夹项目工程库与注册表命令；命令内部复核本地来源、主窗口标签与目录路径闸门。"
+        },
+        {
           "description": "Prepares reference files and submits them to the built-in RelayOn video endpoint.",
           "type": "string",
           "const": "allow-relayon-video-upload",
@@ -2319,16 +2325,22 @@
           "markdownDescription": "Allows the main window to upload authorized reference media to fixed Beijing TOS endpoints."
         },
         {
+          "description": "Mount or release a bounded, read-only offline site in memory.",
+          "type": "string",
+          "const": "allow-web-preview-session",
+          "markdownDescription": "Mount or release a bounded, read-only offline site in memory."
+        },
+        {
           "description": "Allows the main window to manage WSAGENT pairing and shared projects, and resolve the paired project for plugin placement.",
           "type": "string",
           "const": "allow-wsagent-shared",
           "markdownDescription": "Allows the main window to manage WSAGENT pairing and shared projects, and resolve the paired project for plugin placement."
         },
         {
-          "description": "Denies the fixed Codex runtime commands.",
+          "description": "Denies the fixed external agent runtime commands.",
           "type": "string",
           "const": "deny-external-agent-commands",
-          "markdownDescription": "Denies the fixed Codex runtime commands."
+          "markdownDescription": "Denies the fixed external agent runtime commands."
         },
         {
           "description": "Deny file job controls.",
@@ -2347,6 +2359,12 @@
           "type": "string",
           "const": "deny-project-model-maintenance",
           "markdownDescription": "Deny cold-maintenance commands."
+        },
+        {
+          "description": "拒绝访问自包含文件夹项目工程库与注册表命令。",
+          "type": "string",
+          "const": "deny-project-store",
+          "markdownDescription": "拒绝访问自包含文件夹项目工程库与注册表命令。"
         },
         {
           "description": "Denies native Volcengine TOS reference uploads.",

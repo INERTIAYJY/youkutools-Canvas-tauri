@@ -2,6 +2,8 @@ import type { ProjectRecord } from '../../../types/project';
 import type { ProjectModelTransferAggregate, ProjectModelTransferCapture, ProjectModelTransferExchange, ProjectModelTransferExportJournal, ProjectModelTransferImportJournal } from '../../../types/projectModelTransfer';
 import { isNativeProjectUpdateSourceRef, projectArchiveAssetSuffix } from '../../../utils/projectArchivePaths';
 import { configValuesEqual } from '../../configPatch';
+import { reconcileSettledTransfer, withLegacyTransferClaim } from '../../projectStore/transferGuard';
+import { listFolderExports, readFolderExport, usesFolderExports, writeFolderExport } from '../../projectStore/folderExportRepository';
 import { readNativeProjectExchange, verifiedExchange } from '../projectModelTransferRepository';
 import { replaceNativeVideoEditorInTransaction, validateNativeVideoEditorUpdateMedia } from '../nativeVideoEditorUpdate';
 import { materializeNativeRawRecovery, referencedNativeRecoveryAssets, type NativeRecoveryIdentityMapping, type NativeRecoveryFileMapping, type NativeRecoveryAssetMapping } from '../../nativeProjectRawRecovery';
@@ -22,7 +24,8 @@ import {
   EXCHANGE,
   TRANSFER,
   TRANSFER_BY_PROJECT_PHASE,
-  TRANSFER_BY_MODE_PHASE,
+  NATIVE_PENDING_IMPORT_PHASES,
+  collectTransferSummaries,
   canvasPreviewKey,
   STORES,
   rootRefPattern,
@@ -118,6 +121,40 @@ export async function deleteNativeProject(input: { projectId: string; expectedPr
           request(tx.objectStore(RETIRED).add({ id: canvas.id, projectId: fixed.projectId, kind: 'canvas', deletedAt: now }))]),
       ]);
     }, STORES, recycleRequestId !== undefined);
+  } finally { database.close(); }
+}
+
+/** 若已升级为 FolderV1 的项目在原 IDB 中仍有兜底副本，删除项目时同步清理以防下次刷新复活。 */
+export async function retireLegacyNativeIdbCopyIfPresent(
+  projectId: string,
+  options: NativeProjectOptions = {},
+): Promise<boolean> {
+  if (!isNativeProjectId(projectId)) return false;
+  const database = await openNativeProjectDatabase(false, options);
+  if (!database) return false;
+  try {
+    return await transact(database, 'readwrite', options, async (tx) => {
+      const current = await readInTransaction(tx, projectId);
+      if (!current) return false;
+      const now = Date.now();
+      await Promise.all([
+        request(tx.objectStore(ROOTS).delete(projectId)),
+        request(tx.objectStore(CONTENTS).delete(projectId)),
+        request(tx.objectStore(REVISIONS).delete(projectId)),
+        request(tx.objectStore(RETIRED).put({ id: projectId, projectId, kind: 'project', deletedAt: now })),
+        ...current.episodes.flatMap((episode) => [
+          request(tx.objectStore(EPISODES).delete(episode.id)),
+          request(tx.objectStore(EPISODE_CONTENTS).delete(episode.id)),
+          request(tx.objectStore(RETIRED).put({ id: episode.id, projectId, kind: 'episode', deletedAt: now })),
+        ]),
+        ...current.canvases.flatMap((canvas) => [
+          request(tx.objectStore(CANVASES).delete(canvas.id)),
+          request(tx.objectStore(EXCHANGE).delete(canvasPreviewKey(canvas.id))),
+          request(tx.objectStore(RETIRED).put({ id: canvas.id, projectId, kind: 'canvas', deletedAt: now })),
+        ]),
+      ]);
+      return true;
+    }, STORES);
   } finally { database.close(); }
 }
 
@@ -228,47 +265,24 @@ export interface NativeProjectExportJournal extends ProjectModelTransferExportJo
 }
 
 const PENDING_EXPORT_PHASES = ['prepared', 'packing', 'published'] as const;
-export const NATIVE_PENDING_IMPORT_PHASES = ['prepared', 'media_publishing', 'media_ready', 'db_committed'] as const;
+export { NATIVE_PENDING_IMPORT_PHASES, summarizeNativePendingNewImports } from './projectRepository';
 export type NativeProjectPendingTransfer = { operationId: string; updatedAt: number } & (
   { kind: 'export'; phase: typeof PENDING_EXPORT_PHASES[number] }
   | { kind: 'update' | 'restore'; phase: typeof NATIVE_PENDING_IMPORT_PHASES[number] }
   | { kind: 'shared-sync'; phase: 'prepared' }
 );
 
-/** 逐条投影摘要，避免同时持有多个待续接操作的完整画布和归档。 */
-function collectTransferSummaries<Row, Summary>(index: IDBIndex, key: IDBValidKey,
-  summarize: (row: Row) => Summary | undefined): Promise<Summary[]> {
-  return new Promise((resolve, reject) => {
-    const rows: Summary[] = [];
-    const reading = index.openCursor(key);
-    reading.onerror = () => reject(reading.error ?? new Error('读取项目操作失败'));
-    reading.onsuccess = () => {
-      const cursor = reading.result;
-      if (!cursor) { resolve(rows); return; }
-      try {
-        const summary = summarize(cursor.value as Row);
-        if (summary !== undefined) rows.push(summary);
-        cursor.continue();
-      } catch (error) { reject(error); }
-    };
-  });
-}
-
-/** 新建导入还没有作品目录，只读全库中这一模式的待处理阶段。 */
-export async function summarizeNativePendingNewImports<T>(tx: IDBTransaction,
-  summarize: (row: NativeProjectImportJournal, phase: typeof NATIVE_PENDING_IMPORT_PHASES[number]) => T | undefined): Promise<T[]> {
-  const index = tx.objectStore(TRANSFER).index(TRANSFER_BY_MODE_PHASE);
-  const results: T[][] = [];
-  for (const phase of NATIVE_PENDING_IMPORT_PHASES) {
-    results.push(await collectTransferSummaries(index, ['project-model-import', 'import-new', phase],
-      (row: NativeProjectImportJournal) => summarize(row, phase)));
-  }
-  return results.flat();
-}
-
 /** 恢复入口只读取指定作品的待完成操作元数据。 */
 export async function listNativeProjectPendingTransfers(projectId: string, options: NativeProjectOptions = {}): Promise<NativeProjectPendingTransfer[]> {
   if (!isNativeProjectId(projectId)) return fail('invalid-identity');
+  const folder = await usesFolderExports(projectId, options);
+  const rows = await listLegacyPendingTransfers(projectId, options, !folder);
+  if (folder) rows.push(...await listFolderExports(projectId, options));
+  return rows.sort((left, right) => right.updatedAt - left.updatedAt || (left.operationId < right.operationId ? -1 : 1));
+}
+
+async function listLegacyPendingTransfers(projectId: string, options: NativeProjectOptions,
+  includeExports: boolean): Promise<NativeProjectPendingTransfer[]> {
   const database = await openNativeProjectDatabase(false, options);
   if (!database) return [];
   try {
@@ -278,7 +292,7 @@ export async function listNativeProjectPendingTransfers(projectId: string, optio
       const isOwned = (row: Candidate) => row.targetProjectId === projectId && typeof row.operationId === 'string'
         && Number.isSafeInteger(row.updatedAt) && row.updatedAt >= 0;
       const rows: NativeProjectPendingTransfer[][] = [];
-      for (const phase of PENDING_EXPORT_PHASES) {
+      for (const phase of includeExports ? PENDING_EXPORT_PHASES : []) {
         rows.push(await collectTransferSummaries<Candidate, NativeProjectPendingTransfer>(index, [projectId, 'project-model-export', phase], (row) => isOwned(row)
           ? { operationId: row.operationId, updatedAt: row.updatedAt, kind: 'export', phase } : undefined));
       }
@@ -295,8 +309,7 @@ export async function listNativeProjectPendingTransfers(projectId: string, optio
         && Number.isSafeInteger(row.createdAt) && row.createdAt >= 0
           ? { operationId: row.sourceOperationId, updatedAt: row.createdAt, kind: 'shared-sync', phase: 'prepared' }
           : undefined));
-      return rows.flat().sort((left, right) => right.updatedAt - left.updatedAt
-        || (left.operationId < right.operationId ? -1 : 1));
+      return rows.flat();
     }, [TRANSFER]);
   } finally { database.close(); }
 }
@@ -308,6 +321,13 @@ options: NativeProjectOptions = {}): Promise<NativeProjectExportJournal> {
   if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/.test(fixed.operationId) || !isNativeProjectId(fixed.projectId)
     || !Number.isSafeInteger(fixed.expectedChangeRevision) || fixed.expectedChangeRevision < 0 || !/^[a-f0-9]{64}$/.test(fixed.sourceToken)) return fail('invalid-export');
   await verifiedExchange(fixed.exchange, fixed.expectedExchange);
+  const now = Date.now();
+  const journal: NativeProjectExportJournal = { id: fixed.operationId, operationId: fixed.operationId, projectId: fixed.projectId,
+    schemaVersion: 1, kind: 'project-model-export', generation: 1, sessionId: 'native-project', targetProjectId: fixed.projectId,
+    expectedToken: fixed.sourceToken, expectedChangeRevision: fixed.expectedChangeRevision,
+    expectedExchange: fixed.expectedExchange, includesHistory: fixed.includesHistory, head: fixed.exchange.localHead,
+    exchange: fixed.exchange, phase: 'prepared', sequence: 0, createdAt: now, updatedAt: now };
+  if (await usesFolderExports(fixed.projectId, options)) return writeFolderExport(journal, options);
   const database = await openNativeProjectDatabase(false, options);
   if (!database) return fail('project-not-found');
   try {
@@ -327,20 +347,19 @@ options: NativeProjectOptions = {}): Promise<NativeProjectExportJournal> {
       if (existing) return fail('operation-id-used');
       if (transfers.some((item) => !(item.kind === 'native-content-recovery' && item.phase === 'ready')
         && (item.phase === undefined || !['registered', 'aborted', 'finalized'].includes(item.phase)))) return fail('project-transfer-present');
-      const now = Date.now();
-      const journal: NativeProjectExportJournal = { id: fixed.operationId, operationId: fixed.operationId, projectId: fixed.projectId,
-        schemaVersion: 1, kind: 'project-model-export', generation: 1, sessionId: 'native-project', targetProjectId: fixed.projectId,
-        expectedToken: fixed.sourceToken, expectedChangeRevision: fixed.expectedChangeRevision,
-        expectedExchange: fixed.expectedExchange, includesHistory: fixed.includesHistory, head: fixed.exchange.localHead,
-        exchange: fixed.exchange, phase: 'prepared', sequence: 0, createdAt: now, updatedAt: now };
       await request(tx.objectStore(TRANSFER).add(journal));
       return journal;
     }, [ROOTS, REVISIONS, EXCHANGE, TRANSFER]);
   } finally { database.close(); }
 }
 
-export async function readNativeProjectExport(operationId: string, options: NativeProjectOptions = {}): Promise<NativeProjectExportJournal | null> {
+type ExportOptions = NativeProjectOptions & { projectId?: string; adoptLegacy?: boolean };
+
+export async function readNativeProjectExport(operationId: string, options: ExportOptions = {}): Promise<NativeProjectExportJournal | null> {
   if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/.test(operationId)) return fail('invalid-export');
+  if (options.projectId && await usesFolderExports(options.projectId, options)) {
+    return readFolderExport(options.projectId, operationId, options, options.adoptLegacy);
+  }
   const database = await openNativeProjectDatabase(false, options);
   if (!database) return null;
   try {
@@ -348,26 +367,40 @@ export async function readNativeProjectExport(operationId: string, options: Nati
       const journal = await request(tx.objectStore(TRANSFER).get(operationId)) as NativeProjectExportJournal | undefined;
       if (!journal) return null;
       if (journal.kind !== 'project-model-export' || journal.operationId !== operationId || !isNativeProjectId(journal.projectId)) return fail('invalid-export');
+      if (options.projectId !== undefined && journal.projectId !== options.projectId) return null;
       return journal;
     }, [TRANSFER]);
   } finally { database.close(); }
 }
 
+function nextExportJournal(journal: NativeProjectExportJournal | null | undefined, operationId: string, sequence: number,
+  phase: 'packing' | 'published' | 'registered', receipt?: { outputRef: string; packageDigest: string }) {
+  if (!journal || journal.kind !== 'project-model-export' || journal.operationId !== operationId || !isNativeProjectId(journal.projectId)
+    || journal.sequence !== sequence || (phase === 'packing' ? journal.phase !== 'prepared'
+      : phase === 'published' ? journal.phase !== 'packing' : journal.phase !== 'published')) return fail('export-journal-conflict');
+  if (phase === 'registered' && (!receipt || receipt.outputRef !== journal.outputRef
+    || receipt.packageDigest !== journal.packageDigest)) return fail('export-receipt-conflict');
+  return { ...journal, phase, sequence: increment(journal.sequence), updatedAt: Date.now(),
+    ...(receipt ? { outputRef: receipt.outputRef, packageDigest: receipt.packageDigest } : {}) };
+}
+
 export async function advanceNativeProjectExport(operationId: string, sequence: number, phase: 'packing' | 'published' | 'registered',
-  receipt?: { outputRef: string; packageDigest: string }, options: NativeProjectOptions = {}): Promise<NativeProjectExportJournal> {
+  receipt?: { outputRef: string; packageDigest: string }, options: ExportOptions = {}): Promise<NativeProjectExportJournal> {
   if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/.test(operationId) || !Number.isSafeInteger(sequence) || sequence < 0) return fail('invalid-export');
   if (phase !== 'packing' && (!receipt || !/^[a-f0-9]{64}$/.test(receipt.packageDigest)
     || !/^[A-Za-z0-9_-]{8,160}$/.test(receipt.outputRef))) return fail('invalid-export-receipt');
+  if (options.projectId && await usesFolderExports(options.projectId, options)) {
+    const journal = await readFolderExport(options.projectId, operationId, options, true);
+    return writeFolderExport(nextExportJournal(journal, operationId, sequence, phase, receipt), options);
+  }
   const database = await openNativeProjectDatabase(false, options);
   if (!database) return fail('project-not-found');
   try {
     return await transact(database, 'readwrite', options, async (tx) => {
       const journal = await request(tx.objectStore(TRANSFER).get(operationId)) as NativeProjectExportJournal | undefined;
-      if (!journal || journal.kind !== 'project-model-export' || journal.operationId !== operationId || !isNativeProjectId(journal.projectId)
-        || journal.sequence !== sequence || (phase === 'packing' ? journal.phase !== 'prepared'
-          : phase === 'published' ? journal.phase !== 'packing' : journal.phase !== 'published')) return fail('export-journal-conflict');
-      if (phase === 'registered') {
-        if (!receipt || receipt.outputRef !== journal.outputRef || receipt.packageDigest !== journal.packageDigest) return fail('export-receipt-conflict');
+      if (!journal || (options.projectId !== undefined && options.projectId !== journal.projectId)) return fail('export-journal-conflict');
+      const next = nextExportJournal(journal, operationId, sequence, phase, receipt);
+      if (phase === 'registered' && receipt) {
         const [revision, stored] = await Promise.all([
           request(tx.objectStore(REVISIONS).get(journal.projectId)) as Promise<{ changeRevision: number } | undefined>,
           request(tx.objectStore(EXCHANGE).get(journal.projectId)) as Promise<{ projectId: string; exchange: ProjectModelTransferExchange } | undefined>,
@@ -378,8 +411,6 @@ export async function advanceNativeProjectExport(operationId: string, sequence: 
           { operationId, outputRef: receipt.outputRef, packageDigest: receipt.packageDigest, head: journal.head }] };
         await request(tx.objectStore(EXCHANGE).put({ projectId: journal.projectId, exchange }));
       }
-      const next: NativeProjectExportJournal = { ...journal, phase, sequence: increment(journal.sequence), updatedAt: Date.now(),
-        ...(receipt ? { outputRef: receipt.outputRef, packageDigest: receipt.packageDigest } : {}) };
       await request(tx.objectStore(TRANSFER).put(next));
       return next;
     }, [ROOTS, REVISIONS, EXCHANGE, TRANSFER]);
@@ -391,6 +422,12 @@ export async function abandonNativeProjectExport(projectId: string, operationId:
   options: NativeProjectOptions = {}): Promise<void> {
   if (!isNativeProjectId(projectId) || !/^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/.test(operationId)
     || !Number.isSafeInteger(expectedSequence) || expectedSequence < 0) return fail('invalid-export');
+  if (await usesFolderExports(projectId, options)) {
+    const row = await readFolderExport(projectId, operationId, options, true);
+    if (!row || row.sequence !== expectedSequence || !['prepared', 'packing', 'published'].includes(row.phase)) return fail('export-journal-conflict');
+    await writeFolderExport({ ...row, phase: 'aborted', sequence: increment(row.sequence), updatedAt: Date.now() }, options);
+    return;
+  }
   const database = await openNativeProjectDatabase(false, options);
   if (!database) return fail('project-not-found');
   try {
@@ -406,6 +443,8 @@ export async function abandonNativeProjectExport(projectId: string, operationId:
 
 export interface NativeProjectImportJournal extends ProjectModelTransferImportJournal {
   projectId: string;
+  /** 仅保留自选意图。重启后复用原登记或由用户重新选择，不持久化路径和凭据。 */
+  targetParentSelected?: true;
   assetRecords?: NativeAssetRecord[];
   /** 和项目聚合一同提交，旧 journal 缺省为空。 */
   editorRecords?: import('../../../types/videoEditor').VideoEditorProjectRecord[];
@@ -789,7 +828,7 @@ export async function prepareNativeProjectUpdate(input: NativeUpdateInput, optio
   const database = await openNativeProjectDatabase(false, options);
   if (!database) return fail('project-not-found');
   try {
-    return await transact(database, 'readwrite', options, async (tx) => {
+    return await withLegacyTransferClaim(projectId, options, () => transact(database, 'readwrite', options, async (tx) => {
       if (tx.durability !== 'strict') return fail('strict-durability-unavailable');
       const store = tx.objectStore(TRANSFER), existing = await request(store.get(fixed.operationId)) as NativeProjectUpdateJournal | undefined;
       if (existing) {
@@ -820,7 +859,7 @@ export async function prepareNativeProjectUpdate(input: NativeUpdateInput, optio
         kind: 'project-model-import', generation: 1, sessionId: 'native-project', phase: 'prepared', sequence: 0,
         createdAt: now, updatedAt: now, cleanup: 'retain-until-unreferenced' };
       await request(store.add(journal)); return journal;
-    }, STORES, true);
+    }, STORES, true));
   } finally { database.close(); }
 }
 
@@ -847,31 +886,39 @@ export async function advanceNativeProjectUpdate(operationId: string, sequence: 
     await assertNativeArchiveHistoryCommitted(original);
   }
   const database = await openNativeProjectDatabase(false, options); if (!database) return fail('project-not-found');
-  try { return await transact(database, 'readwrite', options, async (tx) => {
-    if (tx.durability !== 'strict') return fail('strict-durability-unavailable');
-    const store = tx.objectStore(TRANSFER), row = await request(store.get(operationId)) as NativeProjectUpdateJournal | undefined;
-    if (!row || row.kind !== 'project-model-import' || !['update-existing', 'restore-content'].includes(row.mode)
-      || row.operationId !== operationId || row.sequence !== sequence
-      || (phase === 'media_publishing' ? row.phase !== 'prepared' : phase === 'media_ready' ? row.phase !== 'media_publishing' : row.phase !== 'db_committed')) return fail('update-journal-conflict');
-    const next: NativeProjectUpdateJournal = { ...row, phase, sequence: increment(sequence), updatedAt: Date.now(),
-      ...(mediaPublicationRef ? { mediaPublicationRef } : {}) };
-    await request(store.put(next)); return next;
-  }, [TRANSFER], true); } finally { database.close(); }
+  try {
+    const result = await transact(database, 'readwrite', options, async (tx) => {
+      if (tx.durability !== 'strict') return fail('strict-durability-unavailable');
+      const store = tx.objectStore(TRANSFER), row = await request(store.get(operationId)) as NativeProjectUpdateJournal | undefined;
+      if (!row || row.kind !== 'project-model-import' || !['update-existing', 'restore-content'].includes(row.mode)
+        || row.operationId !== operationId || row.sequence !== sequence
+        || (phase === 'media_publishing' ? row.phase !== 'prepared' : phase === 'media_ready' ? row.phase !== 'media_publishing' : row.phase !== 'db_committed')) return fail('update-journal-conflict');
+      const next: NativeProjectUpdateJournal = { ...row, phase, sequence: increment(sequence), updatedAt: Date.now(),
+        ...(mediaPublicationRef ? { mediaPublicationRef } : {}) };
+      await request(store.put(next)); return next;
+    }, [TRANSFER], true);
+    if (phase === 'finalized') await reconcileSettledTransfer(result.projectId, options);
+    return result;
+  } finally { database.close(); }
 }
 
 /** 仅撤销尚未提交的本机更新；备份、来源和已发布文件都保留供核对。 */
 export async function abortNativeProjectUpdate(operationId: string, options: NativeProjectOptions = {}): Promise<NativeProjectUpdateJournal> {
   const database = await openNativeProjectDatabase(false, options); if (!database) return fail('project-not-found');
-  try { return await transact(database, 'readwrite', options, async (tx) => {
-    if (tx.durability !== 'strict') return fail('strict-durability-unavailable');
-    const store = tx.objectStore(TRANSFER), row = await request(store.get(operationId)) as NativeProjectUpdateJournal | undefined;
-    if (!row || row.kind !== 'project-model-import' || !['update-existing', 'restore-content'].includes(row.mode)
-      || row.operationId !== operationId || row.id !== operationId) return fail('invalid-update-journal');
-    if (row.phase === 'aborted') return row;
-    if (!['prepared', 'media_publishing', 'media_ready'].includes(row.phase)) return fail('update-already-committed');
-    const next: NativeProjectUpdateJournal = { ...row, phase: 'aborted', sequence: increment(row.sequence), updatedAt: Date.now() };
-    await request(store.put(next)); return next;
-  }, [TRANSFER], true); } finally { database.close(); }
+  try {
+    const result = await transact(database, 'readwrite', options, async (tx) => {
+      if (tx.durability !== 'strict') return fail('strict-durability-unavailable');
+      const store = tx.objectStore(TRANSFER), row = await request(store.get(operationId)) as NativeProjectUpdateJournal | undefined;
+      if (!row || row.kind !== 'project-model-import' || !['update-existing', 'restore-content'].includes(row.mode)
+        || row.operationId !== operationId || row.id !== operationId) return fail('invalid-update-journal');
+      if (row.phase === 'aborted') return row;
+      if (!['prepared', 'media_publishing', 'media_ready'].includes(row.phase)) return fail('update-already-committed');
+      const next: NativeProjectUpdateJournal = { ...row, phase: 'aborted', sequence: increment(row.sequence), updatedAt: Date.now() };
+      await request(store.put(next)); return next;
+    }, [TRANSFER], true);
+    await reconcileSettledTransfer(result.projectId, options);
+    return result;
+  } finally { database.close(); }
 }
 
 /** 已验证独立备份与原生素材发布后，原子提交完整结构、剪辑、恢复点与原操作回执。 */
@@ -999,6 +1046,7 @@ options: NativeProjectOptions = {}): Promise<NativeProjectImportJournal> {
   }
   if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/.test(operationId) || !isNativeProjectId(projectId)
     || fixed.mode !== 'import-new' || fixed.expected !== null || fixed.next.project.id !== projectId
+    || fixed.targetParentSelected !== undefined && fixed.targetParentSelected !== true
     || !fixed.exchange || fixed.next.previews.length || fixed.next.bindings.length
     || !/^[a-f0-9]{64}$/.test(fixed.packageDigest) || !/^[a-f0-9]{64}$/.test(fixed.intentDigest)
     || fixed.sourceRef !== undefined && !/^native-import-[a-f0-9-]{36}$/.test(fixed.sourceRef)) return fail('invalid-import');

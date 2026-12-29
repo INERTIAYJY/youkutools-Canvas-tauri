@@ -5,6 +5,7 @@
  * Responses、Anthropic Messages 或 Gemini generateContent，避免 Agent Runtime 和画布业务分叉。
  */
 import { buildResponsesBody, parseResponsesResponse, RESPONSES_OUTPUT } from './responsesApiProtocol';
+import { mergeSystemMessages } from './mergeSystemMessages';
 import { estimateTokens } from '../chat/tokenEstimate';
 import type { TextModelContextSpec } from './textModelCapabilities';
 import type { ChatApiProtocol } from '../../types';
@@ -87,6 +88,7 @@ export interface BuildChatApiRequestOptions {
   baseUrl: string;
   model: string;
   messages: ChatApiMessage[];
+  mergeSystemMessages?: boolean;
   tools?: ChatApiToolDefinition[];
   stream: boolean;
   /** 当前调用协议已核实支持的输出限制。 */
@@ -105,6 +107,22 @@ export class ChatRequestBudgetError extends Error {
   }
 }
 
+function chatOutputReserve(protocol: ChatApiProtocol, budget: TextModelContextSpec, outputDeclared: boolean): number {
+  if (budget.outputBudget <= 0) throw new ChatRequestBudgetError('本轮上下文预算无法容纳输入和输出，请增大上下文窗口。');
+  return protocol === 'anthropic-compatible' && !outputDeclared ? Math.min(4096, budget.outputBudget) : budget.outputBudget;
+}
+
+/** 仅对手填窗口收紧 Anthropic 必填的 max_tokens。输入估算仍限于 Magpie。 */
+export function getChatBudgetOptions(
+  protocol: ChatApiProtocol,
+  budget: TextModelContextSpec | undefined,
+  magpie?: { outputDeclared: boolean },
+): Pick<BuildChatApiRequestOptions, 'maxOutputTokens' | 'estimatedInputTokenLimit'> {
+  if (magpie) return getMagpieChatBudgetOptions(protocol, budget, magpie.outputDeclared);
+  if (protocol !== 'anthropic-compatible' || budget?.source !== 'declared') return {};
+  return { maxOutputTokens: chatOutputReserve(protocol, budget, false) };
+}
+
 /** Magpie 的已验证文本端点按同一预算估算输入和限制输出。 */
 export function getMagpieChatBudgetOptions(
   protocol: ChatApiProtocol,
@@ -112,9 +130,8 @@ export function getMagpieChatBudgetOptions(
   outputDeclared: boolean,
 ): Pick<BuildChatApiRequestOptions, 'maxOutputTokens' | 'estimatedInputTokenLimit'> {
   if (!budget || protocol === 'gemini-native') return {};
-  if (budget.outputBudget <= 0) throw new ChatRequestBudgetError('本轮上下文预算无法容纳输入和输出，请增大上下文窗口。');
   const requiresOutputLimit = protocol === 'anthropic-compatible';
-  const outputReserve = requiresOutputLimit && !outputDeclared ? Math.min(4096, budget.outputBudget) : budget.outputBudget;
+  const outputReserve = chatOutputReserve(protocol, budget, outputDeclared);
   return {
     ...(requiresOutputLimit || outputDeclared ? { maxOutputTokens: outputReserve } : {}),
     estimatedInputTokenLimit: budget.contextWindow - outputReserve,
@@ -387,11 +404,16 @@ export function normalizeGeminiModelId(model: string): string {
 export function buildChatApiRequest(options: BuildChatApiRequestOptions): { url: string; init: RequestInit } {
   const protocol = resolveChatApiProtocol(options.protocol);
   const baseUrl = options.baseUrl.replace(/\/+$/, '');
+  // Anthropic 和 Gemini 已在各自的原生系统字段中合并。
+  const request = options.mergeSystemMessages === true
+    && (protocol === 'openai-compatible' || protocol === 'openai-responses')
+    ? { ...options, messages: mergeSystemMessages(options.messages) }
+    : options;
   let path: string;
   let body: Record<string, unknown>;
   if (protocol === 'openai-responses') {
     path = '/responses';
-    body = buildResponsesBody(options);
+    body = buildResponsesBody(request);
   } else if (protocol === 'anthropic-compatible') {
     path = '/messages';
     body = buildAnthropicBody(options);
@@ -402,7 +424,7 @@ export function buildChatApiRequest(options: BuildChatApiRequestOptions): { url:
     body = buildGeminiBody(options);
   } else {
     path = '/chat/completions';
-    body = buildOpenAiBody(options);
+    body = buildOpenAiBody(request);
   }
   if (options.estimatedInputTokenLimit !== undefined) {
     const estimated = estimateChatRequestInput(body);

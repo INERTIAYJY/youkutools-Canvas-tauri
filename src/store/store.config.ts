@@ -32,6 +32,8 @@ import { getCanvasZoomRange, MAX_CANVAS_ZOOM, MIN_CANVAS_ZOOM, normalizeCanvasZo
 import { getBuiltinAppearanceTheme, normalizeAppearanceTheme } from '../services/appearance/appearanceDefaults';
 import { migrateLegacyAppearance } from '../services/appearance/appearanceMigration';
 import { syncPerformanceModeRuntime } from '../services/performanceModeRuntime';
+import { normalizeUiScale, syncUiScale } from '../services/uiScaleRuntime';
+import { extractSafeProjectErrorReason } from '../utils/projectCreateError';
 import { hydrateRunningHubAliases, isRunningHubCredentialAlias } from '../services/runninghubSiteCredentials';
 import { normalizeComfyRefmodAssets } from '../utils/comfyRefmod';
 import { assertMagpieMediaSelection, getProviderPolicy, readPositiveTokenCount, resolveMagpieContextWindow, resolveProviderCatalogId } from '../services/ai/providerPolicies';
@@ -64,20 +66,34 @@ const defaultConfig: AppConfig = {
 
 const MODEL_PREF_KEY = 'canvas-model-prefs';
 
+const DEFAULT_STORAGE_ROOT_ERROR = '所选目录无法打开现有新项目的素材，已保留原保存根目录。请重新选择项目原本所在的目录。';
+
 class ProjectStorageRootError extends Error {
-  constructor(cause: unknown) {
-    super('所选目录无法打开现有新项目的素材，已保留原保存根目录。请重新选择项目原本所在的目录。', { cause });
+  constructor(cause: unknown, source: 'project' | 'billing' = 'project') {
+    const reason = source === 'billing' ? t(getBillingStorageErrorMessage(cause)) : extractSafeProjectErrorReason(cause);
+    const message = reason
+      ? t('所选保存根目录不可用：{reason}，已保留原保存根目录。', { reason })
+      : DEFAULT_STORAGE_ROOT_ERROR;
+    super(message, { cause });
   }
 }
 
-async function verifyProjectStorageRoot(baseDataDir: string | undefined): Promise<void> {
+async function verifyProjectStorageRoot({ baseDataDir, volcengineBillingPath }: Pick<AppConfig, 'baseDataDir' | 'volcengineBillingPath'>): Promise<void> {
   if (!fileService.isTauriEnv()) return;
   try {
     const { listNativeProjects } = await import('../services/indexedDb/nativeProjectRepository');
     const projectIds = (await listNativeProjects()).map((project) => project.id);
-    if (projectIds.length) await invoke('verify_native_project_storage_root', { baseDataDir, projectIds });
+    if (projectIds.length || baseDataDir?.trim()) {
+      await invoke('verify_native_project_storage_root', { baseDataDir, projectIds });
+    }
   } catch (error) {
     throw new ProjectStorageRootError(error);
+  }
+  try {
+    const { verifyBillingStorageRoot } = await import('../services/billing/volcengineBillingService');
+    await verifyBillingStorageRoot({ baseDataDir, volcengineBillingPath });
+  } catch (error) {
+    throw new ProjectStorageRootError(error, 'billing');
   }
 }
 
@@ -103,6 +119,28 @@ function migrateLegacyPerformanceMode(config: AppConfig): AppConfig {
     ...current,
     performanceMode: current.performanceMode ?? graphicsCompatibilityMode ?? false,
   };
+}
+
+function hasAppearanceSnapshot(value: AppConfig['appearance']): boolean {
+  return Boolean(value?.id && value.mode && value.canvas?.kind);
+}
+
+/** 加载和保存回读都从原记录还原外观，避免用默认深色遮住旧字段。 */
+function restoredAppearance(saved: AppConfig) {
+  const current = saved.appearance;
+  if (!current) return migrateLegacyAppearance(saved);
+  if (hasAppearanceSnapshot(current) || (!saved.theme && !saved.canvasBackground)) {
+    return normalizeAppearanceTheme(current);
+  }
+  // 旧记录首次按字段保存可能只留下图片引用或网格大小。已改过的背景类型优先。
+  const mode = current.mode ?? saved.theme;
+  const legacy = migrateLegacyAppearance({ ...saved, theme: mode });
+  if (!saved.canvasBackground || (current.canvas?.kind && current.canvas.kind !== legacy.canvas.kind)) {
+    return normalizeAppearanceTheme({ ...current, mode });
+  }
+  return normalizeAppearanceTheme({
+    ...current, mode, id: current.id ?? legacy.id, canvas: { ...legacy.canvas, ...current.canvas },
+  });
 }
 
 interface RemovedModelReferences {
@@ -177,7 +215,7 @@ function syncProviderModels(
     }
     const contextWindow = magpieCatalog
       ? model.category === 'text' ? resolveMagpieContextWindow({ ...model, catalogTextLimits: textLimits }) : undefined
-      : model.contextWindow ?? existing?.contextWindow;
+      : Object.hasOwn(model, 'contextWindow') ? model.contextWindow : existing?.contextWindow;
     const catalogMaxOutputTokens = model.category === 'text' && textLimits?.source === 'magpie'
       ? readPositiveTokenCount(textLimits.maxOutputTokens) : undefined;
     return {
@@ -191,10 +229,10 @@ function syncProviderModels(
       inputModalities: model.inputModalities ?? existing?.inputModalities,
       providerConfigId,
       executionProfile: model.executionProfile,
-      imageReferenceRequestMode: model.imageReferenceRequestMode
-        ?? existing?.imageReferenceRequestMode,
+      imageReferenceRequestMode: Object.hasOwn(model, 'imageReferenceRequestMode')
+        ? model.imageReferenceRequestMode : existing?.imageReferenceRequestMode,
       videoCapability: model.videoCapability,
-      imageCapability: model.imageCapability ?? existing?.imageCapability,
+      imageCapability: Object.hasOwn(model, 'imageCapability') ? model.imageCapability : existing?.imageCapability,
     } satisfies GeneralModelConfig;
   });
   return [...otherModels, ...selectedModels];
@@ -322,6 +360,16 @@ function sanitizeGeneralModel(
     videoCapability: model.videoCapability,
     imageCapability: model.imageCapability,
   };
+}
+
+// 媒体回执按模型 JSON 核对输入。草稿沿用重载时的字段顺序，保留原值和可选字段的缺省状态。
+function orderGeneralModelFields(model: GeneralModelConfig): GeneralModelConfig {
+  if (!model.providerConfigId) return model;
+  const keys = Object.keys(model);
+  const saved = Object.entries(sanitizeGeneralModel(model, model.providerConfigId))
+    .filter(([key]) => Object.hasOwn(model, key));
+  if (saved.every(([key], index) => key === keys[index])) return model;
+  return { ...Object.fromEntries(saved), ...model };
 }
 
 const TIANHE_GLM_53_MODEL_ID = 'GLM-5.3';
@@ -471,6 +519,11 @@ export const createConfigSlice: StateCreator<AppState, [], [], ConfigSlice> = (r
     }
     for (const id of Object.keys(secretChanges)) if (!providers[id]) delete secretChanges[id];
     const config = { ...next.config, providers };
+    const models = config.generalModels;
+    if (models && models !== state.config.generalModels) {
+      const ordered = models.map(orderGeneralModelFields);
+      if (ordered.some((model, index) => model !== models[index])) config.generalModels = ordered;
+    }
     const dirty = Object.keys(secretChanges).length > 0 || !configValuesEqual(configWithoutSecrets(config), state.configEditBaseline);
     if (!dirty) draftConflict = false;
     return { ...next, config, configSecretChanges: secretChanges, configDirty: dirty,
@@ -514,6 +567,9 @@ export const createConfigSlice: StateCreator<AppState, [], [], ConfigSlice> = (r
         config.creationProfiles = partial.creationProfiles?.map(parseCreationProfile);
       }
       if ('comfyRefmodAssets' in partial) config.comfyRefmodAssets = normalizeComfyRefmodAssets(partial.comfyRefmodAssets);
+      if ('uiScale' in partial) {
+        config.uiScale = partial.uiScale === undefined ? undefined : normalizeUiScale(partial.uiScale);
+      }
       if ('canvasViewportMinZoom' in partial || 'canvasViewportMaxZoom' in partial || 'canvasViewportZoom' in partial) {
         const { minZoom, maxZoom } = getCanvasZoomRange(config);
         config.canvasViewportMinZoom = minZoom;
@@ -530,6 +586,9 @@ export const createConfigSlice: StateCreator<AppState, [], [], ConfigSlice> = (r
     }
     if ('performanceMode' in partial) {
       syncPerformanceMode(partial.performanceMode);
+    }
+    if ('uiScale' in partial) {
+      void syncUiScale(partial.uiScale);
     }
     if ('language' in partial) {
       setLocale(partial.language);
@@ -622,19 +681,48 @@ export const createConfigSlice: StateCreator<AppState, [], [], ConfigSlice> = (r
     }
 
     const savedIds = new Set<string>();
-    const summaries = await fileService.loadProjectsList();
-    for (const summary of summaries) {
-      if (summary.id === currentProjectId) continue;
-      try {
-        const record = await fileService.loadProjectData(summary.id);
-        if (!record || !Array.isArray(record.nodes)) continue;
-        const settings = clearProjectModelReferences(record.settings, references);
-        const nodes = clearNodeModelReferences(record.nodes as Array<{ data: BaseNodeData }>, references);
-        if (settings === record.settings && !nodes.changed) continue;
-        await fileService.saveProject({ ...record, settings, nodes: nodes.nodes, updatedAt: now });
-        savedIds.add(record.id);
-      } catch { cleanupFailed = true; }
-    }
+    const activeNativeOwnerId = (() => {
+      const current = state.projects.find((item) => item.id === currentProjectId);
+      const binding = current && 'nativeView' in current ? (current as { nativeView?: { projectId?: string } }).nativeView : undefined;
+      return binding?.projectId ?? null;
+    })();
+    try {
+      const { listProjectCatalog } = await import('../services/projectModelRouter');
+      const { readNativeProjectCapture, saveNativeProjectView, updateNativeProjectMetadata } = await import('../services/indexedDb/nativeProjectRepository');
+      const catalog = await listProjectCatalog({ isolateInvalidNativeProjects: true });
+      for (const entry of catalog) {
+        if (entry.project.id === activeNativeOwnerId) continue;
+        try {
+          const capture = await readNativeProjectCapture(entry.project.id);
+          if (!capture) continue;
+          const { project, canvases } = capture.aggregate;
+          const settings = clearProjectModelReferences(project.defaultSettings, references);
+          if (settings !== project.defaultSettings) {
+            await updateNativeProjectMetadata({
+              projectId: project.id,
+              expectedProjectEpoch: project.epoch,
+              defaultSettings: settings,
+            });
+            savedIds.add(project.id);
+          }
+          for (const canvas of canvases) {
+            if (canvas.id === currentProjectId) continue;
+            const cleared = clearNodeModelReferences(canvas.nodes as Array<{ data: BaseNodeData }>, references);
+            if (!cleared.changed) continue;
+            await saveNativeProjectView({
+              projectId: project.id,
+              expectedProjectEpoch: project.epoch,
+              canvasId: canvas.id,
+              episodeId: canvas.episodeId,
+              expectedCanvasEpoch: canvas.epoch,
+              expectedCanvasRevision: canvas.revision,
+              document: { nodes: cleared.nodes, edges: canvas.edges, groups: canvas.groups },
+            });
+            savedIds.add(canvas.id);
+          }
+        } catch { cleanupFailed = true; }
+      }
+    } catch { cleanupFailed = true; }
     if (savedIds.size) {
       set((latest) => ({
         projects: latest.projects.map((project) => (
@@ -708,9 +796,16 @@ export const createConfigSlice: StateCreator<AppState, [], [], ConfigSlice> = (r
         if (queued.conflict) throw new ConfigConflictError();
         rawSet({ configSaveStatus: 'saving', configSaveError: null });
         const normalized = migrateLegacyGeneralModels(snapshot);
-        const changes = createConfigPatch(get().configEditBaseline, configWithoutSecrets(normalized));
-        if (changes.some((change) => change.path[0] === 'baseDataDir')) await verifyProjectStorageRoot(normalized.baseDataDir);
-        const baseline = get().configPersistedBaseline;
+        const submitted = configWithoutSecrets(normalized);
+        const { configEditBaseline, configPersistedBaseline: baseline } = get();
+        const persistedAppearance = (baseline as AppConfig | null)?.appearance;
+        // 首次编辑以磁盘上的外观为补丁起点，补齐所有缺失字段。其它保存仍按用户改动合并。
+        const completeAppearance = !hasAppearanceSnapshot(persistedAppearance)
+          && !configValuesEqual(configEditBaseline.appearance, submitted.appearance);
+        const changes = createConfigPatch(completeAppearance
+          ? { ...configEditBaseline, appearance: persistedAppearance }
+          : configEditBaseline, submitted);
+        if (changes.some((change) => change.path[0] === 'baseDataDir')) await verifyProjectStorageRoot(normalized);
         try {
           unstored = await fileService.saveConfig(normalized, {
             baseline, changes, secretChanges, rollbackNewProviderId: newProviderId,
@@ -724,9 +819,11 @@ export const createConfigSlice: StateCreator<AppState, [], [], ConfigSlice> = (r
         if (!Array.isArray(unstored)) throw new Error('配置保存结果无效');
         // 兼容没有附带提交快照的保存适配器；生产路径由真实事务返回快照。
         committed ??= applyConfigPatch(configWithoutSecrets(baseline), changes, false);
-        const ordinary = configWithoutSecrets(migrateLegacyGeneralModels({ ...defaultConfig, ...committed as AppConfig }));
+        const saved = committed as AppConfig;
+        const ordinary = configWithoutSecrets(migrateLegacyGeneralModels({
+          ...defaultConfig, ...saved, appearance: restoredAppearance(saved),
+        }));
         const latest = get();
-        const submitted = configWithoutSecrets(normalized);
         const oldProviders = (configWithoutSecrets(baseline).providers ?? {}) as Record<string, Record<string, unknown>>;
         const savedProviders = (ordinary.providers ?? {}) as Record<string, Record<string, unknown>>;
         const replay = (entry: ConfigDraft, unread?: Set<string>) => {
@@ -741,7 +838,9 @@ export const createConfigSlice: StateCreator<AppState, [], [], ConfigSlice> = (r
             entry.conflict = true;
           }
           for (const [id, provider] of Object.entries(merged.providers ?? {})) {
-            const changedHere = secretChanges[id] && !unstored.includes(id);
+            // Web 只提交凭据版本。只有回读到本次版本且没有持久化引用，才能沿用本会话的输入。
+            const changedHere = secretChanges[id] && (!unstored.includes(id)
+              || (savedProviders[id]?.apiKeyRevision === secretChanges[id] && !savedProviders[id]?.apiKeyRef));
             const hasLaterEdit = secrets[id] && secrets[id] !== secretChanges[id];
             const sameCredential = oldProviders[id]?.apiKeyRevision === savedProviders[id]?.apiKeyRevision
               && oldProviders[id]?.apiKeyRef === savedProviders[id]?.apiKeyRef;
@@ -770,6 +869,7 @@ export const createConfigSlice: StateCreator<AppState, [], [], ConfigSlice> = (r
         syncNodeToolbarMode(merged.nodeToolbarMode);
         syncNodeLabelVisible(merged.nodeLabelVisible);
         syncPerformanceMode(merged.performanceMode);
+        void syncUiScale(merged.uiScale);
         setLocale(merged.language);
         await syncAuthorizedDirectories({ ...merged, baseDataDir: ordinary.baseDataDir as AppConfig['baseDataDir'] });
         setBaseDataDir(ordinary.baseDataDir as AppConfig['baseDataDir']);
@@ -844,9 +944,8 @@ export const createConfigSlice: StateCreator<AppState, [], [], ConfigSlice> = (r
       ? (() => {
           const merged = migrateLegacyGeneralModels({ ...defaultConfig, ...migrateLegacyPerformanceMode(saved as AppConfig) });
           if (merged.comfyRefmodAssets !== undefined) merged.comfyRefmodAssets = normalizeComfyRefmodAssets(merged.comfyRefmodAssets);
-          return { ...merged, appearance: saved.appearance
-            ? normalizeAppearanceTheme(merged.appearance)
-            : migrateLegacyAppearance(merged) };
+          if (merged.uiScale !== undefined) merged.uiScale = normalizeUiScale(merged.uiScale);
+          return { ...merged, appearance: restoredAppearance(saved) };
         })()
       : { ...defaultConfig };
     const ordinary = configWithoutSecrets(cfg);
@@ -878,6 +977,7 @@ export const createConfigSlice: StateCreator<AppState, [], [], ConfigSlice> = (r
     syncNodeToolbarMode(merged.nodeToolbarMode);
     syncNodeLabelVisible(merged.nodeLabelVisible);
     syncPerformanceMode(merged.performanceMode);
+    void syncUiScale(merged.uiScale);
     setLocale(merged.language);
     if (unread.length || loaded.missingSecrets.length) {
       get().showToast(unread.length ? '部分 API Key 读取失败，已保留原引用，可重试加载；其他设置仍可保存'

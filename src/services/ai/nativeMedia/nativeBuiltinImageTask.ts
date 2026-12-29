@@ -1,4 +1,7 @@
 /** 固定图片接口与 Dreamina 的原任务回执；真实提交不重试，完整产物先冻结后交付。 */
+import { prepareNativeSyncDownload, saveNativeSyncDownload } from './nativeSyncMediaDownload';
+import { createNativeMediaPendingError } from './nativeMediaTaskContinuation';
+import { nativeMediaDelivered } from './nativeMediaRecoverySummary';
 import type { MediaDownloadAccess } from '../../../types/aiTypes';
 import type { NativeMediaLocalOutput } from '../../../types/media';
 import { useAppStore } from '../../../store/useAppStore';
@@ -7,7 +10,8 @@ import { captureLegacyCanvasContext, isProjectExpectedContextCurrent } from '../
 import { captureNativeVideoSubmissionBaseline, assertNativeVideoSubmissionInput, isNativeVideoSubmissionGuard } from './nativeVideoSubmission';
 import { assertNativeMediaPrepared, assertNativeMediaResultRetention, prepareNativeMediaTask, claimNativeMediaRecovery, failNativeMediaTask,
   listNativeMediaTasks, recordNativeMediaSubmission, validateNativeMediaTaskRecord, normalizeNativeMediaProviderBase, type NativeMediaTaskRecord } from '../../indexedDb/nativeMediaTaskRepository';
-import { EXCHANGE, REVISIONS, increment, openNativeProjectDatabase, transact, type NativeProjectOptions } from '../../indexedDb/nativeProjectRepository';
+import { EXCHANGE, REVISIONS, increment, type NativeProjectOptions } from '../../indexedDb/nativeProjectRepository';
+import { openMediaDatabase, transactMedia } from '../../projectStore/mediaTransaction';
 import { retainNativeMediaOutputs } from '../../indexedDb/nativeMediaCollectionRepository';
 import { validateNativeMediaLocalOutputs } from './nativeMediaCollection';
 import { readNativeMediaLocalResult } from './nativeMediaLocalResult';
@@ -30,7 +34,6 @@ interface Receipt { projectId: string; kind: 'native-builtin-image-v1'; binding:
   state: 'prepared' | 'unknown' | 'submitted' | 'inline' | 'failed'; revision: number;
   tasks: Array<{ taskId: string; state: 'submitted' | 'completed' | 'failed'; outputs?: NativeMediaLocalOutput[] }>;
   inlineOutputs?: NativeMediaLocalOutput[] }
-const req = <T>(request: IDBRequest<T>) => new Promise<T>((resolve, reject) => { request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); });
 const fail = (): never => { throw new Error('原图片任务或回执租约已变化，已保存文件保留，不会重新生成'); };
 const taskId = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_-]{1,160}$/.test(value);
 const binding = (row: NativeMediaTaskRecord): Binding => ({ operationId: row.operationId, ownerProjectId: row.ownerProjectId, canvasId: row.canvasId,
@@ -53,37 +56,35 @@ function validate(receipt: Receipt, main: NativeMediaTaskRecord): Receipt {
 }
 async function mutate(main: NativeMediaTaskRecord, work: (row: NativeMediaTaskRecord, receipt: Receipt) => void,
   options: NativeProjectOptions = {}): Promise<{ record: NativeMediaTaskRecord; receipt: Receipt }> {
-  const db = await openNativeProjectDatabase(false, options); if (!db) return fail();
-  try { return await transact(db, 'readwrite', options, async (tx) => {
-    if (tx.durability !== 'strict') return fail();
-    const store = tx.objectStore(EXCHANGE), current = await req(store.get(main.projectId)) as NativeMediaTaskRecord | undefined;
-    if (!current || validateNativeMediaTaskRecord(current).lease !== main.lease) return fail();
-    const raw = await req(store.get(PREFIX + main.operationId)) as Receipt | undefined; if (!raw) return fail();
+  const db = await openMediaDatabase(main.ownerProjectId, options); if (!db) return fail();
+  try { return await transactMedia(db, 'readwrite', options, async (tx) => {
+    const current = await tx.get(EXCHANGE, main.projectId) as NativeMediaTaskRecord | undefined;
+    if (!current || validateNativeMediaTaskRecord(current).lease !== main.lease || current.ownerProjectId !== main.ownerProjectId) return fail();
+    const raw = await tx.get(EXCHANGE, PREFIX + main.operationId) as Receipt | undefined; if (!raw) return fail();
     const receipt = validate(raw, current);
     work(current, receipt); current.revision = increment(current.revision); current.updatedAt = Date.now(); receipt.revision = increment(receipt.revision);
     validateNativeMediaTaskRecord(current); validate(receipt, current);
-    const revision = await req(tx.objectStore(REVISIONS).get(main.ownerProjectId)) as { projectId: string; changeRevision: number } | undefined;
+    const revision = await tx.get(REVISIONS, main.ownerProjectId) as { projectId: string; changeRevision: number } | undefined;
     if (!revision && current.status !== 'reviewed' || revision && (revision.projectId !== main.ownerProjectId || !Number.isSafeInteger(revision.changeRevision) || revision.changeRevision < 0)) return fail();
-    await Promise.all([req(store.put(current)), req(store.put(receipt)), ...(revision
-      ? [req(tx.objectStore(REVISIONS).put({ ...revision, changeRevision: increment(revision.changeRevision) }))] : [])]);
+    await Promise.all([tx.put(EXCHANGE, current), tx.put(EXCHANGE, receipt), ...(revision
+      ? [tx.put(REVISIONS, { ...revision, changeRevision: increment(revision.changeRevision) })] : [])]);
     return { record: current, receipt };
   }, [EXCHANGE, REVISIONS], true); } finally { db.close(); }
 }
 async function createReceipt(main: NativeMediaTaskRecord, mode: NativeBuiltinImageMode): Promise<void> {
-  const db = await openNativeProjectDatabase(false, {}); if (!db) return fail();
-  try { await transact(db, 'readwrite', {}, async (tx) => {
-    if (tx.durability !== 'strict') return fail();
-    const current = await req(tx.objectStore(EXCHANGE).get(main.projectId)) as NativeMediaTaskRecord | undefined;
-    if (!current || validateNativeMediaTaskRecord(current).lease !== main.lease || current.status !== 'prepared') return fail();
-    await req(tx.objectStore(EXCHANGE).add(validate({ projectId: PREFIX + main.operationId, kind: 'native-builtin-image-v1', binding: binding(main),
-      mode, state: 'prepared', revision: 0, tasks: [] }, current)));
+  const db = await openMediaDatabase(main.ownerProjectId, {}); if (!db) return fail();
+  try { await transactMedia(db, 'readwrite', {}, async (tx) => {
+    const current = await tx.get(EXCHANGE, main.projectId) as NativeMediaTaskRecord | undefined;
+    if (!current || validateNativeMediaTaskRecord(current).lease !== main.lease || current.ownerProjectId !== main.ownerProjectId || current.status !== 'prepared') return fail();
+    await tx.add(EXCHANGE, validate({ projectId: PREFIX + main.operationId, kind: 'native-builtin-image-v1', binding: binding(main),
+      mode, state: 'prepared', revision: 0, tasks: [] }, current));
   }, [EXCHANGE], true); } finally { db.close(); }
 }
 async function readPair(projectId: string, operationId: string): Promise<{ record: NativeMediaTaskRecord; receipt: Receipt }> {
-  const db = await openNativeProjectDatabase(false, {}); if (!db) return fail();
-  try { return await transact(db, 'readonly', {}, async (tx) => {
-    const main = await req(tx.objectStore(EXCHANGE).get(`media-task:${operationId}`)) as NativeMediaTaskRecord | undefined;
-    const receipt = await req(tx.objectStore(EXCHANGE).get(PREFIX + operationId)) as Receipt | undefined;
+  const db = await openMediaDatabase(projectId, {}); if (!db) return fail();
+  try { return await transactMedia(db, 'readonly', {}, async (tx) => {
+    const main = await tx.get(EXCHANGE, `media-task:${operationId}`) as NativeMediaTaskRecord | undefined;
+    const receipt = await tx.get(EXCHANGE, PREFIX + operationId) as Receipt | undefined;
     if (!main || !receipt || validateNativeMediaTaskRecord(main).ownerProjectId !== projectId) return fail();
     return { record: main, receipt: validate(receipt, main) };
   }, [EXCHANGE]); } finally { db.close(); }
@@ -96,7 +97,6 @@ const pending = (operationId: string, cause?: unknown, retained = false): Error 
     cause === undefined ? undefined : { cause });
   error.name = 'NativeMediaTaskPending'; Object.assign(error, { nativeOperationId: operationId, localResultAvailable: retained }); return error;
 };
-function delivered(operationId: string): never { const error = new Error('原媒体完整产物已保存并交付'); error.name = 'NativeMediaTaskDelivered'; Object.assign(error, { nativeOperationId: operationId }); throw error; }
 async function saveOutputs(record: NativeMediaTaskRecord, urls: readonly string[],
   options: Pick<FileTransferOptions, 'signal' | 'assertCurrent' | 'mediaDownloadAccess'>, taskId?: string): Promise<NativeMediaLocalOutput[]> {
   if (!urls.length || urls.length > 128 || urls.some((url) => typeof url !== 'string' || !url)) throw new Error('原作业未返回完整的有界产物集合');
@@ -137,7 +137,7 @@ export async function runNativeBuiltinImageTask(input: { nodeId?: string; mode: 
       ...(input.mode === 'dreamina' ? { serverId: 'dreamina-cli-v1' } : {}), ...(input.expectedCount ? { expectedCount: input.expectedCount } : {}) } });
   try { await createReceipt(record, input.mode); }
   catch (error) {
-    await recordNativeMediaSubmission(record.operationId, record.lease, { notStarted: true }).catch(() => undefined);
+    await recordNativeMediaSubmission(record, record.lease, { notStarted: true }).catch(() => undefined);
     throw Object.assign(new Error('原媒体未开始提交，回执已保留。', { cause: error }), { nativeOperationId: record.operationId });
   }
   let sent = false, hasCachedOutputs = false;
@@ -167,29 +167,43 @@ export async function runNativeBuiltinImageTask(input: { nodeId?: string; mode: 
       if (!result.urls?.length) throw new Error('原接口没有返回可确认的任务 ID 或完整结果');
       if (input.mode !== 'ccc') await assertNativeMediaResultRetention(record);
       // 同步付费结果没有原任务 ID，先保存到原根，取消只暂停后续交付。
-      const outputs = await saveOutputs(record, result.urls, { mediaDownloadAccess: input.mediaDownloadAccess });
-      ({ record } = await mutate(record, (_main, receipt) => { receipt.inlineOutputs = outputs; receipt.state = 'inline'; }));
-      hasCachedOutputs = true;
-      record = await retainNativeMediaOutputs(record, outputs, input.mode === 'ccc' ? { inlineSubmission: true } : {});
+      if (record.submissionKind === 'sync' && record.category === 'image' && input.mediaDownloadAccess) {
+        record = await prepareNativeSyncDownload(record, result.urls, input.mediaDownloadAccess, originalSecrets);
+      }
+      if (record.syncDownload) {
+        record = await saveNativeSyncDownload(record);
+        hasCachedOutputs = true;
+      } else {
+        const outputs = await saveOutputs(record, result.urls, { mediaDownloadAccess: input.mediaDownloadAccess });
+        ({ record } = await mutate(record, (_main, receipt) => { receipt.inlineOutputs = outputs; receipt.state = 'inline'; }));
+        hasCachedOutputs = true;
+        record = await retainNativeMediaOutputs(record, outputs, input.mode === 'ccc' ? { inlineSubmission: true } : {});
+      }
     }
     if (input.signal?.aborted || !isProjectExpectedContextCurrent(context, useAppStore.getState(), { checkCanvasRevision: false })) {
       throw pending(record.operationId, new Error('原画布上下文或取消信号在交付前已变化'), !!record.localResults);
     }
     await resumeNativeBuiltinImageTask(record.operationId, input.signal);
     const completed = await readPair(record.ownerProjectId, record.operationId);
-    if (completed.record.status === 'delivered') return delivered(record.operationId);
+    if (completed.record.status === 'delivered') throw nativeMediaDelivered(completed.record);
     throw pending(record.operationId, new Error('本机交付结束后回执仍未结算'));
   } catch (error) {
     if (error instanceof Error && error.name === 'NativeMediaTaskDelivered') throw error;
     const terminal = await readPair(record.ownerProjectId, record.operationId).catch(() => undefined);
-    if (terminal?.record.status === 'delivered') return delivered(record.operationId);
+    if (terminal?.record.status === 'delivered') throw nativeMediaDelivered(terminal.record);
     if (terminal?.record.status === 'failed') throw error;
+    // 主回执已封存可续取链接，下载或解码失败不等于提交未知，不修改旧的提交租约。
+    if (terminal?.record.syncDownload || record.syncDownload && !terminal) {
+      throw createNativeMediaPendingError(terminal?.record ?? record, error);
+    }
     const retained = !!(terminal?.receipt.inlineOutputs?.length || terminal?.record.localResults?.length || record.localResults?.length
       || terminal?.receipt.tasks.length && terminal.receipt.tasks.every((task) => task.state !== 'submitted') && terminal.receipt.tasks.some((task) => task.outputs?.length));
     hasCachedOutputs ||= retained;
     if (retained && !input.signal?.aborted && isProjectExpectedContextCurrent(context, useAppStore.getState(), { checkCanvasRevision: false })) {
       const { deliverNativeMediaCachedResult } = await import('./nativeMediaAutoDelivery');
-      if (await deliverNativeMediaCachedResult(record.operationId, context, input.signal).catch(() => false)) return delivered(record.operationId);
+      if (await deliverNativeMediaCachedResult(record.operationId, context, input.signal).catch(() => false)) {
+        throw nativeMediaDelivered((await readPair(record.ownerProjectId, record.operationId)).record);
+      }
     }
     if (error instanceof Error && error.name === 'NativeMediaTaskPending') throw pending(record.operationId, error, retained);
     ({ record } = await mutate(record, (main, receipt) => {
@@ -256,6 +270,10 @@ export async function resumeNativeBuiltinImageTask(operationId: string, signal?:
   if (options.retainOnly && receipt.mode !== 'ccc' || options.expectedSubmission && (record.status !== 'submitted'
     || record.lease !== options.expectedSubmission.lease || record.revision !== options.expectedSubmission.revision)) return fail();
   if (record.status === 'delivered') { const { projectNativeMediaMessages } = await import('./nativeMediaMessages'); await projectNativeMediaMessages(); return; }
+  if (record.syncDownload) {
+    record = await claimNativeMediaRecovery(operationId, context, { signal, expectedSubmission: options.expectedSubmission });
+    record = await saveNativeSyncDownload(record, { signal });
+  }
   if (!record.localResults && receipt.inlineOutputs) record = await retainNativeMediaOutputs(record, receipt.inlineOutputs, { inlineSubmission: true });
   if (!record.localResults) {
     if (!receipt.tasks.length) throw new Error('原同步调用没有已保存产物或原任务 ID，请核对原平台，不会重新生成');
@@ -321,9 +339,9 @@ export async function listNativeBuiltinImageRetainedOutputs(projectId: string) {
 }
 
 async function readStoredReceipt(record: NativeMediaTaskRecord): Promise<Receipt | undefined> {
-  const db = await openNativeProjectDatabase(false, {}); if (!db) return fail();
-  try { return await transact(db, 'readonly', {}, async (tx) => {
-    const row = await req(tx.objectStore(EXCHANGE).get(PREFIX + record.operationId)) as Receipt | undefined;
+  const db = await openMediaDatabase(record.ownerProjectId, {}); if (!db) return fail();
+  try { return await transactMedia(db, 'readonly', {}, async (tx) => {
+    const row = await tx.get(EXCHANGE, PREFIX + record.operationId) as Receipt | undefined;
     if (!row && ['prepared', 'failed'].includes(record.status) && !record.remoteTaskId && !record.localResults) return undefined;
     if (!row) return fail(); return validate(row, record);
   }, [EXCHANGE]); } finally { db.close(); }
@@ -331,6 +349,14 @@ async function readStoredReceipt(record: NativeMediaTaskRecord): Promise<Receipt
 export async function readNativeBuiltinImageSummary(record: NativeMediaTaskRecord) {
   const recovery = record.recovery;
   if (record.apimartImageBatch || !recovery || recovery.kind !== 'builtin-image' && recovery.serverId !== 'dreamina-cli-v1') return undefined;
+  // 加密同步下载由主回执逐项保存。旧私有提交意图不能把已确认响应降回 unknown。
+  if (record.syncDownload || record.submissionKind === 'sync' && record.localResults?.length) {
+    const resultCount = record.localResults?.length ?? record.syncDownload?.saved.length ?? 0;
+    const expectedCount = Math.max(recovery.expectedCount ?? 1, record.syncDownload?.count ?? 0);
+    return { kind: 'builtin-image' as const, taskCount: 0, failedTasks: 0, failedSubmissions: 0, unknownSubmissions: 0,
+      notStartedSubmissions: 0, expectedCount, resultCount, lateTaskCount: 0, pendingTasks: 0,
+      cachedOnly: !!record.localResults?.length, partial: resultCount < expectedCount };
+  }
   const receipt = await readStoredReceipt(record);
   const tasks = receipt?.tasks ?? [], outputs = receipt?.inlineOutputs ?? tasks.flatMap((task) => task.outputs ?? []);
   const failedTasks = tasks.filter((task) => task.state === 'failed').length;

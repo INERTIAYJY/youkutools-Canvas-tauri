@@ -1,49 +1,52 @@
 /**
  * presetAction.ts — 快捷指令/预设按钮的查找与点击处理
  */
-import type { NodeType, UserPreset, BaseNodeData, GeneralModelCategory, ImagePostProcess } from '../../../../types';
+import type { NodeType, UserPreset, BaseNodeData, ImagePostProcess } from '../../../../types';
 import { CATEGORY_TO_NODE_TYPES } from '../../../../types';
 import { t } from '../../../../i18n';
 import type { Node, Edge } from '@xyflow/react';
 import { getSlashCommands, fillTemplate } from '../slashCommands';
 import { generateId, useAppStore } from '../../../../store/useAppStore';
 import { derivedNodePlacement } from '../../../../store/store.utils';
-import { defaultModelGroups } from '../../../../services/ai/modelCatalog';
+import { getConfiguredModelGroups, isProviderCategoryVisible } from '../../../../services/ai/modelCatalog';
+import { getModelPreferenceType, readNodeModelPreference } from '../../../../services/modelPreferenceService';
+import { isCodexTextRef } from '../../../../services/ai/codexTextModel';
+import { CODEX_EXTERNAL_PROVIDER_ID } from '../../../../types/externalAgent';
 import { getGenerationNodeType } from '../../../../utils/nodeGeneration';
 import { executeGenerationWithImagePromptChoice as executeGeneration } from '../../../../services/imagePromptOverflowService';
 import { requestPresetSequence } from '../../../../services/presetSequenceService';
+import { presetCloudWorkflowId } from '../../../../services/workflowExecutionService';
 
-/** 从 localStorage 读取模型偏好（与 ModelSelector 逻辑一致） */
-const MODEL_PREF_KEY = 'canvas-model-prefs';
-function loadModelPrefs(): Record<string, string> {
-  try {
-    const raw = localStorage.getItem(MODEL_PREF_KEY);
-    return raw ? JSON.parse(raw) : {};
-  } catch { return {}; }
-}
-
-/** 获取有效模型：节点 data → localStorage → config generalModels → undefined */
+/** 已绑定节点优先。项目指定的 Codex 不写入本机普通模型偏好。 */
 export function resolveEffectiveModel(nodeType: string, nodeData?: BaseNodeData): { model: string; provider: string } | null {
   nodeType = getGenerationNodeType(nodeType as NodeType);
   // 1) 节点数据
   if (nodeData?.model && nodeData?.provider) {
     return { model: nodeData.model, provider: nodeData.provider };
   }
-  // 2) localStorage 偏好
-  const prefs = loadModelPrefs();
-  if (prefs[nodeType]) {
-    // 从 defaultModelGroups 查找 provider
-    for (const group of defaultModelGroups) {
-      const m = group.models.find((m) => m.value === prefs[nodeType] && m.nodeTypes.includes(nodeType as NodeType));
-      if (m) return { model: m.value, provider: m.provider };
+  const store = useAppStore.getState();
+  if (nodeType === 'ai-text' || nodeType === 'ai-shotlist') {
+    const model = nodeData?.model || store.projects?.find((item) => item.id === store.currentProjectId)?.settings?.defaultModels?.text;
+    if (model && isCodexTextRef(model)) return { model, provider: CODEX_EXTERNAL_PROVIDER_ID };
+  }
+  // 2) 内置和拉取的型号都按当前节点菜单核对，静态目录不能证明用户仍在使用该型号。
+  const preferred = readNodeModelPreference(nodeType as NodeType);
+  const preferenceType = getModelPreferenceType(nodeType as NodeType);
+  if (preferred && preferred.provider !== 'general') {
+    const configured = getConfiguredModelGroups(store.config, preferenceType);
+    if (configured.some((group) => group.models.some((m) => m.value === preferred.model && m.provider === preferred.provider))) {
+      return preferred;
     }
   }
-  // 3) config generalModels
-  const store = useAppStore.getState();
-  const generalModels = store.config?.generalModels || [];
-  const matched = generalModels.find((gm) =>
-    CATEGORY_TO_NODE_TYPES[gm.category as GeneralModelCategory]?.includes(nodeType as NodeType),
+  // 3) 按原配置顺序回退，避免菜单分组改变同类通用模型的优先级。
+  const candidates = (store.config.generalModels ?? []).filter((model) =>
+    CATEGORY_TO_NODE_TYPES[model.category]?.includes(preferenceType)
+    && isProviderCategoryVisible(store.config, model.providerConfigId, model.category),
   );
+  if (preferred?.provider === 'general' && candidates.some((model) => `general/${model.id}` === preferred.model)) {
+    return preferred;
+  }
+  const matched = candidates[0];
   // 通用模型统一用 general/<id> 引用，provider 固定 general；给 modelId + category 会解析不到连接
   if (matched) return { model: `general/${matched.id}`, provider: 'general' };
   return null;
@@ -195,10 +198,14 @@ export function createPresetNode(
 
   const newNodeId = generateId();
 
-  // 回退读取模型：节点 data → localStorage 偏好 → config generalModels
   const effectiveModel = resolveEffectiveModel(nodeType, sourceNode.data);
 
-  const provider = (resolved.override?.provider || effectiveModel?.provider || sourceNode.data.provider) as string;
+  const provider = resolved.override?.provider || effectiveModel?.provider || sourceNode.data.provider;
+  const model = resolved.override?.model || effectiveModel?.model || sourceNode.data.model;
+  const workflowId = provider === 'comfyui' ? sourceNode.data.workflowId
+    : model === sourceNode.data.model && provider === sourceNode.data.provider
+      ? presetCloudWorkflowId(nodeType, sourceNode.data, useAppStore.getState().workflows)
+      : undefined;
 
   // 不 spread sourceNode.data — 不继承 role / output / 媒体文件等
   const newData: BaseNodeData = {
@@ -207,14 +214,10 @@ export function createPresetNode(
     prompt: promptWithMention,
     role: 'generator',
     status: 'idle',
-    model: (resolved.override?.model || effectiveModel?.model || sourceNode.data.model) as string,
+    model,
     provider,
-    // ComfyUI 工作流靠 workflowId 走本地执行路径，只带 provider 会在生成时找不到工作流。
-    // workflowInputs 不继承：那是源节点 prompt 里 @ 出来的 IO 赋值，带过来既是脏值，
-    // 又会让 submitComfyUIWorkflow 认为该类型已被 @，从而跳过默认节点的参考图注入。
-    ...(provider === 'comfyui' && sourceNode.data.workflowId
-      ? { workflowId: sourceNode.data.workflowId }
-      : {}),
+    // 只复制执行标识。旧 workflowInputs 会覆盖新步骤的参考素材和提示词。
+    ...(workflowId ? { workflowId } : {}),
     imageSize: resolved.override?.imageSize ?? sourceNode.data.imageSize,
     aspectRatio: resolved.override?.aspectRatio ?? sourceNode.data.aspectRatio,
     nodeWidth,

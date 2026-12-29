@@ -23,10 +23,8 @@ import { mapImageDimensions } from '../aiDimensions';
 import { generateDreaminaImage } from '../dreaminaService';
 import { executeComfyUIGenerate } from '../comfyWorkflow/comfyWorkflowService';
 import { isRunningHubWorkflow } from '../workflowExecutionService';
-import { executeRunningHubWorkflow } from './providers/runninghubWorkflow';
+import { dispatchCloudMedia, dispatchRegisteredMedia, resolveCloudMediaRoute } from './mediaGenerationDispatch';
 import { splitRunningHubPrompt } from './providers/runninghubWorkflowInputs';
-import { executeWorkflowApiMedia } from '../workflowApi/workflowApiAdapter';
-import { parseWorkflowApiFields } from '../workflowApi/workflowApiConfig';
 import { collectConnectedReferenceMedia, getMediaReferenceUrls, mergeMediaReferences } from './connectedReferenceMedia';
 import type { AIImageGenParams, BatchImageResult, ImageGenerationResult, MediaReference, NormalizedModelExecutionProtocol, ModelExecutionProfile } from '../../types/aiTypes';
 import type { AppConfig, GeneralModelConfig, ImageReferenceRequestMode } from '../../types';
@@ -36,10 +34,10 @@ import { collectPromptNodeMediaUrls, resolvePromptWithImageRefs, resolvePromptWi
 import { warnIfTooManyReferences } from './connectedReferenceMedia';
 import { IMAGE_GENERATION_DATA_URL_BUDGET, resolveImageDataUrlArray, resolveImageUrlArray } from './imageUtils';
 import { generateImageStandardBatch } from './providers/standardImage';
-import { generateVolcengineImagesBatch } from './providers/volcengineImage';
+import { generateVolcengineImagesBatch, resolveVolcengineImageReferences } from './providers/volcengineImage';
+import { runLegacyImageJobs } from './legacyMediaSubmission';
 import { retainCompletedMediaResults, runConfiguredModelProtocol } from './modelProtocolRuntime';
 import { createMediaDownloadAccess } from './mediaDownloadAccess';
-import { mediaProviderRegistry } from './mediaProviderRegistry';
 import { executeModelProtocol, modelProtocolUsesVariable, resolveModelExecutionProfile } from './modelProtocol';
 import { hasProtocolMediaFileFields, prepareProtocolMediaFileRequest } from './modelProtocolMediaFiles';
 import type { ModelProtocolVariables } from './modelProtocolTypes';
@@ -52,6 +50,8 @@ import { GOOGLE_NANO_BANANA_3_LAYER_MODE } from './providers/googleModelManifest
 import { enabledRelayLayer, relayLayerMode, relayLayerModel } from './imageLayerModels';
 import { prepareBeatApiReferences } from './providers/sandAssetUpload';
 import { assertBeatapiBuiltInBaseUrl, assertBeatapiImageReferences } from './providers/beatapiModelManifest';
+import { assertImagineArtImageUrls } from './providers/imagineartModelManifest';
+import { assertNextRouterInlineImage, nextRouterImageProfile, nextRouterImageSizeVariables, resolveNextRouterImageContract } from './providers/nextRouterImage';
 import { assertToapisImageInput, resolveToapisImageModelContract, toapisImageReferences } from './providers/toapisModelManifest';
 import { assertLibapiImageInput, libapiImageExecutionProfile, libapiImageVariables, usesLibapiModelProtocol } from './providers/libapiModelManifest';
 import { RELAYON_IMAGE_REFERENCE_LIMIT, relayonImageVariables, resolveRelayonImageExecutionProfile, resolveRelayonImageModelContract, usesRelayonImageFileUpload, usesRelayonModelProtocol } from './providers/relayonModelManifest';
@@ -61,13 +61,14 @@ import {
   assertMetasoBaseUrl, METASO_H3_IMAGE, METASO_IMAGE_PROMPT_LIMIT, METASO_IMAGE_REFERENCE_LIMIT,
   METASO_IMAGE_REQUEST_BODY_LIMIT,
 } from './providers/metasoModelManifest';
-import { resolveImageOutputsPerJob, resolveImageExecutionCapability } from './mediaModelCapabilities';
+import { imageSizeRequiresFixedRatio, resolveImageOutputsPerJob, resolveImageExecutionCapability } from './mediaModelCapabilities';
 import { DREAMINA_IMAGE_RATIOS } from './dreaminaModels';
 import { compileVideoReferencePrompt } from './referencePrompt';
 import { isNativeVideoSubmissionGuard } from './nativeMedia/nativeVideoSubmission';
 import { isNativeCharacterImageSubmissionGuard, runNativeCharacterImageTask } from '../nativeCharacterImageTask';
 import { isCharacterImageTaskContext } from '../characterImageTaskContext';
-import { uploadMinimaxImageReference } from '../uploadService';
+import { uploadMinimaxImageReference, resolveMediaReferenceUrl } from '../uploadService';
+import { createMediaDataUrlBudget } from '../fileService';
 import { parseRasterImageDimensions } from '../rasterImageDimensions';
 import { assertImageOutputInput, resolveConfiguredImageOutput, resolveImageOutputCapability } from './imageOutputParameters';
 import { isOpenAIPaintMaskContract } from './characterImageMask';
@@ -134,7 +135,7 @@ export async function generateImage(
   if (!result) throw new Error('图片生成返回结果为空');
   return { ...result,
     ...(batch.taskReceipt ? { taskReceipt: batch.taskReceipt } : {}),
-    ...((batch.expectedOutputCount ?? 1) > 1 ? {
+    ...((batch.expectedOutputCount ?? 1) > 1 || params.collectCandidates && batch.results.length > 1 ? {
       expectedOutputCount: batch.expectedOutputCount ?? minCount,
       ...(batch.results.length > 1 ? { additionalResults: batch.results.slice(1) } : {}),
     } : {}),
@@ -143,6 +144,7 @@ export async function generateImage(
 
 function singleResult(result: ImageGenerationResult): BatchImageResult {
   return { requestedCount: 1, results: [result], failedCount: 0,
+    ...(result.taskReceipt ? { taskReceipt: result.taskReceipt, allTasksSettled: true } : {}),
     ...(result.mediaDownloadAccess ? { mediaDownloadAccess: result.mediaDownloadAccess } : {}) };
 }
 
@@ -462,7 +464,7 @@ async function runImageBatch(
   }
   const usesGoogleLayers = !params.workflowId && providerDefinition?.id === 'google' && modelName === GOOGLE_NANO_BANANA_3_LAYER_MODE;
   const isLibapi = !params.workflowId && providerDefinition?.id === 'libapi';
-  const usesVolcengineTos = !params.workflowId && providerDefinition?.id === 'volcengine';
+  const isVolcengine = !params.workflowId && providerDefinition?.id === 'volcengine';
   const referencesUseRequestFiles = !params.workflowId
     && getProviderPolicy(providerDefinition?.id).referenceTransport === 'request-files';
   if (providerDefinition?.id === 'cccapi' && !providerConfig?.apiKey?.trim()) {
@@ -492,6 +494,10 @@ async function runImageBatch(
     ? resolveRelayonImageModelContract(modelName, generalModel?.executionProfile ?? selectedModel?.executionProfile,
       generalModel?.imageCapability ?? selectedModel?.imageCapability)
     : undefined;
+  const nextRouterContract = !params.workflowId && providerDefinition?.id === 'next-router'
+    ? resolveNextRouterImageContract(modelName, generalModel?.executionProfile ?? selectedModel?.executionProfile,
+      generalModel?.imageCapability ?? selectedModel?.imageCapability)
+    : undefined;
   const isCccImage = !params.workflowId && providerDefinition?.id === 'cccapi';
   const isKlingImage = !params.workflowId && providerDefinition?.id === 'kling';
   const cccExecutionProfile = isCccImage ? resolveCccGeminiImageExecutionProfile(
@@ -499,14 +505,14 @@ async function runImageBatch(
   ) : undefined;
   const effectiveProfile = relayModel?.executionProfile ?? (usesMetasoImage ? catalogModel?.executionProfile : undefined)
     ?? cccExecutionProfile ?? minimaxProfile ?? toapisContract?.executionProfile
-    ?? relayonContract?.executionProfile ?? characterRoute?.profile ?? generalModel?.executionProfile
+    ?? relayonContract?.executionProfile ?? nextRouterContract?.executionProfile ?? characterRoute?.profile ?? generalModel?.executionProfile
     ?? (isKlingImage ? selectedModel?.executionProfile ?? catalogModel?.executionProfile : undefined);
   if (isCccImage && /^(?:gemini-.*image|nano-banana)/i.test(modelName)
     && (!effectiveProfile || effectiveProfile.preset === 'openai-image' || effectiveProfile.preset === 'openai-gpt-image')) {
     throw new Error('此 CCC Gemini／香蕉图片型号尚未适配原生调用协议，请配置该模型的调用协议后再试');
   }
   // 直连节点仍绑定原连接；只为已配置协议构造本轮执行描述，不写入或迁移用户配置。
-  const declarativeModel: GeneralModelConfig | undefined = generalModel ?? (relayModel || isCccImage || isKlingImage && effectiveProfile
+  const declarativeModel: GeneralModelConfig | undefined = generalModel ?? (relayModel || nextRouterContract || isCccImage || isKlingImage && effectiveProfile
     || !params.workflowId && providerDefinition?.id === 'relayonapi' && effectiveProfile
     || (isMinimaxImage || usesMetasoImage) && effectiveProfile ? {
     id: modelName, modelId: modelName, name: selectedModel?.name ?? catalogModel?.name ?? modelName,
@@ -541,7 +547,7 @@ async function runImageBatch(
   const usesConfiguredCapabilities = !builtInContract || standardContract?.useConfiguredCapabilities === true;
   const declaredCapability = !params.workflowId && usesConfiguredCapabilities
     ? usesMetasoImage ? catalogModel?.imageCapability
-    : toapisContract?.imageCapability ?? relayonContract?.imageCapability ?? generalModel?.imageCapability
+    : toapisContract?.imageCapability ?? relayonContract?.imageCapability ?? nextRouterContract?.imageCapability ?? generalModel?.imageCapability
       ?? (isCccImage ? selectedModel?.imageCapability : undefined) : undefined;
   const configuredCapability = !params.workflowId && usesConfiguredCapabilities ? outputCapability ?? declaredCapability : undefined;
   if (usesConfiguredCapabilities && generalModel) {
@@ -550,9 +556,13 @@ async function runImageBatch(
       provider: connectionId, executionProfile: effectiveProfile,
       imageReferenceRequestMode: generalModel.imageReferenceRequestMode, imageCapability: declaredCapability });
   }
-  if (configuredCapability && (relay || generalModel || isMinimaxImage || isKlingImage || usesMetasoImage)) {
+  if (configuredCapability && (relay || generalModel || nextRouterContract || isMinimaxImage || isKlingImage || usesMetasoImage)) {
     ({ imageSize, aspectRatio } = resolveConfiguredImageParameters(configuredCapability,
       { imageSize: params.imageSize, aspectRatio: params.aspectRatio, imageQuality, imageBackground, count: inspectOnly ? configuredCapability.minBatchCount ?? 1 : requestedCount }));
+    if (aspectRatio === 'auto' && nextRouterContract?.autoRatioResolution
+      && imageSizeRequiresFixedRatio(nextRouterContract.autoRatioResolution, imageSize)) {
+      aspectRatio = '1:1';
+    }
   }
   const executionProfile = builtInContract ? undefined : effectiveProfile;
   const usesMinimaxImageProtocol = isMinimaxImage && usesMinimaxImageModelProtocol(modelName, executionProfile);
@@ -609,8 +619,8 @@ async function runImageBatch(
     : localMedia
     ? { prompt: localMedia.prompt, imageUrls: getMediaReferenceUrls(localMedia.references, 'image', 'local'), segments: undefined }
     : await resolvePromptWithImageRefs(rawPrompt, {
-      preferLocalImages: !!relay || usesImageMultipart || usesCustomImageFiles || usesImageDataUrls || usesMetasoImage
-        || usesVolcengineTos || referencesUseRequestFiles || providerDefinition?.id === 'toapis' || isLibapi || !!providerConfig?.imageHosting?.enabled,
+      preferLocalImages: !!relay || usesImageMultipart || usesCustomImageFiles || usesImageDataUrls || usesMetasoImage || nextRouterContract?.inlineLocalImages
+        || isVolcengine || referencesUseRequestFiles || providerDefinition?.id === 'toapis' || isLibapi || !!providerConfig?.imageHosting?.enabled,
       preserveBindings: usesKlingProtocol || usesMetasoImage, cameraSettings, signal, includeScriptImages: true,
     });
   if (signal?.aborted) throw new DOMException('请求已取消', 'AbortError');
@@ -688,30 +698,22 @@ async function runImageBatch(
   }
 
 
-  // ComfyUI 工作流执行路径：参考图由 ComfyUI 自己的 /upload 收，不必先过图床
+  // 工作流按各自协议处理参考图，保留母图与本地素材的原始顺序。
   if (params.workflowId) {
     if (requestedCount > 1) throw new Error('工作流暂不支持批量生成，请将数量设为 1');
     const workflow = useAppStore.getState().workflows.find((item) => item.id === params.workflowId);
-    if (provider === 'workflow-api' && workflow?.adapterType !== 'workflow-api') throw new Error('请先配置并选择工作流 API');
-    if (workflow?.adapterType === 'workflow-api') {
-      const refs = mergeMediaReferences(collectPromptNodeMediaUrls(rawPrompt).references, collectConnectedReferenceMedia(params.nodeId).references);
-      const workflowImages = mergeImageUrls(allImageUrls, getMediaReferenceUrls(refs, 'image', 'local'));
-      const result = await executeWorkflowApiMedia({ workflowId: workflow.id, nodeId: params.nodeId, taskContext: params.workflowApiTaskContext,
-        prompt: resolveDualFaceSheetPrompt(prompt, workflowImages.length > styleImageCount),
-        inputs: parseWorkflowApiFields(params.workflowInputs, workflow.workflowApi), references: {
-          image: workflowImages,
-          video: getMediaReferenceUrls(refs, 'video', 'local'), audio: getMediaReferenceUrls(refs, 'audio', 'local'),
-        }, beforeSubmit }, signal);
+    const route = resolveCloudMediaRoute('image', provider, workflow);
+    if (route) {
+      const api = route.adapter === 'workflow-api';
+      const refs = api
+        ? mergeMediaReferences(collectPromptNodeMediaUrls(rawPrompt).references, collectConnectedReferenceMedia(params.nodeId).references)
+        : referenceMedia ?? [];
+      const imageUrls = api ? mergeImageUrls(allImageUrls, getMediaReferenceUrls(refs, 'image', 'local')) : allImageUrls;
+      const result = await dispatchCloudMedia({
+        kind: 'image', route, params, rawWorkflowPrompt, references: refs, imageUrls, signal, beforeSubmit,
+        prompt: resolveDualFaceSheetPrompt(prompt, api ? imageUrls.length > styleImageCount : hasContentImages),
+      });
       return singleResult({ ...result, ...mapImageDimensions(imageSize, aspectRatio) });
-    }
-    if (isRunningHubWorkflow(workflow)) {
-      const refs = referenceMedia ?? [];
-      const outputs = await executeRunningHubWorkflow({ ...params, workflowId: params.workflowId, rawWorkflowPrompt,
-        prompt: resolveDualFaceSheetPrompt(prompt, hasContentImages), kind: 'image', references: {
-        image: allImageUrls,
-        video: getMediaReferenceUrls(refs, 'video', 'local'), audio: getMediaReferenceUrls(refs, 'audio', 'local'),
-      } }, signal, beforeSubmit);
-      return singleResult({ url: outputs[0].url, runninghubOutputs: outputs, ...mapImageDimensions(imageSize, aspectRatio) });
     }
     const connected = collectConnectedReferenceMedia(params.nodeId).references;
     const refs = mergeMediaReferences(comfyMedia?.references ?? [], connected);
@@ -737,6 +739,9 @@ async function runImageBatch(
   assertImageOutputInput(parameterCapability, imageOutput, { aspectRatio, imageCount: allImageUrls.length,
     hasMask: Boolean(params.characterPaintMask) });
   if (configuredCapability) assertConfiguredImageReferences(configuredCapability, allImageUrls.length);
+  const nextRouterProfile = nextRouterContract ? nextRouterImageProfile(modelName, allImageUrls) : undefined;
+  const imagineArt = providerDefinition?.id === 'imagineart';
+  if (imagineArt) assertImagineArtImageUrls(modelName, allImageUrls, 'source');
   const maxImageReferences = standardContract?.maxImageReferences;
   if (maxImageReferences !== undefined && allImageUrls.length > maxImageReferences) {
     throw new Error(`CCC GPT Image 2.6 最多支持 ${maxImageReferences} 张参考图`);
@@ -749,7 +754,6 @@ async function runImageBatch(
   const relayonExecutionProfile = usesRelayonProtocol
     ? resolveRelayonImageExecutionProfile(modelName, executionProfile, allImageUrls.length, imageBackground, imageOutput) : undefined;
   const aigcsiExecutionProfile = usesAigcsiProtocol ? aigcsiImageExecutionProfile(allImageUrls.length) : undefined;
-  // 方舟固定接收 URL；历史模型的 Base64/multipart 偏好不能绕过专用 TOS 上传。
   // multipart 直接读取原始参考图，避免本地图片先上传图床再下载回来的额外网络依赖。
   if (relay?.channel === 'beatapi') {
     const prepared = await prepareBeatApiReferences(allImageUrls.map((url) => ({
@@ -780,13 +784,26 @@ async function runImageBatch(
   } else if (usesKlingProtocol) {
     if (!prompt.trim()) throw new Error('提示词不能为空');
     allImageUrls = await resolveKlingInlineReferences(allImageUrls, signal);
-  } else allImageUrls = usesVolcengineTos ? await resolveImageUrlArray(allImageUrls, connectionId, signal)
+  } else if (nextRouterContract?.inlineLocalImages) {
+    const dataUrlBudget = createMediaDataUrlBudget('本次生图参考图', IMAGE_GENERATION_DATA_URL_BUDGET.maxTotalBytes);
+    allImageUrls = await mapReferenceImagesInOrder(allImageUrls, async (url) => {
+      if (!isLocalMediaUrl(url)) return url;
+      const image = await resolveMediaReferenceUrl(url, {
+        kind: 'image', provider: connectionId, mode: 'dataUrl', signal, dataUrlBudget,
+      });
+      assertNextRouterInlineImage(image);
+      return image;
+    }, signal);
+  } else if (isVolcengine && provider === 'volcengine') {
+    allImageUrls = await resolveVolcengineImageReferences(allImageUrls, providerConfig, signal);
+  } else allImageUrls = isVolcengine ? await resolveImageUrlArray(allImageUrls, connectionId, signal)
     : provider === 'runninghub' || usesImageMultipart || (customFileProtocol && !usesImageDataUrls) ? allImageUrls
     : usesImageDataUrls || usesCustomImageFiles
     ? await resolveImageDataUrlArray(allImageUrls, signal, usesRelayonImageFiles ? RELAYON_FILE_IMAGE_BUDGET
       : relay || customFileProtocol || usesGoogleImageParts || usesCustomInlineReferences || characterWorkbench || referencesUseRequestFiles && usesCustomImageFiles ? IMAGE_GENERATION_DATA_URL_BUDGET : undefined)
     : await resolveImageUrlArray(allImageUrls, connectionId, signal);
   if (signal?.aborted) throw new DOMException('请求已取消', 'AbortError');
+  if (imagineArt) assertImagineArtImageUrls(modelName, allImageUrls, 'request');
 
   if (!prompt.trim() && provider !== 'runninghub') throw new Error('提示词不能为空');
 
@@ -854,6 +871,19 @@ async function runImageBatch(
           return { urls: result.urls };
         } });
     }
+    if (params.nodeId && submissionProjectId && !characterWorkbench) {
+      const access = gifDownloadAccess ?? createMediaDownloadAccess(connectionId, baseUrl, builtInContract.protocol.auth);
+      return runLegacyImageJobs(submissionProjectId, params.nodeId, requestedCount, access, async (beforePost) => {
+        const result = await executeModelProtocol({
+          apiKey, baseUrl, protocol: builtInContract.protocol,
+          variables: { model: modelName, prompt, imageQuality, imageBackground, imageUrls: allImageUrls },
+          validateResponse: validateBuiltInImageResponse, signal, beforeSubmit: beforePost,
+        });
+        const url = result.urls?.[0];
+        if (!url) throw new Error('图片生成返回结果为空');
+        return { url, ...builtInContract.dimensions };
+      }, signal, beforeSubmit);
+    }
     const results: ImageGenerationResult[] = [];
     // 此合同一次只生成一张；顺序执行用户请求的数量，失败即停止，禁止重放提交。
     for (let index = 0; index < requestedCount; index += 1) {
@@ -864,7 +894,7 @@ async function runImageBatch(
           variables: { model: modelName, prompt, imageQuality, imageBackground, imageUrls: allImageUrls },
           validateResponse: validateBuiltInImageResponse,
           signal,
-          ...(characterWorkbench ? { beforeSubmit, sensitive: true } : {}),
+          beforeSubmit, ...(characterWorkbench ? { sensitive: true } : {}),
         });
         signal?.throwIfAborted();
         const url = result.urls?.[0];
@@ -881,18 +911,11 @@ async function runImageBatch(
       ...(mediaDownloadAccess ? { mediaDownloadAccess } : {}) };
   }
 
-  const registeredAdapter = relay ? undefined : mediaProviderRegistry.getImageAdapter(provider);
-  if (registeredAdapter) {
-    return registeredAdapter.generateImage({
-      params: { ...params, ...imageOutput, imageSize, aspectRatio, imageQuality, imageBackground },
-      prompt,
-      imageUrls: allImageUrls,
-      referenceMedia,
-      requestedCount,
-      signal,
-      beforeSubmit,
-    });
-  }
+  const registered = relay ? undefined : dispatchRegisteredMedia('image', provider, () => ({
+    params: { ...params, ...imageOutput, imageSize, aspectRatio, imageQuality, imageBackground },
+    prompt, imageUrls: allImageUrls, referenceMedia, requestedCount, signal, beforeSubmit,
+  }));
+  if (registered) return registered;
 
   // 通用模型与已适配直连节点共用声明式执行，不能因 provider 形态丢失协议或额外候选。
   if (declarativeModel && executionProfile) {
@@ -902,20 +925,21 @@ async function runImageBatch(
       && imageReferenceRequestMode !== undefined
       && usesStandardImageRequest;
     if (!hasExplicitStandardRequestMode) {
+      const pixels = `${dimensions.width}x${dimensions.height}`;
       const variables = {
         model: gm.modelId,
         prompt,
-        imageSize,
+        ...(nextRouterContract ? nextRouterImageSizeVariables(modelName, imageSize, aspectRatio, pixels) : { imageSize, size: pixels }),
         imageQuality,
         imageBackground,
         ...imageOutput,
         aspectRatio,
-        size: `${dimensions.width}x${dimensions.height}`,
         width: dimensions.width,
         height: dimensions.height,
         n: requestedCount,
         batchCount: requestedCount,
-        imageUrls: usesMinimaxImageProtocol || usesMetasoImage ? allImageUrls.map((image_url) => ({ image_url }))
+        imageUrls: nextRouterContract && !allImageUrls.length ? undefined
+          : usesMinimaxImageProtocol || usesMetasoImage ? allImageUrls.map((image_url) => ({ image_url }))
           : usesKlingProtocol ? allImageUrls.map(klingImageReferenceValue)
           : providerDefinition?.id === 'toapis' ? toapisImageReferences(modelName, allImageUrls) : allImageUrls,
         referenceUrls: allImageUrls.some((url) => isRemoteMediaUrl(url) && /^https:\/\//i.test(url))
@@ -927,7 +951,7 @@ async function runImageBatch(
       };
       const urls = await runConfiguredModelProtocol({
         model: { ...gm,
-          executionProfile: minimaxImageExecutionProfile ?? libapiExecutionProfile ?? relayonExecutionProfile ?? aigcsiExecutionProfile ?? executionProfile,
+          executionProfile: nextRouterProfile ?? minimaxImageExecutionProfile ?? libapiExecutionProfile ?? relayonExecutionProfile ?? aigcsiExecutionProfile ?? executionProfile,
           imageCapability: configuredCapability },
         category: 'image',
         nodeId: params.nodeId,

@@ -9,6 +9,7 @@ import type { BatchContext } from '../../src/services/ai/batchExecute';
 import { DRAMA_EXTRACT_MARKER } from '../../src/types/dramaAssets';
 
 const mocks = vi.hoisted(() => ({
+  providers: {} as AppState['config']['providers'],
   generateText: vi.fn(),
   generateImage: vi.fn(), generateImagesBatch: vi.fn(),
   generateVideo: vi.fn(),
@@ -49,6 +50,8 @@ vi.mock('../../src/services/fileService', () => ({
   persistMediaUrlToProjectData: mocks.persistMediaUrlToProjectData,
 }));
 vi.mock('../../src/services/pollManager', () => ({
+  updatePendingTask: (nodeId: string, _patch: unknown, taskId: string, attemptId: string, projectId: string) =>
+    ({ projectId, nodeId, taskId, attemptId }),
   prepareMediaNodeGeneration: vi.fn(), completeMediaNodeTask: mocks.completeMedia, pauseMediaTask: mocks.pauseMedia,
   registerMediaNodeOperation: () => mocks.endOperation,
   registerNodePolling: (_nodeId: string, parentSignal?: AbortSignal) => parentSignal ?? new AbortController().signal,
@@ -61,8 +64,8 @@ vi.mock('../../src/services/pollManager', () => ({
     constructor() { super('视频查询已暂停'); }
   },
 }));
-vi.mock('../../src/services/workflowExecutionService', async (original) => ({ ...await original<typeof import('../../src/services/workflowExecutionService')>(), getCloudWorkflowPersistedOutput: () => undefined }));
-vi.mock('../../src/services/ai/providers/runninghubWorkflow', () => ({ completeRunningHubNodeTask: vi.fn(), getRunningHubPersistedOutput: () => undefined }));
+vi.mock('../../src/services/workflowExecutionService', async (original) => ({ ...await original<typeof import('../../src/services/workflowExecutionService')>(), savedWorkflowMedia: () => undefined }));
+vi.mock('../../src/services/ai/providers/runninghubWorkflow', () => ({ completeRunningHubNodeTask: vi.fn() }));
 vi.mock('../../src/services/shotlistService', () => ({ generateShotlistRows: vi.fn() }));
 vi.mock('../../src/services/workflowApi/workflowApiAdapter', () => ({ completeWorkflowApiNodeTask: vi.fn() }));
 
@@ -73,7 +76,7 @@ vi.mock('../../src/store/useAppStore', () => ({
       projects: mocks.projects, workflows: mocks.workflows, customStyles: [], edges: mocks.edges,
       showToast: mocks.showToast, updateNodeData: vi.fn(() => { throw new Error('批量不应逐节点提交历史'); }),
       addNodesTransient: (nodes: Node<BaseNodeData>[]) => { mocks.liveState.nodes = [...mocks.liveState.nodes, ...nodes]; },
-      config: { providers: {}, generalModels: [] },
+      config: { providers: mocks.providers, generalModels: [] },
       getCurrentRevision: () => mocks.liveState.revision,
       syncDramaAssetImageFromNode: mocks.syncDramaAssetImageFromNode,
       mergeDramaExtract: mocks.mergeDramaExtract,
@@ -148,6 +151,7 @@ function createTextContext(node: Node<BaseNodeData>): TestContext {
 }
 
 beforeEach(() => {
+  mocks.providers = {};
   mocks.completeMedia.mockClear(); mocks.pauseMedia.mockClear(); mocks.endOperation.mockClear();
   mocks.liveState = { currentProjectId: null, nodes: [], revision: 0 };
   mocks.projects = []; mocks.workflows = []; mocks.edges = []; mocks.showToast.mockClear();
@@ -170,6 +174,25 @@ beforeEach(() => {
 });
 
 describe('batchExecuteNodes', () => {
+  it('部分交付修订获承认，暂停依赖节点并继续独立工作流', async () => {
+    const nodes = [createNode('first', 'ai-image', { batchCount: 4, provider: 'apimart' }), createNode('next'), createNode('free')];
+    const ctx = createContext();
+    const canvas = { kind: 'canvas', schemaVersion: 2, modelGeneration: 1, runtimeEpoch: 'first-open',
+      projectId: 'owner', projectEpoch: 1, canvasId: 'default', episodeId: null, canvasEpoch: 1, canvasRevision: 0 } as const;
+    mocks.nativeContext = canvas;
+    mocks.generateImagesBatch.mockImplementation(async ({ nodeId }: { nodeId: string }, _count: number, _signal: unknown, guard: () => Promise<void>) => {
+      await guard();
+      const operationId = 'op-' + nodeId;
+      ctx.updateNodeDataTransient(nodeId, { status: 'success', artifactId: 'native-media-' + operationId });
+      mocks.nativeContext = { ...canvas, canvasRevision: ++mocks.liveState.revision };
+      throw Object.assign(new Error('已交付'), { name: 'NativeMediaTaskDelivered', nativeOperationId: operationId,
+        ...(nodeId === 'first' ? { partial: true, resultCount: 1, expectedCount: 4 } : {}) });
+    });
+    const summary = await batchExecuteNodes(['first', 'next', 'free'], nodes, [{ id: 'link', source: 'first', target: 'next' }], ctx);
+    expect(summary).toEqual({ ok: 1, fail: 0, partial: 1, skipped: 1 });
+    expect(mocks.generateImagesBatch.mock.calls.map(([params]) => params.nodeId).sort()).toEqual(['first', 'free']);
+  });
+
   it.each(['回填', '额外修订', '重开画布'])('新结构批量按原任务回执处理%s后的后继节点', async (change) => {
     const nodes = [createNode('first'), createNode('next')];
     const edges = [{ id: 'link', source: 'first', target: 'next' }];
@@ -190,6 +213,34 @@ describe('batchExecuteNodes', () => {
     const runsBoth = change === '回填';
     expect(await batchExecuteNodes(['first', 'next'], nodes, edges, ctx)).toEqual({ ok: runsBoth ? 2 : 1, fail: 0, skipped: runsBoth ? 0 : 1 });
     expect(mocks.generateImagesBatch.mock.calls.map(([params]) => params.nodeId)).toEqual(runsBoth ? ['first', 'next'] : ['first']);
+  });
+
+  it('原生图片分轮启动，前一轮的迟到交付不能中断下一轮预检', async () => {
+    const nodes = ['a', 'b', 'c', 'd'].map(id => createNode(id));
+    const ctx = createContext();
+    const canvas = { kind: 'canvas', schemaVersion: 2, modelGeneration: 1, runtimeEpoch: 'native-round',
+      projectId: 'owner', projectEpoch: 1, canvasId: 'default', episodeId: null, canvasEpoch: 1, canvasRevision: 0 } as const;
+    mocks.nativeContext = canvas;
+    const pending = new Map(nodes.slice(0, 3).map(node => [node.id, deferred<void>()]));
+    const startRevisions: number[] = [];
+    mocks.generateImagesBatch.mockImplementation(async ({ nodeId }: { nodeId: string }, _count: number, _signal: unknown, guard: () => Promise<void>) => {
+      await guard();
+      startRevisions.push(mocks.liveState.revision);
+      await pending.get(nodeId)?.promise;
+      const operationId = `operation-${nodeId}`;
+      ctx.updateNodeDataTransient(nodeId, { status: 'success', artifactId: `native-media-${operationId}` });
+      mocks.nativeContext = { ...canvas, canvasRevision: ++mocks.liveState.revision };
+      throw Object.assign(new Error('已交付'), { name: 'NativeMediaTaskDelivered', nativeOperationId: operationId });
+    });
+    const batch = batchExecuteNodes(nodes.map(n => n.id), nodes, [], ctx);
+    await vi.waitFor(() => expect(startRevisions).toHaveLength(3));
+    pending.get('b')!.resolve();
+    await vi.waitFor(() => expect(mocks.liveState.revision).toBeGreaterThan(0));
+    pending.get('a')!.resolve();
+    pending.get('c')!.resolve();
+    await expect(batch).resolves.toEqual({ ok: 4, fail: 0, skipped: 0 });
+    expect(startRevisions).toEqual([0, 0, 0, 3]);
+    expect(ctx.commitToHistory).toHaveBeenCalledOnce();
   });
 
   it('并发结果先后落盘后，等待两个回执再启动后继节点', async () => {
@@ -581,7 +632,7 @@ describe('batchExecuteNodes', () => {
       aspectRatio: '16:9',
       workflowId: 'workflow-image',
       workflowInputs: { steps: '30' },
-    }));
+    }), undefined, expect.any(Function));
     expect(mocks.generateVideo).toHaveBeenCalledWith(expect.objectContaining({
       nodeId: 'video',
       videoResolution: 1280,
@@ -593,7 +644,7 @@ describe('batchExecuteNodes', () => {
       generateAudio: true,
       workflowId: 'workflow-video',
       workflowInputs: { motion: '8' },
-    }));
+    }), undefined, expect.any(Function));
   });
 
   it('does not inject legacy video defaults into direct general batch requests', async () => {
@@ -617,7 +668,7 @@ describe('batchExecuteNodes', () => {
       seedanceResolution: undefined,
       seedanceRatio: undefined,
       seedanceDuration: undefined,
-    }));
+    }), undefined, expect.any(Function));
   });
 
   it('forwards audio parameters and persists the generated result', async () => {
@@ -663,11 +714,12 @@ describe('batchExecuteNodes', () => {
       autoGenerateLyrics: true,
       workflowId: 'workflow-audio',
       workflowInputs: { quality: 'high' },
-    }));
+    }), undefined, expect.any(Function));
     expect(mocks.persistAudioGenerationResult).toHaveBeenCalledWith(
       expect.objectContaining({ clipId: 'clip-1' }),
       'project-a',
       'audio',
+      expect.any(AbortSignal),
     );
     expect(ctx.recordOutputHistory).toHaveBeenCalledWith('audio', expect.objectContaining({
       params: expect.objectContaining({
@@ -739,13 +791,13 @@ describe('batchExecuteNodes', () => {
       prompt: 'animation:prompt-animation',
       imageSize: '4K',
       aspectRatio: '2:1',
-    }));
+    }), undefined, expect.any(Function));
     expect(mocks.generateImage).toHaveBeenCalledWith(expect.objectContaining({
       nodeId: 'panorama',
       prompt: 'panorama:prompt-panorama',
       imageSize: '2K',
       aspectRatio: '21:9',
-    }));
+    }), undefined, expect.any(Function));
     expect(ctx.recordOutputHistory).toHaveBeenCalledWith('animation', expect.objectContaining({
       nodeType: 'ai-animation',
       params: expect.objectContaining({
@@ -786,12 +838,22 @@ describe('batchExecuteNodes', () => {
     expect(mocks.generateImagesBatch).toHaveBeenCalledWith(expect.objectContaining({
       provider: 'general', model: 'general/default-image', runninghubModelParameters: { quality: 'high' },
       prompt: expect.stringContaining('统一后缀'),
-    }), 3);
+    }), 3, undefined, expect.any(Function));
     expect(mocks.generateImagesBatch.mock.calls[0][0].prompt).toContain('统一电影风格');
     expect(mocks.liveState.nodes.filter((item) => item.data.status === 'success')).toHaveLength(3);
     expect(ctx.commitToHistory).toHaveBeenCalledOnce();
     expect(ctx.recordOutputHistory).toHaveBeenCalledWith(node.id, expect.objectContaining({ model: 'general/default-image', provider: 'general' }));
     expect(mocks.showToast).not.toHaveBeenCalled();
+  });
+
+  it('批量执行跳过已取消勾选的旧节点，保留只隐藏分类的同连接节点', async () => {
+    mocks.providers = { apimart: { name: '连接', apiKey: 'fixture', visibleModelCategories: [],
+      selectedModels: [{ id: 'kept', provider: 'apimart', category: 'image', name: '同名' }] } };
+    mocks.generateImage.mockResolvedValue({ url: 'https://example.com/image.png' });
+    const nodes = ['removed', 'kept'].map((id) => createNode(id, 'ai-image', { provider: 'apimart', model: `apimart/${id}` }));
+    await batchExecuteNodes(nodes.map((node) => node.id), nodes, [], createContext());
+    expect(mocks.generateImage.mock.calls.map(([request]) => request.nodeId)).toEqual(['kept']);
+    expect(nodes[0].data.model).toBe('apimart/removed');
   });
 
   it('空提示词云工作流和 RunningHub 可执行，显式清空的模型不会回退', async () => {
@@ -823,6 +885,18 @@ describe('batchExecuteNodes', () => {
     expect(result.skipped).toBe(1);
     expect(mocks.generateImage).toHaveBeenCalledOnce();
     expect(mocks.liveState.nodes.find((node) => node.id === 'next')?.data.error).toBeUndefined();
+  });
+
+  it('上游失败跳过真实依赖链，保留独立作业并按唯一节点计数', async () => {
+    const nodes = ['a', 'b', 'c', 'independent'].map((id) => createNode(id));
+    mocks.generateImage.mockImplementation(async ({ nodeId }: { nodeId: string }) => {
+      if (nodeId === 'a') throw new Error('未保存原结果');
+      return { url: 'https://example.com/' + nodeId + '.png' };
+    });
+    const edges = [{ id: 'ab', source: 'a', target: 'b' }, { id: 'bc', source: 'b', target: 'c' }];
+    await expect(batchExecuteNodes(['a', 'a', 'b', 'c', 'independent'], nodes, edges, createContext()))
+      .resolves.toEqual({ ok: 1, fail: 1, skipped: 2 });
+    expect(mocks.generateImage.mock.calls.map(([input]) => input.nodeId).sort()).toEqual(['a', 'independent']);
   });
 
   it('有依赖的链与独立节点共用三个执行名额，失败后保留成功结果且不重试', async () => {

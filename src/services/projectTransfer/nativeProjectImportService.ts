@@ -4,6 +4,7 @@ import { materializeNativeArchiveAssetMetadata } from './nativeArchiveAssetMetad
 import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import { exists, mkdir, readDir } from '@tauri-apps/plugin-fs';
+import { t } from '../../i18n';
 import * as files from '../fileService';
 import { sha256BytesHex } from '../mediaDataUrl';
 import { projectModelSourceToken } from '../projectModelComparisonMaterial';
@@ -12,17 +13,21 @@ import { createBoundProjectModelArchiveImportPort } from './projectModelArchiveN
 import { serializeProjectArchiveV4 } from './projectArchiveV4';
 import { buildProjectExchangeBundleV2, createProjectExchangeRevisionV2 } from './projectExchangeV2Format';
 import { assertNativeArchiveHistoryCommitted, commitNativeArchiveHistory } from '../indexedDb/nativeArchiveHistoryCommit';
-import { advanceNativeProjectImport, commitNativeProjectImport, isNativeProjectId, NATIVE_PENDING_IMPORT_PHASES, openNativeProjectDatabase,
+import { advanceNativeProjectImport, commitNativeProjectImport, isNativeCanvasId, isNativeProjectId, NATIVE_PENDING_IMPORT_PHASES, openNativeProjectDatabase,
   prepareNativeProjectImport, readNativeProjectContent, readNativeProjectImport, summarizeNativePendingNewImports, transact, TRANSFER,
   type NativeProjectImportJournal } from '../indexedDb/nativeProjectRepository';
 import type { ProjectModelTransferExchange, ProjectModelTransferHistoryRow } from '../../types/projectModelTransfer';
 import { safeExchangePath, type ArchiveAssetDigest } from './projectExchangeDomain';
-import type { ProjectImportResult } from './projectTransferService';
+import type { ProjectImportResult } from './projectTransferTypes';
 import { withPreparedProjectImportRead, type PreparedProjectImport, type ProjectImportOptions } from './projectImportService';
 import type { ValidatedProjectArchiveV4 } from '../../types/projectArchiveV4';
 import { isPathInsideDir, trashPathKey } from '../fs/undoTrashJournal';
 import { assertPlainArchiveSource, cleanupVerifiedArchiveSource, frozenArchiveSourceAssets, nativeImportSourceName } from './nativeArchiveSourceCleanup';
 import { NativeProjectImportPausedError, type NativeProjectImportTransfer } from './nativeProjectImportTransfer';
+import { projectStoreCreate, projectStoreList, projectStorePickDirectory } from '../projectStore/client';
+import { isFolderStoreEnabled } from '../projectStore/registryCache';
+import { upgradeImportedProjectToFolder } from '../projectStore/legacyNativeUpgrade';
+import type { CandidateInput, RegistryEntry } from '../projectStore/types';
 
 const digest = (value: unknown) => sha256BytesHex(new TextEncoder().encode(projectModelSourceToken(value)));
 const importSourceCleanups = new Map<string, Promise<void>>();
@@ -43,11 +48,12 @@ function sameImportIdentity(row: NativeProjectImportJournal | null | undefined, 
     && row.id === operationId && row.operationId === operationId
     && row.schemaVersion === 1 && row.generation === 1 && row.sessionId === 'native-project' && row.kind === 'project-model-import'
     && row.mode === 'import-new' && row.expected === null && isNativeProjectId(row.projectId)
+    && (row.targetParentSelected === undefined || row.targetParentSelected === true)
     && row.targetProjectId === row.projectId && row.next?.project?.id === row.projectId
     && Number.isSafeInteger(row.sequence) && row.sequence >= 0;
 }
 
-/** 新作品提交前没有目录条目，从持久操作日志发现，读取结果不包含正文、文件或执行权限。 */
+/** 新建导入以操作日志为准，预建目录不能证明导入已完成。 */
 export async function listPendingNativeProjectImports(signal?: AbortSignal): Promise<PendingNativeProjectImport[]> {
   const database = await openNativeProjectDatabase(false, { signal });
   if (!database) return [];
@@ -110,7 +116,8 @@ export async function cleanupFinalizedNativeProjectImportSources(): Promise<void
 async function finalizeNativeImport(operation: NativeProjectImportJournal): Promise<NativeProjectImportJournal> {
   if (operation.phase === 'db_committed') {
     if (operation.committedToken !== operation.operationId) throw new Error('原导入提交回执无效');
-    // 作品与提交回执已原子写入；收尾无需再访问隔离来源或重投历史。
+    // 目录落盘失败时保留 db_committed，续接无需重新发布素材或重投历史。
+    if (isFolderStoreEnabled() || operation.targetParentSelected) await upgradeImportedProjectToFolder(operation);
     operation = await advanceNativeProjectImport(operation.operationId, operation.sequence, 'finalized');
   }
   if (operation.phase !== 'finalized') throw new Error('原导入状态无效，请保留操作材料');
@@ -118,7 +125,44 @@ async function finalizeNativeImport(operation: NativeProjectImportJournal): Prom
   return operation;
 }
 
-async function finishImport(operation: NativeProjectImportJournal, transfer?: NativeProjectImportTransfer): Promise<NativeProjectImportJournal> {
+/** 预建根只登记到原生仓储。前端路由由收尾时的目录完整性校验接管。 */
+async function ensureSelectedImportFolder(operation: NativeProjectImportJournal, candidate?: CandidateInput, signal?: AbortSignal) {
+  if (!isFolderStoreEnabled()) throw new Error('自选目录导入需要桌面客户端，请保留原操作');
+  const { projectId, next: { project, canvases } } = operation;
+  const canvas = project.kind === 'standalone' ? canvases[0] : undefined;
+  if (project.kind === 'standalone' && (!canvas || canvases.length !== 1 || !isNativeCanvasId(canvas.id)
+    || canvas.projectId !== projectId || canvas.episodeId !== null)) {
+    throw new Error('导入的独立画布身份不符，请保留原操作');
+  }
+  const checkRegistration = (entry: RegistryEntry) => {
+    if (entry.projectId !== projectId || entry.kind !== project.kind || entry.origin !== 'external' || entry.storageFormat !== 'folder-v1') {
+      throw new Error('自选导入目录登记与原操作不符，请保留原操作');
+    }
+  };
+  const existing = (await projectStoreList()).find(entry => entry.projectId === projectId);
+  signal?.throwIfAborted();
+  if (existing) return checkRegistration(existing);
+  if (operation.phase !== 'prepared') throw new Error('原自选导入目录登记缺失，请核对后续接');
+
+  // 同一预览直接沿用冻结的选择。只有从「继续原导入」恢复且尚未建根时才重新选择。
+  if (!candidate) {
+    const picked = await projectStorePickDirectory(t('选择导入存放目录'));
+    signal?.throwIfAborted();
+    if (!picked) throw new Error('已取消选择导入存放目录，原操作已保留');
+    candidate = { candidateId: picked.candidateId };
+  }
+  const opened = await projectStoreCreate({ name: project.name, kind: project.kind, projectId, materializing: true,
+    parentCandidate: candidate, ...(canvas ? { canvasId: canvas.id } : {}) });
+  checkRegistration(opened.entry);
+  if ((opened.initialCanvasId ?? undefined) !== canvas?.id) throw new Error('自选导入目录的初始画布身份不符，请保留原操作');
+  signal?.throwIfAborted();
+}
+
+async function finishImport(
+  operation: NativeProjectImportJournal,
+  transfer?: NativeProjectImportTransfer,
+  targetParentCandidate?: CandidateInput,
+): Promise<NativeProjectImportJournal> {
   const signal = transfer?.signal;
   signal?.throwIfAborted();
   if (operation.phase === 'db_committed' || operation.phase === 'finalized') return finalizeNativeImport(operation);
@@ -128,6 +172,7 @@ async function finishImport(operation: NativeProjectImportJournal, transfer?: Na
   if (!operation.sourceRef || nativeImportSourceName.exec(operation.sourceRef)?.[1] !== operation.operationId) {
     throw new Error('原导入的隔离来源缺失或身份不符，请保留操作材料');
   }
+  if (operation.targetParentSelected) await ensureSelectedImportFolder(operation, targetParentCandidate, signal);
   const port = createBoundProjectModelArchiveImportPort(operation.projectId, operation.sourceRef, transfer);
   if (operation.phase === 'prepared') {
     // claim 在原生登记已存在时校验并复用；未知目录不会被接管。
@@ -165,12 +210,17 @@ function result(operation: NativeProjectImportJournal): ProjectImportResult {
     memoryCount: operation.history.filter((item) => item.kind === 'memory').length };
 }
 
-function runImport(operationId: string, load: () => Promise<NativeProjectImportJournal>, transfer?: NativeProjectImportTransfer): Promise<ProjectImportResult> {
+function runImport(
+  operationId: string,
+  load: () => Promise<NativeProjectImportJournal>,
+  transfer?: NativeProjectImportTransfer,
+  targetParentCandidate?: CandidateInput,
+): Promise<ProjectImportResult> {
   const existing = importRuns.get(operationId);
   if (existing) return existing;
   const pending = Promise.resolve().then(async () => {
     transfer?.signal?.throwIfAborted();
-    return result(await finishImport(await load(), transfer));
+    return result(await finishImport(await load(), transfer, targetParentCandidate));
   }).finally(() => importRuns.delete(operationId));
   importRuns.set(operationId, pending);
   return pending;
@@ -178,7 +228,7 @@ function runImport(operationId: string, load: () => Promise<NativeProjectImportJ
 
 /** v1–v4 项目包均转换为全新 p2/e2/c2 身份，不写入旧项目表。 */
 async function importSource(sourceValue: ValidatedProjectArchiveV4, originalDirectory: string,
-  options: Pick<ProjectImportOptions, 'appendChat' | 'appendMemories' | 'independent'> & NativeProjectImportTransfer,
+  options: Pick<ProjectImportOptions, 'appendChat' | 'appendMemories' | 'independent' | 'targetParentCandidate'> & NativeProjectImportTransfer,
   onOperation?: (id: string) => void): Promise<ProjectImportResult> {
   options.signal?.throwIfAborted();
   const entries = await serializeProjectArchiveV4(sourceValue.payload, sourceValue.manifest, sourceValue.assets);
@@ -262,6 +312,7 @@ async function importSource(sourceValue: ValidatedProjectArchiveV4, originalDire
     options.signal?.throwIfAborted();
     registering = true;
     return prepareNativeProjectImport({ operationId, mode: 'import-new', packageDigest, intentDigest,
+      ...(options.targetParentCandidate ? { targetParentSelected: true } : {}),
       sourceLineageId: source.snapshot.lineageId, targetProjectId: projectId, expected: null, next: material.aggregate, exchange,
       idMap: material.identities, history, media: material.media, editorRecords, retiredEditorRecords, assetRecords, sourceRef, sourceFiles: staged.sourceFiles ?? [] });
   })().catch(async (error) => {
@@ -276,7 +327,7 @@ async function importSource(sourceValue: ValidatedProjectArchiveV4, originalDire
     throw error;
   });
   onOperation?.(operationId);
-  try { return await runImport(operationId, () => Promise.resolve(operation), options); }
+  try { return await runImport(operationId, () => Promise.resolve(operation), options, options.targetParentCandidate); }
   catch (error) {
     if (options.signal?.aborted && error === options.signal.reason) throw new NativeProjectImportPausedError(operationId, error);
     throw new Error(`导入未完成，原操作 ${operationId} 已保留；${error instanceof Error ? error.message : '请核对后续接'}`, { cause: error });
@@ -292,15 +343,20 @@ export async function importNativeProjectArchiveCopy(source: ValidatedProjectArc
 const attempts = new WeakMap<PreparedProjectImport, { intent: string; operationId?: string; pending?: Promise<ProjectImportResult> }>();
 export async function importNativeProjectArchiveFromSession(session: PreparedProjectImport, options: ProjectImportOptions): Promise<ProjectImportResult> {
   if (!files.isTauriEnv() || session.disposed) throw new Error('项目包预览已关闭');
-  if (!session.nativeSource) throw new Error(session.nativeSourceError ?? '项目包缺少可转换为新结构的完整材料');
-  const intent = JSON.stringify([options.appendChat, options.appendMemories, !!options.independent]);
+  if (!session.nativeSource) throw new Error('项目包缺少有效的 v4 结构材料');
+  const intent = JSON.stringify([
+    options.appendChat,
+    options.appendMemories,
+    !!options.independent,
+    options.targetParentCandidate?.candidateId ?? options.targetParentCandidate?.droppedPath ?? '',
+  ]);
   let attempt = attempts.get(session);
   if (attempt && attempt.intent !== intent) throw new Error('原导入操作已冻结选项，请先恢复原操作');
   if (attempt?.pending) return attempt.pending;
   if (!attempt) { attempt = { intent }; attempts.set(session, attempt); }
   const current = attempt;
   const operationId = current.operationId;
-  const pending = operationId ? resumeNativeProjectImport(operationId, options.signal, options.onNativeProgress).catch((error) => {
+  const pending = operationId ? resumeNativeProjectImport(operationId, options.signal, options.onNativeProgress, options.targetParentCandidate).catch((error) => {
     if (options.signal?.aborted && error === options.signal.reason) {
       throw new NativeProjectImportPausedError(operationId, error);
     }
@@ -330,10 +386,11 @@ export async function importNativeProjectArchive(): Promise<ProjectImportResult 
 }
 
 /** 按原 journal 和原隔离来源继续，不重新分配身份或覆盖已有作品。 */
-export function resumeNativeProjectImport(operationId: string, signal?: AbortSignal, onNativeProgress?: NativeProjectImportTransfer['onNativeProgress']): Promise<ProjectImportResult> {
+export function resumeNativeProjectImport(operationId: string, signal?: AbortSignal,
+  onNativeProgress?: NativeProjectImportTransfer['onNativeProgress'], targetParentCandidate?: CandidateInput): Promise<ProjectImportResult> {
   return runImport(operationId, async () => {
     const operation = await readNativeProjectImport(operationId);
     if (!sameImportIdentity(operation, operationId)) throw new Error('原导入操作不存在或身份不符');
     return operation;
-  }, { signal, onNativeProgress });
+  }, { signal, onNativeProgress }, targetParentCandidate);
 }

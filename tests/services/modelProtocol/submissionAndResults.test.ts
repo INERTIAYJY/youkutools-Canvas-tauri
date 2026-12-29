@@ -765,6 +765,53 @@ describe('厂商提交幂等身份与明确结果路径', () => {
 });
 
 describe('binary model result boundaries', () => {
+  it.each(['sync', 'async'] as const)('%s 按连接来源解析站内路径，下载时限定原站并拒绝跳转', async (mode) => {
+    const baseUrl = 'https://gateway.example:9443/v1/api';
+    const expected = 'https://gateway.example:9443/media/%E5%9B%BE.png?part=1';
+    for (const fetchUrl of [false, true]) {
+      const result = { urlPath: 'urls', fetchUrl, mimeType: 'image/png' };
+      const submit = { method: 'POST' as const, path: '/render' };
+      const protocol: ModelExecutionProtocol = mode === 'sync'
+        ? { version: 2, mode, submit, response: { type: 'json', result } }
+        : { version: 2, mode, submit, response: { type: 'json', taskIdPath: 'id' },
+          poll: { method: 'GET', path: '/tasks/{{submit.id}}', response: {
+            statusPath: 'status', successValues: ['completed'], failureValues: ['failed'], result,
+          } } };
+      const fetchMock = vi.fn();
+      if (mode === 'async') fetchMock.mockResolvedValueOnce(jsonResponse({ id: 'task' }));
+      fetchMock.mockResolvedValueOnce(jsonResponse({ status: 'completed', urls: ['/media/图.png?part=1'] }))
+        .mockResolvedValueOnce(new Response(pngResult, { headers: { 'Content-Type': 'image/png' } }));
+      vi.stubGlobal('fetch', fetchMock);
+      const reply = await executeModelProtocol({ protocol, baseUrl, apiKey: 'secret', variables: {} });
+      expect(reply.urls).toEqual([fetchUrl ? encodedResult(pngResult, 'image/png') : expected]);
+      expect(fetchMock).toHaveBeenCalledTimes((mode === 'async' ? 2 : 1) + Number(fetchUrl));
+      const [first, ...remaining] = fetchMock.mock.calls;
+      expect(first[1].redirect).toBeUndefined();
+      if (mode === 'async') expect(remaining[0][1].redirect).toBeUndefined();
+      if (fetchUrl) {
+        const [url, init] = remaining.at(-1)!;
+        expect(url).toBe(expected);
+        expect(init).toMatchObject({ method: 'GET', redirect: 'error', credentials: 'omit' });
+        expect(new Headers(init.headers).get('Authorization')).toBe('Bearer secret');
+      }
+    }
+  });
+
+  it.each(['//gateway.example/other', '/\\other.example/file', '/\t/other.example/file', 'https://user:pass@gateway.example/file',
+    'https://gateway.example:444/file', 'http://gateway.example/file', 'https://other.example/file'])(
+    '同步协议在下载整批结果前拒绝不可信的地址 %s',
+    async (url) => {
+      const fetchMock = vi.fn().mockResolvedValueOnce(jsonResponse({ urls: ['/media/first.png', url] }));
+      vi.stubGlobal('fetch', fetchMock);
+      const protocol: ModelExecutionProtocol = { version: 2, mode: 'sync', submit: { method: 'POST', path: '/render' },
+        response: { type: 'json', result: { urlPath: 'urls', fetchUrl: true, mimeType: 'image/png' } } };
+      await expect(executeModelProtocol({
+        protocol, baseUrl: 'https://gateway.example/v1', apiKey: 'secret', variables: {},
+      })).rejects.toThrow(/站内路径|不同源/);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it.each(['sync', 'download', 'fetchUrl'] as const)('recognizes actual media with generic or missing MIME through %s', async (mode) => {
     const video = await mp4Result();
     for (const [bytes, mime] of [[pngResult, 'image/png'], [wavResult, 'audio/wav'], [video, 'video/mp4']] as const) {
@@ -966,8 +1013,10 @@ describe('declarative model execution protocol', () => {
       model: { id: 'runtime-model', name: 'Runtime model', modelId: 'video-model', category: 'video', providerConfigId: 'output',
         executionProfile: { preset: 'custom', protocol } }, variables: { model: 'video-model', prompt: 'video' } });
     if (mode === 'sync') {
-      await expect(pending).rejects.toThrow(failure === 'json' ? 'MIME' : '64 MiB');
-      expect(getPendingTasksForProject(projectId)).toEqual([]);
+      await expect(pending).rejects.toMatchObject({ name: 'MediaTaskPausedError', reason: 'submit_unknown',
+        cause: { message: expect.stringContaining(failure === 'json' ? 'MIME' : '64 MiB') } });
+      expect(getPendingTasksForProject(projectId)).toMatchObject([{ taskId: '', submitted: false,
+        attemptId: expect.any(String), mediaRecoveryState: 'submit_unknown' }]);
     } else {
       await expect(pending).rejects.toMatchObject({ name: 'MediaTaskPausedError', taskReceipt: {
         taskId: 'original-binary-task', attemptId: expect.any(String),
@@ -1061,6 +1110,36 @@ describe('declarative model execution protocol', () => {
     expect(redactModelProtocolError(safeOriginal, apiKey)).toBe(safeOriginal);
     expect(redactModelProtocolError(message, apiKey)).toBe('Rejected [REDACTED]');
     expect(redactModelProtocolError('request denied', apiKey)).toBe('request denied');
+  });
+
+  it.each([0, false, 701, true, 'specific', null, ''])('reports the configured error scalar %j on a definitive rejection', async (value) => {
+    const protocol: ModelExecutionProtocol = {
+      version: 2, mode: 'sync', submit: { method: 'POST', path: '/generate' },
+      response: { type: 'json', errorPath: 'faults[0].code', result: { textPath: 'answer' } },
+    };
+    const fetchMock = vi.fn().mockResolvedValueOnce(jsonResponse({
+      status: 'failed', faults: [{ code: value }], error: { message: 'fallback' },
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(executeModelProtocol({ protocol, apiKey: 'fixture', baseUrl: 'https://gateway.example/v1', variables: {} }))
+      .rejects.toMatchObject({
+        name: 'ModelProtocolHttpError', status: 200, definitiveFailure: true,
+        message: value === null || value === '' ? 'fallback' : String(value),
+      });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([0, false, 701, true, 'specific', null, ''])('reports the configured error scalar %j on a failed task', async (value) => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(jsonResponse({ status: 'failed', faults: [{ code: value }] }));
+    vi.stubGlobal('fetch', fetchMock);
+    const detail = value === null || value === '' ? 'failed' : String(value);
+    await expect(pollResolvedModelProtocol({
+      url: 'https://gateway.example/v1/tasks/original', method: 'GET', intervalMs: 1,
+      statusPath: 'status', successValues: ['completed'], failureValues: ['failed'],
+      errorPath: 'faults.0.code', resultTextPath: 'answer',
+    }, 'fixture', undefined, 'https://gateway.example/v1'))
+      .rejects.toMatchObject({ name: 'PollTaskFailedError', message: `模型任务失败：${detail}` });
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith('https://gateway.example/v1/tasks/original', expect.objectContaining({ method: 'GET' }));
   });
 
   it.each(['json', 'text', 'binary'] as const)('redacts echoed credentials from synchronous %s failures', async (type) => {

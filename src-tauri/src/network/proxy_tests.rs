@@ -5,7 +5,7 @@ use std::net::{TcpListener, TcpStream};
 fn test_request(url: String, method: &str) -> ProxyFetchRequest {
     ProxyFetchRequest {
         request_id: None, upload_diagnostic_id: None, url, method: method.into(), headers: Vec::new(),
-        body: None, text_body: None, magi_gateway: false,
+        body: None, text_body: None, magi_gateway: false, no_redirect: false,
     }
 }
 
@@ -185,7 +185,7 @@ async fn ccc_metaso_video_task_client_never_follows_307_308_or_resends_after_rep
             rx.recv_timeout(Duration::from_secs(5)).unwrap();
             assert!(matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
         });
-        let reply = state.video_task_client.post(format!("http://{address}/initial"))
+        let reply = state.no_redirect_client.post(format!("http://{address}/initial"))
             .body("synthetic JSON").send().await;
         match status {
             Some(value) => assert_eq!(reply.unwrap().status().as_u16().to_string(), &value[..3]),
@@ -362,6 +362,40 @@ async fn public_downloads_follow_cross_origin_redirects_without_automatic_refere
         assert!(requests[0].starts_with(&format!("{method} /final ")));
         assert!(!requests[0].to_ascii_lowercase().contains("\r\nreferer:"));
     }
+}
+
+#[tokio::test]
+async fn protocol_result_download_rejects_redirects_with_or_without_headers() {
+    let state = ProxyHttpState::new().unwrap();
+    for status in ["302 Found", "307 Temporary Redirect", "308 Permanent Redirect"] {
+        for authenticated in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/result", listener.local_addr().unwrap());
+            let mut request = test_request(url, "GET");
+            if authenticated {
+                request.headers.push(("Authorization".into(), "test-credential".into()));
+            }
+            let mut wire = serde_json::to_value(&request).unwrap();
+            wire["noRedirect"] = true.into();
+            let request = serde_json::from_value(wire).unwrap();
+            let server = serve_test_responses(listener, vec![format!(
+                "HTTP/1.1 {status}\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )]);
+            let error = send_proxy_request(&state, request).await.unwrap_err();
+            assert_eq!(error, "结果下载不允许重定向");
+            let requests = server.join().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].starts_with("GET /result "));
+        }
+    }
+}
+
+#[test]
+fn existing_proxy_requests_allow_the_original_redirect_policy() {
+    let mut wire = serde_json::to_value(test_request("https://example.test/file".into(), "GET")).unwrap();
+    wire.as_object_mut().unwrap().remove("noRedirect");
+    let request: ProxyFetchRequest = serde_json::from_value(wire).unwrap();
+    assert!(!request.no_redirect);
 }
 
 #[tokio::test]
@@ -799,4 +833,53 @@ async fn registered_cancellation_is_checked_before_polling_the_network_request()
     assert!(!polled);
     drop(registration);
     assert!(lock_proxy_fetch_cancellations(&cancellations).active.is_empty());
+}
+
+#[test]
+fn meshy_receipts_ignore_large_task_input_and_drop_other_formats() {
+    let raw = serde_json::json!({
+        "id":"task_1", "status":"SUCCEEDED", "expires_at": 1_800_000_000_000_u64,
+        "consumed_credits":20, "input":{"image_url": "x".repeat(200_000)},
+        "output": {"model_urls": {"glb":"https://cdn.example/a.glb", "obj":"hidden"}, "extra": "hidden"}
+    });
+    let bytes = meshy_receipt(&serde_json::to_vec(&raw).unwrap()).unwrap();
+    assert!(bytes.len() < 256);
+    let compact: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(compact["id"], "task_1");
+    assert_eq!(compact["output"]["model_urls"]["glb"], "https://cdn.example/a.glb");
+    assert!(compact.get("input").is_none());
+    assert!(compact["output"]["model_urls"].get("obj").is_none());
+    assert!(meshy_receipt(br#"{"result":"v1"}"#).is_err());
+    let large = serde_json::json!({"id":"t", "status":"x".repeat(VIDEO_TASK_RESPONSE_MAX_BYTES)});
+    assert!(meshy_receipt(&serde_json::to_vec(&large).unwrap()).is_err());
+}
+
+#[test]
+fn model3d_task_requests_are_bounded_and_exact() {
+    let base = "https://api.meshy.ai/openapi/v2";
+    for site in ["cn", "ai"] {
+        for model in ["hitem3d-v2", "hunyuan3d-v3.1"] {
+            let url = format!("https://www.runninghub.{site}/openapi/v2/{model}/image-to-3d");
+            assert!(is_model3d_task_request(&test_request(url.clone(), "POST")));
+            assert!(!is_model3d_task_request(&test_request(format!("{url}/other"), "POST")));
+        }
+    }
+    for action in ["text-to-3d", "image-to-3d", "multi-image-to-3d", "model-edit"] {
+        let url = format!("{base}/{action}");
+        assert!(is_model3d_task_request(&test_request(url.clone(), "POST")));
+        assert!(!is_model3d_task_request(&test_request(url, "GET")));
+    }
+    for suffix in ["", "abc?a=b", "a/b", "..", "%2F", "任务"] {
+        assert!(!is_model3d_task_request(&test_request(format!("{base}/tasks/{suffix}"), "GET")));
+    }
+    assert!(is_model3d_task_request(&test_request(format!("{base}/tasks/task-1_2"), "GET")));
+    assert!(!is_model3d_task_request(&test_request(format!("{base}/tasks/task-1_2"), "POST")));
+    for action in ["submit", "query"] {
+        let url = format!("https://tokenhub.tencentmaas.com/v1/api/3d/{action}");
+        let request = test_request(url.clone(), "POST");
+        assert!(is_model3d_task_request(&request));
+        assert_eq!(proxy_response_limit(&request).0, 128 * 1024);
+        assert!(!is_model3d_task_request(&test_request(url.clone(), "GET")));
+        assert!(!is_model3d_task_request(&test_request(format!("{url}?other=1"), "POST")));
+    }
 }

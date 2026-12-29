@@ -9,6 +9,7 @@ import {
   type AssistantModelMessage,
 } from '../../src/services/ai/assistantStream';
 import { runAssistantPipeline, runStreamingPipeline } from '../../src/services/chat/assistantService';
+import { resolveAssistantContextSpec } from '../../src/services/chat/contextManager';
 import { parseRules } from '../../src/services/chat/rulesEngine';
 import { GENERAL_ASSISTANT_SCOPE_ID } from '../../src/services/chat/assistantScope';
 import { useAppStore } from '../../src/store/useAppStore';
@@ -69,6 +70,227 @@ beforeEach(() => {
   revokePluginProtocolPresets();
 });
 
+describe('项目助手回退时的模型预算', () => {
+  it.each(['apimart', 'grsai', 'volcengine'])('%s 隐藏文本节点选项时仍走已勾选的项目模型，取消勾选才回退', (provider) => {
+    configureAssistant();
+    const ref = provider + '/qa-text';
+    const change = (selected: boolean) => useAppStore.setState(({ config }) => ({
+      currentProjectId: 'test',
+      projects: [{ id: 'test', name: '测试', createdAt: 1, updatedAt: 1, settings: { defaultModels: { text: ref } } }],
+      config: { ...config, providers: { ...config.providers, [provider]: {
+        name: '项目', apiKey: 'fixture', baseUrl: 'https://project.example/v1', visibleModelCategories: ['video'],
+        selectedModels: selected ? [{ id: 'qa-text', category: 'text', name: '项目模型', provider, contextWindow: 12_700 }] : [],
+      } } },
+    }));
+    change(true);
+    for (const refOrDefault of [undefined, ref]) {
+      expect(resolveAssistantModel('test', refOrDefault)).toMatchObject({
+        selectionId: ref, providerConfigId: provider, modelName: 'qa-text', contextSpec: { contextWindow: 12_700 },
+      });
+      expect(resolveAssistantContextSpec('test', refOrDefault).contextWindow).toBe(12_700);
+    }
+    change(false);
+    expect(resolveAssistantModel()?.providerConfigId).toBe('custom-assistant');
+    expect(resolveAssistantModel('test', ref)).toBeNull();
+  });
+
+  it.each(['连接移除', '地址空白', '厂商停用', '协议缺失', '连接正常'])('%s 时按实际发送连接计算，显式指定严格匹配', (mode) => {
+    configureAssistant();
+    const projectId = 'fallback-project';
+    const ref = 'general/project-text';
+    const valid = mode === '连接正常';
+    useAppStore.setState(({ config }) => ({
+      currentProjectId: projectId,
+      projects: [{ id: projectId, name: '项目', createdAt: 1, updatedAt: 1, settings: { defaultModels: { text: ref } } }],
+      config: { ...config, providers: { ...config.providers, ...(mode === '连接移除' ? {} : {
+        project: { name: '项目连接', apiKey: 'fixture', baseUrl: mode === '地址空白' ? '   ' : 'https://project.example/v1',
+          catalogId: mode === '厂商停用' ? 'sora2u' : 'custom-openai' },
+      }) }, generalModels: [
+        { ...config.generalModels![0], contextWindow: 2_048 },
+        { id: 'project-text', modelId: 'vendor-chat', name: '项目文本', category: 'text', contextWindow: 42_113,
+          providerConfigId: 'project', ...(mode === '协议缺失' ? { executionProfile: { preset: 'custom' as const } } : {}) },
+      ] },
+    }));
+    const resolved = resolveAssistantModel();
+    expect(resolved?.selectionId).toBe(valid ? ref : 'assistant-model');
+    expect(resolveAssistantModel(projectId, ref)?.selectionId).toBe(valid ? ref : undefined);
+    expect(resolveAssistantContextSpec(projectId)).toMatchObject({
+      contextWindow: valid ? 42_113 : 2_048, modelName: valid ? '项目文本' : '自定义助手',
+    });
+    expect(resolveAssistantContextSpec().inputBudget).toBe(resolved!.contextSpec!.contextWindow - resolved!.contextSpec!.outputBudget);
+    expect(resolveAssistantContextSpec(projectId, ref).contextWindow).toBe(42_113);
+  });
+
+  it('项目保留无法解析的 Codex 身份时不改用应用模型', () => {
+    configureAssistant();
+    useAppStore.setState({ currentProjectId: 'p', projects: [{ id: 'p', name: '项目', createdAt: 1, updatedAt: 1,
+      settings: { defaultModels: { text: 'codex-app-server/invalid' } } }] });
+    expect(resolveAssistantModel()).toBeNull();
+    expect(resolveAssistantContextSpec().modelName).not.toBe('自定义助手');
+  });
+});
+
+describe('内置文本模型的手动上下文窗口', () => {
+  it.each([
+    ['apimart', 'qa-ml-3.2', 'qa-ml-32'],
+    ['apimart', 'gemini-3.8-flash', 'gemini-38-flash'],
+    ['volcengine', 'doubao-seed-2-0-pro-260215', 'doubao-seed-20-pro-260215'],
+  ])('%s 选择 %s 或 %s 的默认对话和显式对话均精确匹配', (provider, left, right) => {
+    configureAssistant();
+    const models = [left, right].map((id, i) => ({
+      id, name: id, provider, category: 'text' as const, contextWindow: i ? 21_300 : 11_400,
+      inputModalities: i ? ['text' as const, 'image' as const] : ['text' as const],
+    }));
+    for (const target of models) {
+      const ref = provider + '/' + target.id;
+      const others = models.filter((m) => m !== target);
+      const select = (selectedModels: typeof models) => useAppStore.setState(({ config }) => ({
+        currentProjectId: 'pair',
+        projects: [{ id: 'pair', name: '测试', createdAt: 1, updatedAt: 1, settings: { defaultModels: { text: ref } } }],
+        config: { ...config, providers: { ...config.providers, [provider]: {
+          name: '本地', apiKey: 'fixture', baseUrl: 'https://project.example/v1', catalogModels: models, selectedModels,
+        } } },
+      }));
+      select([...others, target]);
+      for (const requested of [undefined, ref]) {
+        expect(resolveAssistantModel('pair', requested)).toMatchObject({
+          selectionId: ref, modelName: target.id, supportsVision: target.id === right, contextSpec: { contextWindow: target.contextWindow },
+        });
+        expect(resolveAssistantContextSpec('pair', requested).contextWindow).toBe(target.contextWindow);
+      }
+      select(others);
+      expect(resolveAssistantModel('pair')?.providerConfigId).toBe('custom-assistant');
+      expect(resolveAssistantModel('pair', ref)).toBeNull();
+    }
+  });
+
+  it.each([
+    ['apimart', 'apimart/GEMINI_3.8_FLASH', 'gemini-3.8-flash'],
+    ['grsai', 'added-text', 'added-text'],
+    ['muse', 'muse-chat', 'muse-chat'],
+  ])('%s 的请求与裁剪使用同一设置，清空后恢复推断', (provider, id, modelId) => {
+    const ref = `${provider}/${modelId}`;
+    const select = (contextWindow?: number) => useAppStore.setState((state) => ({ config: {
+      ...state.config, assistantModelId: ref,
+      providers: { [provider]: {
+        name: provider, apiKey: provider === 'muse' ? '' : 'fixture', baseUrl: 'https://gateway.example/v1',
+        selectedModels: [{ provider, id, name: id, category: 'text', contextWindow }],
+      } },
+    } }));
+    select();
+    const inferred = resolveAssistantModel()?.contextSpec;
+    expect(inferred).toBeDefined();
+    expect(inferred?.source).not.toBe('declared');
+    select(17_000);
+    const expected = { contextWindow: 17_000, outputBudget: 2_125, source: 'declared' };
+    expect(resolveAssistantModel()?.contextSpec).toEqual(expected);
+    expect(resolveAssistantContextSpec()).toMatchObject({ ...expected, inputBudget: 14_875 });
+    select(2_048);
+    expect(resolveAssistantModel(undefined, ref)?.contextSpec?.contextWindow).toBe(2_048);
+    expect(resolveAssistantContextSpec(undefined, ref).inputBudget).toBe(1_024);
+    select();
+    expect(resolveAssistantModel()?.contextSpec).toEqual(inferred);
+    expect(resolveAssistantContextSpec()).toMatchObject(inferred!);
+  });
+});
+
+describe('Anthropic 兼容请求的输出预算', () => {
+  it.each([
+    ['连接协议', 2_048, 1_024],
+    ['模型预设', 12_576, 1_572],
+    ['连接协议', 65_536, 4_096],
+    ['连接协议', undefined, 4_096],
+  ] as const)('%s 的窗口 %s 最多输出 %s', async (origin, contextWindow, expected) => {
+    const preset = origin === '模型预设';
+    configureAssistant(preset ? { preset: 'anthropic-chat' } : undefined,
+      preset ? 'openai-compatible' : 'anthropic-compatible');
+    useAppStore.setState(({ config }) => ({ config: {
+      ...config, generalModels: config.generalModels?.map((model) => ({ ...model, contextWindow })),
+    } }));
+    const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify({ content: [{ type: 'text', text: '完成' }] }),
+      { headers: { 'Content-Type': 'application/json' } }));
+    vi.stubGlobal('fetch', fetch);
+    await expect(streamAssistantReply({ systemPrompt: '', userMessage: '测试', nonStream: true, onEvent: vi.fn() }))
+      .resolves.toBe('完成');
+    expect(JSON.parse(String(fetch.mock.calls[0][1].body))).toMatchObject({ max_tokens: expected, model: 'vendor-chat' });
+  });
+
+  it('内置文本模型按所选窗口发送流式请求，无输出空间时不再发送', async () => {
+    const select = (contextWindow: number) => useAppStore.setState(({ config }) => ({ config: {
+      ...config, assistantModelId: 'apimart/claude-qa',
+      providers: { apimart: {
+        name: '测试', apiKey: 'fixture', baseUrl: 'https://gateway.example/v1', chatApiProtocol: 'anthropic-compatible',
+        selectedModels: [{ id: 'claude-qa', name: '测试', provider: 'apimart', category: 'text', contextWindow }],
+      } },
+    } }));
+    const fetch = vi.fn().mockResolvedValue(new Response(
+      'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"完成"}}\n\n',
+      { headers: { 'Content-Type': 'text/event-stream' } },
+    ));
+    vi.stubGlobal('fetch', fetch);
+    const onEvent = vi.fn();
+    const call = () => streamAssistantReply({ systemPrompt: '', userMessage: '测试', onEvent });
+    select(12_576);
+    await expect(call()).resolves.toBe('完成');
+    expect(JSON.parse(String(fetch.mock.calls[0][1].body))).toMatchObject({ max_tokens: 1_572, stream: true });
+    select(1);
+    await expect(call()).rejects.toMatchObject({ code: 'CONTEXT_BUDGET_EXHAUSTED' });
+    expect(onEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'error', retryable: false }));
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('按连接合并系统提示词', () => {
+  it('自定义协议遇到模板错误也只发送一次', async () => {
+    configureAssistant({ preset: 'openai-chat' });
+    useAppStore.getState().setProviderConfig('custom-assistant', { mergeSystemMessages: true });
+    const error = 'System message must be at the beginning';
+    const fetch = vi.fn(async (_url: string, _init: RequestInit) => new Response(
+      JSON.stringify({ error: { message: error } }), { status: 500, headers: { 'Content-Type': 'application/json' } },
+    ));
+    vi.stubGlobal('fetch', fetch);
+    const user = { role: 'user' as const, content: '执行' };
+    await expect(streamAssistantReply({
+      systemPrompt: '', userMessage: '', nonStream: true, resolveVisualReferences: false,
+      messages: [user, { role: 'system', content: '规则' }, { role: 'system', content: '补充' }],
+      onEvent: vi.fn(), tools: [],
+    })).rejects.toThrow(error);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(fetch.mock.calls[0][1].body)).messages).toEqual([
+      { role: 'system', content: '规则\n\n补充' }, user,
+    ]);
+  });
+
+  it.each([false, true])('多轮消息只在发送时合并，流式 %s', async (stream) => {
+    configureAssistant();
+    const fetch = vi.fn().mockImplementation(() => Promise.resolve(new Response(stream
+      ? 'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
+      : JSON.stringify({ choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }] }),
+    { headers: { 'Content-Type': stream ? 'text/event-stream' : 'application/json' } })));
+    vi.stubGlobal('fetch', fetch);
+    const nonce = process.env.CHECK_NONCE ?? 'local';
+    const messages: AssistantModelMessage[] = [
+      { role: 'system', content: nonce },
+      { role: 'user', content: '执行' },
+      { role: 'assistant', content: '', tool_calls: [{ type: 'function', id: 'c1', function: { name: 'read', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'c1', content: '读取结果' },
+      { role: 'system', content: '工具反馈' },
+    ];
+    const original = structuredClone(messages);
+    const send = () => streamAssistantReply({ systemPrompt: '', userMessage: '', messages,
+      resolveVisualReferences: false, nonStream: !stream, tools: [], onEvent: vi.fn() });
+    await send();
+    expect(JSON.parse(fetch.mock.calls[0][1].body).messages).toEqual(original);
+    useAppStore.getState().setProviderConfig('custom-assistant', { mergeSystemMessages: true });
+    await send();
+    const sent = JSON.parse(fetch.mock.calls[1][1].body).messages;
+    expect(sent).toEqual([{ role: 'system', content: nonce + '\n\n工具反馈' }, ...original.slice(1, 4)]);
+    if (process.env.CHECK_NONCE) console.info('MERGED_SYSTEM', JSON.stringify(sent[0]));
+    expect(messages).toEqual(original);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe('plugin Responses execution', () => {
   const reference = { pluginId: 'example.responses', presetId: 'responses' };
   function install() {
@@ -82,6 +304,18 @@ describe('plugin Responses execution', () => {
       activeSourceDigest: plugin.sourceDigest, activeRevisionDigest: plugin.revisionDigest, dependencyFingerprint: 'c'.repeat(64), modelProtocols: plugin.manifest.contributes.modelProtocols });
     return plugin;
   }
+  it('reports one terminal failure when the plugin parser buffers its completion event', async () => {
+    install();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('', { status: 400 })));
+    const onEvent = vi.fn();
+    await expect(streamAssistantReply({ systemPrompt: '', userMessage: '你好', tools: [], onEvent })).rejects.toThrow();
+    expect(onEvent.mock.calls.map(([event]) => event)).toEqual([
+      expect.objectContaining({ type: 'start' }),
+      expect.objectContaining({ type: 'error', code: 'HTTP_ERROR', retryable: false }),
+      { type: 'done', finishReason: 'error' },
+    ]);
+  });
+
   it.each([false, true])('routes plugin selection through Responses and preserves five images (nonStream=%s)', async (nonStream) => {
     install();
     const payload = { status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '五图分析' }] }] };
@@ -498,6 +732,44 @@ describe('assistant custom protocol boundary', () => {
     expect(onEvent).toHaveBeenCalledWith({ type: 'done', finishReason: 'error' });
     expect(onEvent).not.toHaveBeenCalledWith({ type: 'done', finishReason: 'stop' });
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { status: 400, nonStream: false },
+    { status: 429, nonStream: true },
+    { status: 503, nonStream: false },
+    { status: 503, nonStream: true },
+    { status: 204, nonStream: false },
+  ])('reports one terminal failure for HTTP $status (nonStream=$nonStream)', async ({ status, nonStream }) => {
+    configureAssistant();
+    const body = status === 204 ? null : JSON.stringify({ error: { message: '请求被拒 secret' } });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body, { status })));
+    const onEvent = vi.fn();
+    await expect(streamAssistantReply({ systemPrompt: '', userMessage: '你好', nonStream, onEvent })).rejects.toThrow();
+
+    expect(onEvent.mock.calls.map(([event]) => event)).toEqual([
+      expect.objectContaining({ type: 'start' }),
+      expect.objectContaining({ type: 'error', code: status === 204 ? 'NO_BODY' : 'HTTP_ERROR', retryable: status >= 500 }),
+      { type: 'done', finishReason: 'error' },
+    ]);
+    expect(JSON.stringify(onEvent.mock.calls)).not.toContain('secret');
+  });
+
+  it.each([false, true])('reports one terminal failure to legacy chat, keeping any delivered text (partial=%s)', async (partial) => {
+    configureAssistant();
+    const error = JSON.stringify({ error: { message: '请求被拒' } });
+    const response = partial
+      ? new Response('data: {"choices":[{"delta":{"content":"前半句"}}]}\n\ndata: ' + error + '\n\n',
+        { headers: { 'Content-Type': 'text/event-stream' } })
+      : new Response(error, { status: 400 });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response));
+    const onComplete = vi.fn();
+    const onError = vi.fn();
+    const onTextDelta = vi.fn();
+    await runStreamingPipeline('说明这段文字的含义', 'conversation-1', { onTextDelta, onComplete, onError });
+    expect(onTextDelta.mock.calls).toEqual(partial ? [['前半句']] : []);
+    expect(onError.mock.calls).toEqual([['请求被拒']]);
+    expect(onComplete).not.toHaveBeenCalled();
   });
 
   it.each(['text/event-stream', 'application/json'])('surfaces HTTP 200 provider errors in %s', async (contentType) => {
@@ -1105,6 +1377,22 @@ describe('buildAssistantSystemPrompt 的厂商配置审批时序', () => {
       { type: 'text', text: '分析 图片1' },
       { type: 'image_url', image_url: { url: 'data:image/png;base64,QUJDRA==' } },
     ]);
+  });
+
+  it.each([
+    ['apimart/deepseek-flash', 'deepseek-flash', false],
+    ['apimart/gemini-3.8-flash', 'gemini-3.8-flash', false],
+    ['GEMINI-3.8-FLASH', 'gemini-3.8-flash', false],
+    ['gemini_3.8_flash', 'gemini-3.8-flash', false],
+    ['apimart/added-text', 'added-text', true],
+  ] as const)('uses image input settings from the selected built-in model %s', (id, modelId, enabled) => {
+    useAppStore.setState((state) => ({ config: {
+      ...state.config, assistantModelId: `apimart/${modelId}`,
+      providers: { apimart: { name: 'APIMart', apiKey: 'fixture', selectedModels: [{
+        id, name: id, category: 'text', provider: 'apimart', inputModalities: enabled ? ['text', 'image'] : ['text'],
+      }] } },
+    } }));
+    expect(resolveAssistantModel()?.supportsVision).toBe(enabled);
   });
 
   it.each([false, true])('keeps explicit DeepSeek text-only input when builtin=%s', (builtin) => {

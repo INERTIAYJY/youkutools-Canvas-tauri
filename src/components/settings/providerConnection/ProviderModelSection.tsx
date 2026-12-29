@@ -19,6 +19,7 @@ import { resolveEffectivePromptLimits } from '../../../services/ai/imagePromptLi
 import { resolveConfiguredVideoCapability } from '../../../services/ai/videoModelCapabilityResolver';
 import { normalizeBaseUrl, normalizeMagpieBaseUrl } from '../../../services/ai/providerBaseUrl';
 import { isMagpieRoutingGroup, resolveMagpieContextWindow } from '../../../services/ai/providerPolicies';
+import { hasVisionInputCapability } from '../../../services/ai/textModelCapabilities';
 import { useT } from '../../../i18n';
 import AnimatedButton from '../../shared/AnimatedButton';
 import PopupCloseButton from '../../shared/PopupCloseButton';
@@ -50,6 +51,7 @@ interface ProviderModelSectionProps {
   setProtocolValid: Dispatch<SetStateAction<boolean>>;
   onProtocolDraftInvalidChange: (invalid: boolean) => void;
   testSessionScope: string;
+  mergeSystemMessages?: boolean;
   preferMultipartDraft?: boolean;
   onOpenModelSettings: (modelId: string, kind: 'image' | 'video' | 'protocol') => Promise<boolean>;
   protocolModel: ProviderModelSelection | undefined;
@@ -197,6 +199,7 @@ export default function ProviderModelSection({
   setProtocolValid,
   onProtocolDraftInvalidChange,
   testSessionScope,
+  mergeSystemMessages,
   preferMultipartDraft,
   onOpenModelSettings,
   protocolModel,
@@ -232,6 +235,7 @@ export default function ProviderModelSection({
   const t = useT();
   const isMagpie = definition.id === 'magpie';
   const editableProtocols = definition.id === 'custom-openai' || isMagpie;
+  const fixedCatalog = definition.policy.fixedModelCatalog;
   const sand = sandSite(definition.id);
   const gateway = magiVideoGateway(definition.id);
   const fixedMagi = sand || gateway;
@@ -293,7 +297,7 @@ export default function ProviderModelSection({
           >
             <Icon
               icon={catalogStatus === 'loading' ? 'mdi:loading' : 'mdi:cloud-download-outline'}
-              className={catalogStatus === 'loading' ? 'settings-spin' : undefined}
+              className={catalogStatus === 'loading' ? 'animate-spin' : undefined}
               width="15"
             />
             {catalogStatus === 'loading' ? t('拉取中') : t('拉取模型')}
@@ -396,16 +400,22 @@ export default function ProviderModelSection({
                 key={model.id}
                 className={`provider-model-row ${categoryEditModelId === model.id ? 'provider-model-row--editing' : ''}`}
               >
-                <button
-                  type="button"
-                  className={`provider-model-kind is-${model.category}`}
-                  aria-label={t('修改 {name} 的模型分类，当前为{category}', { name: model.name, category: t(GENERAL_MODEL_CATEGORY_LABELS[model.category]) })}
-                  title={t("点击修改模型分类")}
-                  aria-expanded={categoryEditModelId === model.id}
-                  onClick={() => setCategoryEditModelId((current) => current === model.id ? null : model.id)}
-                >
-                  {t(GENERAL_MODEL_CATEGORY_LABELS[model.category])}
-                </button>
+                {fixedCatalog ? (
+                  <span className={`provider-model-kind is-${model.category} pointer-events-none`}>
+                    {t(GENERAL_MODEL_CATEGORY_LABELS[model.category])}
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    className={`provider-model-kind is-${model.category}`}
+                    aria-label={t('修改 {name} 的模型分类，当前为{category}', { name: model.name, category: t(GENERAL_MODEL_CATEGORY_LABELS[model.category]) })}
+                    title={t("点击修改模型分类")}
+                    aria-expanded={categoryEditModelId === model.id}
+                    onClick={() => setCategoryEditModelId((current) => current === model.id ? null : model.id)}
+                  >
+                    {t(GENERAL_MODEL_CATEGORY_LABELS[model.category])}
+                  </button>
+                )}
                 <label className="provider-model-select">
                   <input
                     type="checkbox"
@@ -462,7 +472,7 @@ export default function ProviderModelSection({
                     </AnimatedButton>
                   </>
                   ) : null}
-                {categoryEditModelId === model.id ? (
+                {!fixedCatalog && categoryEditModelId === model.id ? (
                   <div
                     className="provider-model-category-editor"
                     role="group"
@@ -488,7 +498,7 @@ export default function ProviderModelSection({
                         <label className="provider-model-capability-toggle">
                           <input
                             type="checkbox"
-                            checked={model.inputModalities?.includes('image') ?? false}
+                            checked={hasVisionInputCapability({ modelId: model.id, inputModalities: model.inputModalities })}
                             onChange={(event) => onUpdateModelVisionCapability(
                               model.id,
                               event.target.checked,
@@ -600,6 +610,7 @@ export default function ProviderModelSection({
                   onValidityChange={setProtocolValid}
                   onDraftInvalidChange={onProtocolDraftInvalidChange}
                   testSessionScope={testSessionScope}
+                  mergeSystemMessages={mergeSystemMessages}
                   onClose={onCloseProtocolEditor}
                 />
               ) : null}

@@ -1,8 +1,13 @@
 /** 待续任务的原始回执、运行资格、原生画布恢复和本地存储。 */
-import { isPollTimeoutError } from '../../pollTask';
+import { isNativePollNetworkError, isPollTimeoutError } from '../../pollTask';
 import { t } from '../../../i18n';
 import { derivedNodePlacement, generateId, getNextDisplayId } from '../../../store/store.utils';
 import { useAppStore } from '../../../store/useAppStore';
+import { imageBatchSubmissionTargets, isMediaSubmissionActive } from '../mediaSubmissionGuard';
+import { MAX_IMAGE_LAYER_COUNT } from '../../../types/aiTypes';
+import { releaseCloudOutputs } from '../cloudOutputCheckpoint';
+import { releaseStagedMedia } from '../mediaDeliveryStaging';
+import { canRetrieveKnownImages, isUnavailableLocalResult, mediaOutputStamp, receiptForTask, sameMediaReceipt as matchesReceipt } from '../mediaTaskReceipt';
 import { pickImageOutputParameters } from '../imageOutputParameters';
 import { isTauriEnv, MediaPersistenceError, revealFileInFolder, type MediaPersistenceFailureKind } from '../../fileService';
 import { imageBatchArtifactId } from '../../imageBatchService';
@@ -23,6 +28,8 @@ import { sanitizeMediaDownloadAccess, sanitizeMediaResultUrls } from '../mediaDo
 import { getHttpResponseError } from '../httpUtils';
 import { getGenerationNodeType } from '../../../utils/nodeGeneration';
 import { isHistoryMediaDownloadPending } from '../../historyMediaRecovery';
+import { isTransientVideoQueryError, isTransientVideoQueryStatus, scheduleVideoAutoResume, stopVideoAutoResume,
+  type VideoAutoPauseReason } from './videoAutoResume';
 
 // ═══════════════════════════════════════════
 // AbortController 注册表 — 节点删除时取消轮询
@@ -55,7 +62,7 @@ function createPollManagerRuntime() {
     latestMediaOperationOwners: new Map<string, symbol>(),
     nativeWorkflowNodeRuns: new Map<string, { controller?: AbortController; settled?: Promise<void>; cancelling?: boolean; comfy?: boolean }>(),
     mediaMessageRecoveryHandler: undefined as MediaMessageRecoveryHandler | undefined,
-    editorTransitionResultSinks: new Map<string, { receipt: MediaTaskReceipt; receive: (task: PendingTask, urls: string[]) => void }>(),
+    hostMediaResultSinks: new Map<string, { receipt: MediaTaskReceipt; receive: (task: PendingTask, urls: string[]) => void }>(),
     mediaTaskListeners: new Set<() => void>(),
     mediaTaskSnapshot: createMediaTaskSnapshotState(),
     runninghubMessageWaiters: new Map<string, () => void>(),
@@ -75,7 +82,7 @@ export function createOrReusePollManagerRuntime(hotData?: { pollManagerRuntime?:
   runtime.mediaTaskSnapshot ??= createMediaTaskSnapshotState();
   runtime.pollingProjects ??= new Map();
   runtime.stoppedProjectIds ??= new Set();
-  runtime.editorTransitionResultSinks ??= new Map();
+  runtime.hostMediaResultSinks ??= new Map();
   // 依赖重新求值时不保证先触发 dispose，首次载入就要保留引用。
   if (hotData) hotData.pollManagerRuntime = runtime;
   return runtime;
@@ -105,6 +112,7 @@ export function stopPollingForDeletedProjects(projectIds: readonly string[]): vo
   }
   for (const nodeId of nodes) {
     // 导入/复制可沿用nodeId，当前controller的项目归属优先，不能取消另一项目同名节点。
+    for (const projectId of ids) stopVideoAutoResume(nodeId, projectId);
     const owner = runtime.pollingProjects.get(nodeId);
     if (owner && ids.has(owner)) abortNodePolling(nodeId);
   }
@@ -261,14 +269,36 @@ export function cancelLateDeletedComfyTask(signal: AbortSignal, receipt: MediaTa
   if (task) void cancelDeletedComfyTask(task).catch(() => warnComfyCancellation(task.projectId));
 }
 
+export function isMessageOnlyTask(task: PendingTask): boolean {
+  return task.mediaContext?.deliveryMode === 'message'
+    || task.runninghubMessage?.deliveryMode === 'chat' || task.workflowApiMessage?.deliveryMode === 'chat';
+}
+
+/** 画布占位和对话共用一个付费任务。删除占位后永久只交付原消息，保留回执和候选次序。 */
+export function detachDeletedMediaTarget(task: PendingTask): PendingTask {
+  const context = task.mediaContext ?? task.runninghubMessage ?? task.workflowApiMessage;
+  if (!context?.messageId || !context.conversationId || context.projectId !== task.projectId
+    || isMessageOnlyTask(task) || task.mediaContext?.deliveryMode === 'node') return task;
+  const patch: Partial<PendingTask> = task.mediaContext
+    ? { mediaContext: { ...task.mediaContext, deliveryMode: 'message', canvasNodeId: undefined } }
+    : task.runninghubMessage ? { runninghubMessage: { ...task.runninghubMessage, deliveryMode: 'chat' } }
+      : { workflowApiMessage: { ...task.workflowApiMessage!, deliveryMode: 'chat' } };
+  return updatePendingTask(task.nodeId, patch, task.taskId, task.attemptId, task.projectId)
+    ? { ...task, ...patch } : task;
+}
+
 function stopDeletedNode(nodeId: string, projectId: string | null): void {
   const store = useAppStore.getState();
   if (projectId !== store.currentProjectId) return;
   const owner = runtime.pollingProjects.get(nodeId) ?? runtime.mediaTaskContexts.get(nodeId)?.projectId;
   const local = !owner || owner === projectId;
   const task = projectId && loadAll().find((item) => item.nodeId === nodeId && item.projectId === projectId);
+  if (task && (task.mediaContext?.messageId || task.runninghubMessage || task.workflowApiMessage)) {
+    detachDeletedMediaTarget(task);
+    return;
+  }
   if (task && task.taskType === 'comfyui') {
-    if (task.mediaContext?.messageId || task.mediaContext?.editorTransition) return;
+    if (task.mediaContext?.editorTransition || task.mediaContext?.pluginDelivery) return;
     const signal = local && runtime.abortControllers.get(nodeId)?.signal;
     if (signal && task.mediaSubmissionUncertain) deletedComfySubmissions.add(signal);
     if (local) abortNodePolling(nodeId);
@@ -283,7 +313,7 @@ function stopDeletedNode(nodeId: string, projectId: string | null): void {
       void cancelDeletedComfyTask(task).catch(() => warnComfyCancellation(task.projectId));
       return;
     }
-    removePendingTask(nodeId, task.taskId, task.attemptId);
+    removePendingTask(nodeId, task.taskId, task.attemptId, task.projectId);
     return;
   }
   const context = store.projectExecutionContext;
@@ -299,13 +329,19 @@ function stopDeletedNode(nodeId: string, projectId: string | null): void {
     }
   }
   if (local) abortNodePolling(nodeId);
-  if (task) removePendingTask(nodeId, task.taskId, task.attemptId);
+  if (task) removePendingTask(nodeId, task.taskId, task.attemptId, task.projectId);
 }
 
 /** 普通取消只处理本地轮询，删除入口显式提供原画布身份。 */
 export function cancelNodePolling(nodeId: string, preservePending: boolean | { deletedFrom: string | null } = false): void {
+  const projectId = typeof preservePending === 'object' ? preservePending.deletedFrom : useAppStore.getState().currentProjectId;
+  stopVideoAutoResume(nodeId, projectId);
   if (typeof preservePending === 'object') return stopDeletedNode(nodeId, preservePending.deletedFrom);
   abortNodePolling(nodeId);
+  if (preservePending && projectId && useAppStore.getState().projectExecutionContext?.modelGeneration !== 1) {
+    const task = loadAll().find((row) => row.projectId === projectId && row.nodeId === nodeId);
+    if (task && isRelayVideoTask(task)) updatePendingTask(nodeId, { videoQueryStopped: true }, task.taskId, task.attemptId, task.projectId);
+  }
   // 同时清理 localStorage 中的待续任务记录
   if (!preservePending) removePendingTask(nodeId);
 }
@@ -354,6 +390,8 @@ export interface PendingTask {
   imageOutputNodeIds?: string[];
   /** 同一节点对应的多个异步任务 ID（APIMart / RunningHub 批量图片生成）。 */
   taskIds?: string[];
+  /** 与 taskIds 等长。只记录独立图片子任务的原始位置，不能把失败项后的结果前移。 */
+  imageTaskIndexes?: number[];
   /** 声明式协议任务从连接配置重新读取密钥，不在此处新增密钥副本。 */
   providerConfigId?: string;
   protocolPoll?: ResolvedModelProtocolPoll;
@@ -361,6 +399,17 @@ export interface PendingTask {
   protocolPolls?: ResolvedModelProtocolPoll[];
   /** 同步接口已返回的可重取结果，仅继续下载，不发起生成。 */
   resultUrls?: string[];
+  /** 内联产物按项目和尝试独立暂存，记录中不含正文。 */
+  stagedMediaResults?: true;
+  stagedMediaCount?: number;
+  /** 发起生成时目标节点原有的媒体身份。旧记录仅接受空目标或本任务候选。 */
+  mediaTargetStamp?: string;
+  /** 节点已回填但消息或历史仍待写入。只在原结果仍在时复用。 */
+  deliveredNodeStamp?: string;
+  /** 文件和原节点已经就位，只需补存历史。 */
+  mediaHistoryPending?: true;
+  /** 一次提交的顺序与槽位输出状态，独立逐张提交的批次各自跟踪。 */
+  imageBatchSlots?: { nodeId: string; stamp: string }[];
   /** 已确认的 ComfyUI 相对文件描述；仅由原 baseUrl 的 /view 续取，不保存任意 URL。 */
   comfyOutputFile?: ComfyOutputFile;
   /** 原工作流明确声明的最终 SaveText 节点，仅保存 ID，不保存执行图或文本正文。 */
@@ -374,12 +423,16 @@ export interface PendingTask {
   mediaRecoveryState?: 'query_paused' | 'delivery_pending' | 'submit_unknown';
   mediaRecoveryReason?: MediaTaskPauseReason;
   /** 只保存有限错误分类与状态码，不保存响应正文、Key 或原始异常。 */
-  mediaFailureDiagnostic?: { kind: 'http' | 'timeout' | 'network' | 'persistence' | 'canvas_changed'; httpStatus?: number; failureKind?: MediaPersistenceFailureKind };
+  mediaFailureDiagnostic?: { kind: 'http' | 'timeout' | 'network' | 'persistence' | VideoAutoPauseReason
+    | 'task_mismatch' | 'query_incomplete' | 'delivery_incomplete' | 'auth_rejected' | 'unknown_status';
+    httpStatus?: number; failureKind?: MediaPersistenceFailureKind };
   /** 已确认终态失败，但所属项目未加载；切回后显示普通失败，不再续查。 */
   terminalFailure?: true;
   /** 批次已有部分 ID 但仍有提交响应丢失，不能由已知任务成功掩盖。 */
   mediaSubmissionUncertain?: boolean;
-  /** 本地查询暂停，重启后等待用户手动继续。 */
+  /** 主动停止的任务只能手动继续。 */
+  videoQueryStopped?: boolean;
+  /** 查询中断时保留原回执，直到成功交付或服务商确认失败。 */
   videoRecoveryState?: 'paused';
   /** 仅保存已脱敏的落盘原因或固定暂停分类，不保存底层错误或媒体地址。 */
   videoRecoveryMessage?: string;
@@ -397,8 +450,8 @@ export interface PendingTask {
 /** UI 恢复提示的最小身份与状态；不含查询协议、下载授权、URL 或生成参数。 */
 export interface MediaTaskSnapshot extends Readonly<Pick<PendingTask,
   'projectId' | 'nodeId' | 'taskId' | 'attemptId' | 'submitted' | 'mediaRecoveryState'
-  | 'mediaSubmissionUncertain' | 'expectedImageOutputs' | 'imageOutputCountRange' | 'terminalFailure'>> {
-  readonly mediaContext?: Readonly<Pick<MediaTaskContext, 'conversationId' | 'messageId' | 'editorTransition'>>;
+  | 'mediaSubmissionUncertain' | 'expectedImageOutputs' | 'imageOutputCountRange' | 'terminalFailure' | 'mediaFailureDiagnostic'>> {
+  readonly mediaContext?: Readonly<Pick<MediaTaskContext, 'conversationId' | 'messageId' | 'editorTransition' | 'pluginDelivery'>>;
   readonly imageOutputNodeIds?: readonly string[];
   readonly taskType?: PendingTask['taskType'];
   readonly historyDownloadPending: boolean;
@@ -520,11 +573,37 @@ function sanitizeEditorTransition(value: MediaTaskContext['editorTransition']): 
     ...(value.delivered === true ? { delivered: true } : {}) };
 }
 
+function sanitizePluginDelivery(value: MediaTaskContext['pluginDelivery']): MediaTaskContext['pluginDelivery'] {
+  if (!value || typeof value.anchorNodeId !== 'string' || !value.anchorNodeId || value.anchorNodeId.length > 256
+    || /[\\/]/.test(value.anchorNodeId) || Array.from(value.anchorNodeId).some((char) => char.charCodeAt(0) < 32) || typeof value.requestId !== 'string' || !/^[a-f0-9]{64}$/.test(value.requestId)) return;
+  const validName = (id: unknown): id is string => typeof id === 'string' && /^[\w.-]{1,256}$/.test(id);
+  return { anchorNodeId: value.anchorNodeId, requestId: value.requestId,
+    ...(validName(value.pluginId) && validName(value.toolId) ? { pluginId: value.pluginId, toolId: value.toolId } : {}) };
+}
+
+export function getPluginMediaAnchor(trackingId: string | undefined): string | undefined {
+  return trackingId ? runtime.mediaTaskContexts.get(trackingId)?.pluginDelivery?.anchorNodeId : undefined;
+}
+
+// 宿主兜底占位只可被同一执行上下文的首个适配器接管一次。重启、解绑后不再有接管资格。
+const hostReservations = new WeakMap<MediaTaskContext, MediaTaskReceipt>();
+
+export function reserveEditorTransitionSubmission(task: PendingTask): MediaTaskReceipt {
+  const context = runtime.mediaTaskContexts.get(task.nodeId);
+  if (!context?.editorTransition || context.projectId !== task.projectId || task.submitted || task.taskId) {
+    throw new Error('原转场目标已变化，请先核对');
+  }
+  const receipt = savePendingTask(task);
+  hostReservations.set(context, receipt);
+  return receipt;
+}
+
 export function bindMediaTaskContext(trackingId: string, context: MediaTaskContext,
   observer?: (receipt: MediaTaskReceipt) => void): () => void {
   const parameters = sanitizeMediaParameters(context.parameters);
   const safe: MediaTaskContext = { projectId: context.projectId, conversationId: context.conversationId,
     messageId: context.messageId, deliveryMode: context.deliveryMode, canvasNodeId: context.canvasNodeId, modelId: context.modelId,
+    pluginDelivery: sanitizePluginDelivery(context.pluginDelivery),
     ...(sanitizeEditorTransition(context.editorTransition) ? { editorTransition: sanitizeEditorTransition(context.editorTransition) } : {}),
     ...(parameters ? { parameters } : {}) };
   runtime.mediaTaskContexts.set(trackingId, safe);
@@ -545,7 +624,7 @@ export function getVideoEditorTransitionAnchor(trackingId: string | undefined): 
 
 export function isVideoEditorTransitionTaskActive(projectId: string, trackingId: string): boolean {
   return isMediaOperationActive(projectId, trackingId) || runtime.abortControllers.has(trackingId)
-    || runtime.editorTransitionResultSinks.has(trackingId);
+    || runtime.hostMediaResultSinks.has(trackingId);
 }
 
 function notifyMediaReceipt(task: PendingTask): void {
@@ -560,7 +639,7 @@ export function registerMediaMessageRecoveryHandler(handler: MediaMessageRecover
 }
 
 /** 覆盖同步等待和交付阶段；不把运行时租约写入持久化。 */
-export function registerMediaNodeOperation(nodeId: string, ownsGeneration = false, notifyNativeDelivery = true): (() => void) & { isCurrent: () => boolean } {
+export function registerMediaNodeOperation(nodeId: string, ownsGeneration = false, notifyNativeDelivery = true): (() => void) & { isCurrent: (receipt?: MediaTaskReceipt) => boolean } {
   const projectId = runtime.mediaTaskContexts.get(nodeId)?.projectId ?? useAppStore.getState().currentProjectId;
   if (projectId && runtime.stoppedProjectIds.has(projectId)) throw new DOMException('项目已删除，本地交付已停止', 'AbortError');
   const key = JSON.stringify([projectId, nodeId]);
@@ -585,7 +664,9 @@ export function registerMediaNodeOperation(nodeId: string, ownsGeneration = fals
     }
   };
   // 新尝试结束也不让旧尝试重新取得保存资格；运行时身份不进入持久化。
-  return Object.assign(release, { isCurrent: () => operations.has(token)
+  return Object.assign(release, { isCurrent: (receipt?: MediaTaskReceipt) => operations.has(token)
+    && (!receipt || (receipt.projectId === projectId && receipt.nodeId === nodeId
+      && loadAll().some((task) => !task.terminalFailure && matchesReceipt(task, receipt))))
     && (!ownsGeneration || runtime.latestMediaOperationOwners.get(key) === token) });
 }
 
@@ -602,8 +683,8 @@ export async function resumeNativeMediaLocalDelivery(canvasId: string, nodeId?: 
   await resumeNativeMediaLocalResults(canvasId, { nodeId, allowOriginalCccTaskQuery: true,
     isNodeBusy: isNativeMediaDeliveryBusy, queryProtocol: nodeId ? undefined : queryNativeProtocolReceipt,
     onDelivered: clearNativeMediaNodeRecovery,
-    showPausedProtocol: (record, expected, saving) =>
-      showNativeMediaNodeRecovery(expected, record.nodeId, record.operationId, saving ? 'delivery_pending' : 'paused', record) });
+    showPausedProtocol: (record, expected, saving, error) =>
+      showNativeMediaNodeRecovery(expected, record.nodeId, record.operationId, saving ? 'delivery_pending' : 'paused', record, error, true) });
 }
 
 function isNativeMediaDeliveryBusy(canvasId: string, nodeId: string): boolean {
@@ -635,7 +716,9 @@ async function queryNativeProtocolReceipt(record: NativeMediaTaskRecord, context
 }
 
 // 只投影当前画布的提示；恢复时仍以原生账本和原任务租约为准。
-let nativeMediaNodeRecovery: { context: CanvasContext; operations: Map<string, { operationId: string; comfy: boolean }> } | undefined;
+type NativeVideoDiagnostic = PendingTask['mediaFailureDiagnostic'];
+type NodeRecovery = { operationId: string; comfy: boolean; diagnostic?: NativeVideoDiagnostic };
+let nativeMediaNodeRecovery: { context: CanvasContext; operations: Map<string, NodeRecovery> } | undefined;
 
 export function isNativeMediaNodeBusy(canvasId: string, nodeId: string): boolean {
   return runtime.nativeWorkflowNodeRuns.has(JSON.stringify([canvasId, nodeId]));
@@ -689,6 +772,10 @@ export function getNativeMediaNodeRecovery(nodeId: string, state = useAppStore.g
   return nativeNodeRecovery(nodeId, state)?.operationId;
 }
 
+export function getNativeVideoRecoveryDiagnostic(nodeId: string, state = useAppStore.getState()): NativeVideoDiagnostic {
+  return nativeNodeRecovery(nodeId, state)?.diagnostic;
+}
+
 export function clearNativeMediaNodeRecovery(context: CanvasContext, nodeId: string, operationId?: string): void {
   if (nativeMediaNodeRecovery && isProjectExpectedContextCurrent(context, nativeMediaNodeRecovery.context, { checkCanvasRevision: false })
     && (operationId === undefined || nativeMediaNodeRecovery.operations.get(nodeId)?.operationId === operationId)) {
@@ -698,8 +785,33 @@ export function clearNativeMediaNodeRecovery(context: CanvasContext, nodeId: str
 
 type NativeMediaNodeState = NonNullable<BaseNodeData['mediaTaskState']>;
 
+// 只保留分类和 HTTP 状态。异常链中的响应正文、文件路径及临时下载地址不进入节点或账本。
+export function videoDiagnostic(error: unknown, hasLocalVideo = false): NonNullable<NativeVideoDiagnostic> {
+  const diagnostic = describeMediaFailure(error);
+  if (diagnostic) return diagnostic;
+  for (let depth = 0; depth < 8 && error instanceof Error; depth++, error = error.cause) {
+    if (error instanceof CanvasResultStaleError || /原媒体输入或画布已变化|原视频节点或本机成片已变化|节点工作流或输出类型已变化|画布已变化/.test(error.message)) {
+      return { kind: 'canvas_changed' };
+    }
+    if (/原任务.*ID (?:不一致|无法核对|不能安全用于查询)|原任务集合无效|未确认原任务 ID|返回了其他任务|任务 ID (?:无效|或连接地址不匹配)|查询身份已变化|缺少可验证的查询身份|任务不存在或不属于此密钥/.test(error.message)) {
+      return { kind: 'task_mismatch' };
+    }
+    if (/尚未填写 API Key|还没有填写 API Key|请先配置 (?:RunningHub .* API Key|工作流 API 的 Token)/.test(error.message)) return { kind: 'missing_key' };
+    if (/原账户的 API Key 已变化|原凭据已变化/.test(error.message)) return { kind: 'credential_changed' };
+    if (/原媒体连接不存在|原连接(?:配置)?已变化|连接地址已变化|原媒体查询合同已变化|原模型或查询协议已变化|原视频查询协议已变化|调用协议或连接配置已不存在|原结果的连接身份已丢失|缺少 API 配置|原任务的连接(?:或密钥)?已变化|工作流连接或远端定义已变化|接口地址无效|请填写工作流 API 连接地址/.test(error.message)) {
+      return { kind: 'connection_changed' };
+    }
+    if (/凭据失效|无效令牌|鉴权失败|无权访问该资源|Token 包含无效字符|invalid[ _-]?(?:token|api[ _-]?key)/i.test(error.message)) return { kind: 'auth_rejected' };
+    if (error.message.includes('未知任务状态')) return { kind: 'unknown_status' };
+    if (error.message.startsWith('原同步产物缺失或已变化')) return { kind: 'persistence', failureKind: 'missing_file' };
+    if (error.message.startsWith('模型二进制结果')) return { kind: 'persistence', failureKind: 'invalid_media' };
+    if (error.message.startsWith('原媒体文件未保存') || error.message.includes('产物保存失败')) return { kind: 'persistence', failureKind: 'unknown' };
+  }
+  return { kind: hasLocalVideo ? 'delivery_incomplete' : 'query_incomplete' };
+}
+
 function showNativeMediaNodeRecovery(context: CanvasContext, nodeId: string, operationId: string, state: NativeMediaNodeState,
-  record: NativeMediaTaskRecord | undefined): void {
+  record: NativeMediaTaskRecord | undefined, error?: unknown, bound = false): void {
   const store = useAppStore.getState();
   if (!isProjectExpectedContextCurrent(context, store, { checkCanvasRevision: false })) return;
   const node = store.nodes.find((item) => item.id === nodeId);
@@ -707,11 +819,41 @@ function showNativeMediaNodeRecovery(context: CanvasContext, nodeId: string, ope
   if (!nativeMediaNodeRecovery || !isProjectExpectedContextCurrent(nativeMediaNodeRecovery.context, context, { checkCanvasRevision: false })) {
     nativeMediaNodeRecovery = { context, operations: new Map() };
   }
+  const previous = nativeMediaNodeRecovery.operations.get(nodeId);
   const comfy = record ? record.providerConfigId === 'comfyui' && record.recovery?.kind === 'workflow'
-    : nativeMediaNodeRecovery.operations.get(nodeId)?.comfy ?? false;
-  nativeMediaNodeRecovery.operations.set(nodeId, { operationId, comfy });
+    : previous?.operationId === operationId && previous.comfy;
+  const recovery: NodeRecovery = { operationId, comfy };
+  if (node.data.type === 'ai-video' && !comfy && state !== 'submit_unknown') {
+    const hasLocalVideo = !!(record?.localResult || record?.localResults?.some((file) => file.category === 'video'));
+    if (error !== undefined) recovery.diagnostic = videoDiagnostic(error, hasLocalVideo);
+    else if (previous?.operationId === operationId && node.data.mediaTaskState === state) recovery.diagnostic = previous.diagnostic;
+  }
+  nativeMediaNodeRecovery.operations.set(nodeId, recovery);
   store.updateNodeDataTransient(nodeId, { status: node.data.status === 'success' ? 'success' : 'idle', error: undefined,
     mediaTaskState: state, mediaTaskStage: undefined });
+  if (state !== 'paused' || comfy || record?.category !== 'video' || record.status !== 'submitted' || !record.remoteTaskId
+    || record.origin?.deliveryMode === 'chat' || record.localResult || record.localResults?.length
+    || !isTransientVideoQueryError(error)) return;
+  const taskId = record.remoteTaskId;
+  scheduleVideoAutoResume({
+    nodeId, projectId: context.canvasId, identity: JSON.stringify(['native', operationId, taskId]),
+    connectionId: record.providerConfigId,
+    onPause(kind) {
+      const active = nativeNodeRecovery(nodeId);
+      const state = useAppStore.getState();
+      const data = state.nodes.find((item) => item.id === nodeId)?.data;
+      if (active?.operationId !== operationId || data?.type !== 'ai-video' || data.status === 'success' || data.status === 'error'
+        || data.mediaTaskStage === 'saving' || data.mediaTaskState === 'delivery_pending' || data.mediaTaskState === 'submit_unknown'
+        || active.diagnostic?.kind === 'persistence' || active.diagnostic?.kind === 'delivery_incomplete') return;
+      active.diagnostic = { kind };
+      state.updateNodeDataTransient(nodeId, { mediaTaskState: 'paused' });
+    },
+    async resume(signal) {
+      if (getNativeMediaNodeRecovery(nodeId) !== operationId) return;
+      if (isNativeMediaDeliveryBusy(context.canvasId, nodeId) || runtime.videoResumePromises.has(nodeId)) return 'busy';
+      await resumeNativeMediaFromNode(nodeId, operationId, undefined, { signal, bound, taskId });
+    },
+  });
 }
 
 async function inspectNativeMediaNodeRecovery(context: CanvasContext, nodeId: string, operationId: string, signal?: AbortSignal) {
@@ -732,10 +874,10 @@ async function describeNativeMediaNodeRecovery(record: NativeMediaTaskRecord): P
 
 /** 以耐久回执及其阶段状态决定节点操作。 */
 export async function refreshNativeMediaNodeRecovery(context: CanvasContext, nodeId: string, operationId: string,
-  isCurrent: () => boolean = () => true): Promise<NativeMediaNodeState | undefined> {
+  isCurrent: () => boolean = () => true, error?: unknown): Promise<NativeMediaNodeState | undefined> {
   const current = await inspectNativeMediaNodeRecovery(context, nodeId, operationId);
   if (!current || !isCurrent() || !isProjectExpectedContextCurrent(context, useAppStore.getState(), { checkCanvasRevision: false })) return;
-  showNativeMediaNodeRecovery(context, nodeId, operationId, current.state, current.record);
+  showNativeMediaNodeRecovery(context, nodeId, operationId, current.state, current.record, error);
   return current.state;
 }
 
@@ -751,6 +893,18 @@ async function restoreNativeMediaNodeRecoveries(context: CanvasContext, nodeId?:
     if (record.origin?.deliveryMode === 'chat' || !canRestore()
       || !useAppStore.getState().nodes.some((node) => node.id === record.nodeId && node.data.role !== 'source')) continue;
     await refreshNativeMediaNodeRecovery(context, record.nodeId, record.operationId, canRestore).catch(() => undefined);
+  }
+  // 普通文本请求没有可续查的媒体回执。重开画布时终止遗留等待，保留原稿，不重投。
+  if (nodeId || !canvasCurrent()) return;
+  const state = useAppStore.getState();
+  for (const { id, data } of state.nodes) {
+    if (data.status !== 'loading' || getGenerationNodeType(data.type) !== 'ai-text'
+      || (data.role === 'source' && !data.model && !data.provider)
+      || data.workflowId || data.provider === 'runninghub' || data.provider === 'comfyui'
+      || data.mediaTaskState || data.mediaTaskStage || records.some((item) => item.nodeId === id)
+      || isNativeMediaDeliveryBusy(context.canvasId, id) || getNativeMediaNodeRecovery(id)) continue;
+    if (!canvasCurrent()) return;
+    state.updateNodeDataTransient(id, { status: 'error', error: t('提交状态未知，请到对应平台核对，避免重复生成。') });
   }
 }
 
@@ -854,7 +1008,10 @@ export async function reviewNativeMediaFromNode(nodeId: string, operationId: str
   }
 }
 
-export async function resumeNativeMediaFromNode(nodeId: string, operationId: string, savedImage?: NativeMediaNodeImage): Promise<void> {
+export async function resumeNativeMediaFromNode(nodeId: string, operationId: string, savedImage?: NativeMediaNodeImage,
+  automatic?: { signal: AbortSignal; bound: boolean; taskId: string }, manualSignal?: AbortSignal): Promise<void> {
+  const parentSignal = automatic?.signal ?? manualSignal;
+  parentSignal?.throwIfAborted();
   const { context, node, isCurrent } = nativeMediaNodeActionTarget(nodeId, operationId);
   if (node.data.mediaTaskState === 'submit_unknown') throw new Error('原媒体任务需要核对');
   const store = useAppStore.getState();
@@ -862,12 +1019,22 @@ export async function resumeNativeMediaFromNode(nodeId: string, operationId: str
   const controller = new AbortController();
   // 显式采用只能消费本机文件，释放占用时也不唤醒可能查询远端任务的调度器。
   const release = registerMediaNodeOperation(nodeId, true, !savedImage);
-  const signal = registerNodePolling(nodeId, controller.signal);
+  const signal = registerNodePolling(nodeId, parentSignal ? AbortSignal.any([controller.signal, parentSignal]) : controller.signal);
   const finish = trackNativeMediaNodeRun(context.canvasId, nodeId, controller);
   const unsubscribe = useAppStore.subscribe(() => { if (!isCurrent()) controller.abort(); });
   try {
     const original = await inspectNativeMediaNodeRecovery(context, nodeId, operationId, signal);
     if (!original || !isCurrent() || original.state === 'submit_unknown') throw new Error('原媒体任务已变化，请重新核对');
+    if (automatic) {
+      const { record } = original;
+      if (node.data.type !== 'ai-video' || node.data.status === 'success' || original.state !== 'paused'
+        || record.category !== 'video' || record.status !== 'submitted' || record.providerConfigId === 'comfyui'
+        || record.remoteTaskId !== automatic.taskId || record.localResult || record.localResults?.length) return;
+      if (automatic.bound && !(await import('../nativeMedia/nativeMediaAutoDelivery')).hasBoundProtocolTask(record)) return;
+      const { assertNativeVideoSubmissionInput } = await import('../nativeMedia/nativeVideoSubmission');
+      await assertNativeVideoSubmissionInput(record, context);
+      if (signal.aborted || !release.isCurrent() || !isCurrent()) return;
+    }
     if (savedImage) {
       const { record } = original;
       if (!isTauriEnv() || !wasSaving || original.state !== 'delivery_pending' || record.status !== 'submitted'
@@ -918,7 +1085,9 @@ export async function resumeNativeMediaFromNode(nodeId: string, operationId: str
       store.updateNodeDataTransient(nodeId, { status: 'loading', mediaTaskState: undefined, mediaTaskStage: savingComfyVideo ? 'saving' : 'querying' });
       const { resumeNativeVolcengineTask } = await import('../nativeMedia/nativeVolcengineRecovery');
       signal.throwIfAborted();
-      await resumeNativeVolcengineTask(operationId, signal, { allowUnstartedStage: false });
+      await resumeNativeVolcengineTask(operationId, signal, { allowUnstartedStage: false,
+        ...(automatic?.bound && { expectedSubmission: { lease: original.record.lease, revision: original.record.revision } }),
+      });
     }
     const current = useAppStore.getState();
     if (release.isCurrent() && isCurrent()) {
@@ -928,7 +1097,12 @@ export async function resumeNativeMediaFromNode(nodeId: string, operationId: str
       }
     }
   } catch (error) {
-    if (signal.aborted) return;
+    if (signal.aborted) {
+      if (automatic && release.isCurrent() && isCurrent() && useAppStore.getState().nodes.find((item) => item.id === nodeId)?.data.status === 'loading') {
+        store.updateNodeDataTransient(nodeId, { status: 'idle', mediaTaskState: 'paused', mediaTaskStage: undefined });
+      }
+      return;
+    }
     const { listNativeMediaTasks } = await import('../../indexedDb/nativeMediaTaskRepository');
     const records = await listNativeMediaTasks(context.projectId, { canvasId: context.canvasId, operationId }).catch(() => undefined);
     if (release.isCurrent() && isCurrent()) {
@@ -940,10 +1114,14 @@ export async function resumeNativeMediaFromNode(nodeId: string, operationId: str
         clearNativeMediaNodeRecovery(context, nodeId, operationId);
         if (live?.data.status === 'loading') current.updateNodeDataTransient(nodeId, {
           status: record?.status === 'failed' ? 'error' : node.data.status, mediaTaskStage: undefined,
+          ...(record?.status === 'failed' && record.category === 'video' && record.providerConfigId !== 'comfyui'
+            && { error: t('生成失败'), mediaTaskState: undefined, videoTaskState: undefined }),
         });
       } else {
         const state = record ? await describeNativeMediaNodeRecovery(record) : wasSaving ? 'delivery_pending' : 'paused';
-        if (!signal.aborted && release.isCurrent() && isCurrent()) showNativeMediaNodeRecovery(context, nodeId, operationId, state, record);
+        if (!signal.aborted && release.isCurrent() && isCurrent() && (!automatic || !record || record.remoteTaskId === automatic.taskId)) {
+          showNativeMediaNodeRecovery(context, nodeId, operationId, state, record, error, automatic?.bound);
+        }
       }
     }
     throw error;
@@ -976,13 +1154,96 @@ export function resumeNativeMediaWhenReady(context: CanvasContext): Promise<void
   nativeCanvasReadiness.set(key, work); return work;
 }
 
-export function receiptForTask(task: PendingTask): MediaTaskReceipt {
-  return { projectId: task.projectId, nodeId: task.nodeId, taskId: task.taskId, attemptId: task.attemptId };
+export { matchesReceipt, receiptForTask };
+
+function isRelayVideoTask(task: PendingTask): boolean {
+  return task.nodeType === 'ai-video' && ['custom-protocol', 'general', 'apimart', 'volcengine',
+    'runninghub-model', 'runninghub-workflow', 'workflow-api'].includes(task.taskType)
+    && !task.mediaContext?.messageId && (!task.mediaContext?.deliveryMode || task.mediaContext.deliveryMode === 'node')
+    && !task.mediaContext?.editorTransition && !task.mediaContext?.pluginDelivery && !task.runninghubMessage && !task.workflowApiMessage;
 }
 
-export function matchesReceipt(task: PendingTask, receipt: MediaTaskReceipt): boolean {
-  return task.projectId === receipt.projectId && task.nodeId === receipt.nodeId
-    && task.taskId === receipt.taskId && task.attemptId === receipt.attemptId;
+function mayQueryVideo(task: PendingTask): boolean {
+  return isRelayVideoTask(task) && task.submitted && !!task.taskId && !task.videoQueryStopped
+    && !task.mediaSubmissionUncertain && !task.runninghubSubmissionUncertain && !task.terminalFailure
+    && !task.resultUrls?.length && task.mediaRecoveryState !== 'delivery_pending' && task.mediaRecoveryState !== 'submit_unknown'
+    && task.mediaRecoveryReason !== 'canvas_changed' && task.mediaRecoveryReason !== 'submit_unknown'
+    && (!task.runninghubRecoveryState || task.runninghubRecoveryState === 'disconnected')
+    && (!task.workflowApi || task.workflowApi.state === 'disconnected')
+    && (task.taskType !== 'custom-protocol' || !!task.protocolPoll || !!task.protocolPolls?.length);
+}
+
+// 到期和等待期间的编辑仅描述这一轮。绝不写回旧队列或据此改变重开时的查询资格。
+const videoPauses = new Map<string, { receipt: MediaTaskReceipt; reason: VideoAutoPauseReason }>();
+
+function projectVideoPause(receipt: MediaTaskReceipt, reason: VideoAutoPauseReason): void {
+  let tasks: PendingTask[];
+  try { tasks = loadAll(); }
+  catch { return; } // 存储不可读时无法核对回执，订阅回调也不能中断其他画布更新。
+  if (!tasks.some((task) => matchesReceipt(task, receipt) && mayQueryVideo(task))) return;
+  videoPauses.set(receipt.nodeId, { receipt, reason });
+  runtime.mediaTaskSnapshot.serialized = undefined;
+  updateMediaTaskSnapshot(tasks, JSON.stringify(tasks));
+  runtime.mediaTaskListeners.forEach((listener) => listener());
+}
+
+function videoSaveDiagnostic(error: unknown): NonNullable<NativeVideoDiagnostic> {
+  const diagnostic = videoDiagnostic(error);
+  if (diagnostic.kind === 'http' || diagnostic.kind === 'timeout' || diagnostic.kind === 'network') {
+    return { kind: 'persistence', failureKind: diagnostic.kind, ...(diagnostic.httpStatus ? { httpStatus: diagnostic.httpStatus } : {}) };
+  }
+  return diagnostic.kind === 'query_incomplete' ? { kind: 'persistence', failureKind: 'unknown' } : diagnostic;
+}
+
+/** 保存阶段只记录可公开的原因，不设置停止查询标记，不改变已有的续存流程。 */
+export function recordVideoSaveDiagnostic(task: PendingTask, error: unknown): void {
+  if (!isRelayVideoTask(task) || !isHistoryMediaDownloadPending(task)) return;
+  updatePendingTask(task.nodeId, { mediaFailureDiagnostic: videoSaveDiagnostic(error) }, task.taskId, task.attemptId, task.projectId);
+}
+
+/** 只调用原回执的恢复入口。等待期间不得用同一节点上后来提交的任务替代。 */
+export function scheduleLegacyVideoResume(task: PendingTask, error?: unknown): boolean {
+  if (!mayQueryVideo(task) || runtime.stoppedProjectIds.has(task.projectId)) return false;
+  const { projectId, nodeId, providerConfigId, taskType } = task;
+  const diagnostic = task.mediaFailureDiagnostic;
+  if (error !== undefined && !isTransientVideoQueryError(error)) {
+    if (taskType.startsWith('runninghub') || taskType === 'workflow-api') {
+      updatePendingTask(nodeId, { videoQueryStopped: true, mediaFailureDiagnostic: videoDiagnostic(error) }, task.taskId, task.attemptId, task.projectId);
+    }
+    return false;
+  }
+  if (error === undefined && diagnostic && !['timeout', 'network', 'query_incomplete'].includes(diagnostic.kind)
+      && !(diagnostic.kind === 'http' && isTransientVideoQueryStatus(diagnostic.httpStatus))) return false;
+  if ((task.protocolPoll?.retry?.retryNetworkErrors === false || task.protocolPolls?.some((poll) => poll.retry?.retryNetworkErrors === false))
+    && task.mediaRecoveryReason !== 'query_timeout') return false;
+  const receipt = receiptForTask(task);
+  const original = task.videoGeneration;
+  const matchesInput = () => {
+    const data = captureVideoTaskGeneration(nodeId);
+    return !!data && (!original || (Object.keys(original) as (keyof typeof original)[]).every((key) => data[key] === original[key]));
+  };
+  if (!matchesInput()) {
+    projectVideoPause(receipt, 'canvas_changed');
+    return false;
+  }
+  const scheduled = scheduleVideoAutoResume({
+    projectId, nodeId, connectionId: providerConfigId, identity: JSON.stringify(['legacy', receipt]),
+    onPause: (reason) => projectVideoPause(receipt, reason),
+    async resume(signal) {
+      const { resumeMediaNodeTask } = await import('../../pollManager');
+      signal.throwIfAborted();
+      const current = loadAll().find((item) => matchesReceipt(item, receipt));
+      if (!current || !mayQueryVideo(current) || !matchesInput() || current.taskType !== taskType
+        || current.providerConfigId !== providerConfigId || runtime.stoppedProjectIds.has(projectId)) return;
+      if (runtime.videoResumePromises.has(nodeId) || isNativeMediaDeliveryBusy(projectId, nodeId)) return 'busy';
+      await resumeMediaNodeTask(nodeId, signal, receipt);
+    },
+  });
+  if (scheduled && (taskType === 'runninghub-workflow' || taskType === 'runninghub-model' || taskType === 'workflow-api')) {
+    useAppStore.getState().updateNodeDataTransient(nodeId, { status: 'idle', error: undefined, mediaTaskStage: undefined,
+      mediaTaskState: 'paused', videoTaskState: 'paused' });
+  }
+  return scheduled;
 }
 
 export function getMediaTaskReceipt(nodeId: string, expectedTaskId?: string): MediaTaskReceipt | undefined {
@@ -993,11 +1254,11 @@ export function getMediaTaskReceipt(nodeId: string, expectedTaskId?: string): Me
 }
 
 export function isRecoverableMediaTask(task: PendingTask): boolean {
-  if (task.mediaContext?.editorTransition && task.taskType === 'runninghub-model') return true;
+  if ((task.mediaContext?.editorTransition || task.mediaContext?.pluginDelivery) && task.taskType === 'runninghub-model') return true;
   if (task.taskType === 'comfyui') return task.comfyRecoveryState !== 'cancel_pending'
     && ((task.submitted && !!task.taskId) || task.mediaSubmissionUncertain === true || task.mediaRecoveryState === 'submit_unknown');
   return ['ai-image', 'ai-video', 'ai-audio', 'ai-panorama', 'ai-animation'].includes(task.nodeType)
-    && ['custom-protocol', 'general', 'apimart', 'apimart-flow-music', 'volcengine', 'dreamina', 'muse'].includes(task.taskType);
+    && ['custom-protocol', 'general', 'apimart', 'apimart-flow-music', 'volcengine', 'dreamina', 'muse', 'runninghub'].includes(task.taskType);
 }
 
 /** Muse 的本机耐久任务可仅读续查；有 ID 不表示已经点击发送。 */
@@ -1012,14 +1273,14 @@ export function pauseMediaTask(receipt: MediaTaskReceipt, error?: unknown,
   if (runtime.stoppedProjectIds.has(receipt.projectId)) return undefined;
   const task = loadAll().find((item) => matchesReceipt(item, receipt));
   if (!task || task.terminalFailure || !isRecoverableMediaTask(task)) return undefined;
-  const unknown = !hasMuseQueryIdentity(task) && (task.mediaSubmissionUncertain || task.runninghubSubmissionUncertain
+  const unknown = !hasMuseQueryIdentity(task) && (isUnavailableLocalResult(task) || task.mediaSubmissionUncertain || task.runninghubSubmissionUncertain
     || !task.submitted || !task.taskId || reason === 'submit_unknown');
   const resolvedReason = unknown ? 'submit_unknown' : reason === 'submit_unknown' ? 'query_interrupted' : reason;
   const deliveryPending = !unknown && (reason === 'delivery_pending'
     || reason === 'canvas_changed' && task.mediaRecoveryState === 'delivery_pending');
   const mediaFailureDiagnostic = error === undefined
     ? reason === 'canvas_changed' ? { kind: 'canvas_changed' as const } : task.mediaFailureDiagnostic
-    : describeMediaFailure(error);
+    : isRelayVideoTask(task) && !unknown ? deliveryPending ? videoSaveDiagnostic(error) : videoDiagnostic(error) : describeMediaFailure(error);
   const comfyQueryHttpStatus = !unknown && task.taskType === 'comfyui'
     ? error instanceof ComfyQueryAuthorizationError ? error.status : task.comfyQueryHttpStatus : undefined;
   updatePendingTask(task.nodeId, {
@@ -1029,12 +1290,12 @@ export function pauseMediaTask(receipt: MediaTaskReceipt, error?: unknown,
     mediaFailureDiagnostic,
     ...(task.nodeType === 'ai-video' && mediaFailureDiagnostic?.kind === 'persistence' ? { videoRecoveryMessage: undefined } : {}),
     ...(task.nodeType === 'ai-video' && !unknown ? { videoRecoveryState: 'paused' as const } : {}),
-  }, task.taskId, task.attemptId);
+  }, task.taskId, task.attemptId, task.projectId);
   const store = useAppStore.getState();
   const canvasNodeId = task.mediaContext?.canvasNodeId ?? task.nodeId;
-  const nodeIds = new Set([...getBatchTaskNodeIds(task, store.nodes), canvasNodeId]);
+  const nodeIds = ownedTaskNodeIds(task, store.nodes, loadAll());
   if (store.currentProjectId === task.projectId) for (const node of store.nodes) {
-    if (!nodeIds.has(node.id)) continue;
+    if (!nodeIds.has(node.id) || node.id === canvasNodeId && !isMediaTargetAvailable(task, node.data)) continue;
     store.updateNodeDataTransient(node.id, { status: node.data.status === 'success' ? 'success' : 'idle', error: undefined,
       mediaTaskState: unknown ? 'submit_unknown' : deliveryPending ? 'delivery_pending' : 'paused',
       mediaTaskStage: undefined, ...(task.nodeType === 'ai-video' && !unknown ? {
@@ -1042,6 +1303,9 @@ export function pauseMediaTask(receipt: MediaTaskReceipt, error?: unknown,
       } : {}) });
   }
   const paused = new MediaTaskPausedError(receipt, resolvedReason, comfyQueryHttpStatus);
+  if (!unknown && !deliveryPending && resolvedReason !== 'canvas_changed' && (error !== undefined || reason === 'query_timeout')) {
+    scheduleLegacyVideoResume({ ...task, mediaRecoveryReason: resolvedReason, mediaFailureDiagnostic }, error);
+  }
   const outcome = runtime.mediaResumeOutcomes.get(JSON.stringify([task.projectId, task.nodeId]));
   if (comfyQueryHttpStatus && outcome && matchesReceipt(task, outcome.receipt)) outcome.error = paused;
   return paused;
@@ -1050,7 +1314,11 @@ export function pauseMediaTask(receipt: MediaTaskReceipt, error?: unknown,
 function sanitizeMediaFailureDiagnostic(value: unknown): PendingTask['mediaFailureDiagnostic'] {
   if (!value || typeof value !== 'object') return;
   const record = value as Record<string, unknown>;
-  if (record.kind === 'canvas_changed') return { kind: 'canvas_changed' };
+  switch (record.kind) {
+    case 'canvas_changed': case 'connection_changed': case 'credential_changed': case 'missing_key':
+    case 'task_mismatch': case 'query_incomplete': case 'delivery_incomplete': case 'auth_rejected': case 'unknown_status':
+      return { kind: record.kind };
+  }
   if (record.kind === 'persistence') {
     const kinds: MediaPersistenceFailureKind[] = ['http', 'timeout', 'network', 'path_access', 'permission', 'disk_space',
       'missing_file', 'invalid_media', 'connection_changed', 'missing_key', 'unknown'];
@@ -1072,14 +1340,15 @@ function describeMediaFailure(error: unknown): PendingTask['mediaFailureDiagnost
     return sanitizeMediaFailureDiagnostic({ kind: 'persistence', failureKind: failure.failureKind, httpStatus: failure.httpStatus });
   }
   const http = getHttpResponseError(error);
-  if (http) return sanitizeMediaFailureDiagnostic({ kind: 'http', httpStatus: http.status });
+  if (http) return sanitizeMediaFailureDiagnostic(http.message.startsWith('模型结果下载失败')
+    ? { kind: 'persistence', failureKind: 'http', httpStatus: http.status } : { kind: 'http', httpStatus: http.status });
   const seen = new Set<Error>();
   for (let depth = 0; depth < 8 && error instanceof Error && !seen.has(error); depth++) {
     seen.add(error);
     const status = /\bHTTP\s*\(?\s*([45]\d{2})\b/i.exec(error.message)?.[1];
     if (status) return { kind: 'http', httpStatus: Number(status) };
     if (isPollTimeoutError(error) || /timed?\s*out|timeout|超时/i.test(error.message)) return { kind: 'timeout' };
-    if (/failed to fetch|network|网络|连接.*(?:失败|中断)|connection (?:reset|closed|refused)/i.test(error.message)) return { kind: 'network' };
+    if (isNativePollNetworkError(error) || /failed to fetch|network|网络|连接.*(?:失败|中断)|connection (?:reset|closed|refused)/i.test(error.message)) return { kind: 'network' };
     error = error.cause;
   }
 }
@@ -1094,60 +1363,96 @@ export function completeMediaNodeTask(receipt: MediaTaskReceipt): void {
   if (runtime.stoppedProjectIds.has(receipt.projectId)) return;
   const task = loadAll().find((item) => matchesReceipt(item, receipt));
   if (!task) return;
-  if (task.mediaSubmissionUncertain || !task.submitted || !task.taskId) {
+  if (task.mediaHistoryPending) return;
+  const workflow = task.taskType === 'workflow-api';
+  const runningHub = task.taskType === 'runninghub-workflow' || task.taskType === 'runninghub-model';
+  if (workflow && task.workflowApi?.state !== 'save_pending'
+    || runningHub && !task.mediaContext?.editorTransition && task.runninghubRecoveryState !== 'save_pending') return;
+  if (task.runninghubSubmissionUncertain || task.mediaSubmissionUncertain || !task.submitted || !task.taskId) {
     pauseMediaTask(receipt, undefined, 'submit_unknown');
     return;
   }
   if (task.mediaContext?.editorTransition) {
     updatePendingTask(task.nodeId, { mediaContext: { ...task.mediaContext,
-      editorTransition: { ...task.mediaContext.editorTransition, delivered: true } } }, task.taskId, task.attemptId);
+      editorTransition: { ...task.mediaContext.editorTransition, delivered: true } } }, task.taskId, task.attemptId, task.projectId);
     return;
   }
   const outcome = runtime.mediaResumeOutcomes.get(JSON.stringify([receipt.projectId, receipt.nodeId]));
-  if (outcome && matchesReceipt(task, outcome.receipt)) outcome.delivered = true;
   saveAll(loadAll().filter((item) => !matchesReceipt(item, receipt)));
+  if (outcome && matchesReceipt(task, outcome.receipt)) outcome.delivered = true;
   const store = useAppStore.getState();
-  const canvasNodeId = task.mediaContext?.canvasNodeId ?? task.nodeId;
-  const nodeIds = new Set([...getBatchTaskNodeIds(task, store.nodes), canvasNodeId]);
+  const nodeIds = ownedTaskNodeIds(task, store.nodes, loadAll());
   if (store.currentProjectId === task.projectId) for (const node of store.nodes) {
     if (nodeIds.has(node.id)) store.updateNodeDataTransient(node.id, {
-      mediaTaskState: undefined, mediaTaskStage: undefined, videoTaskState: undefined });
+      mediaTaskState: undefined, mediaTaskStage: undefined, videoTaskState: undefined,
+      ...(workflow ? { workflowApiStage: '已完成' } : {}),
+      ...(runningHub ? { runninghubStage: '已完成' } : {}) });
   }
 }
 
 /** 仅供用户明确解除本地保留；不会声称远端已经取消或未扣费。 */
-export function discardMediaTask(receipt: MediaTaskReceipt): void {
+export function discardMediaTask(receipt: MediaTaskReceipt): boolean {
   const task = loadAll().find((item) => matchesReceipt(item, receipt));
-  if (!task) return;
+  if (!task || useAppStore.getState().currentProjectId !== receipt.projectId) return false;
+  if (runtime.videoResumePromises.has(task.nodeId) || runtime.abortControllers.has(task.nodeId)
+    || isMediaOperationActive(task.projectId, task.nodeId)) return false;
+  const plugin = task.mediaContext?.pluginDelivery;
+  if (plugin && (isMediaSubmissionActive(task.projectId, plugin.anchorNodeId) || runtime.hostMediaResultSinks.has(task.nodeId))) {
+    throw new Error('原插件任务仍在处理');
+  }
   abortNodePolling(task.nodeId);
   saveAll(loadAll().filter((item) => !matchesReceipt(item, receipt)));
   const store = useAppStore.getState();
-  const nodeId = task.mediaContext?.canvasNodeId ?? task.nodeId;
-  if (store.currentProjectId === task.projectId && store.nodes.some((node) => node.id === nodeId)) {
-    store.updateNodeDataTransient(nodeId, { mediaTaskState: undefined, mediaTaskStage: undefined, videoTaskState: undefined });
+  if (store.currentProjectId !== task.projectId) return false;
+  const ids = ownedTaskNodeIds(task, store.nodes, loadAll());
+  for (const node of store.nodes) {
+    if (!ids.has(node.id)) continue;
+    store.updateNodeDataTransient(node.id, { mediaTaskState: undefined, mediaTaskStage: undefined, videoTaskState: undefined });
   }
+  return true;
 }
 
 export const CONFIRMED_MEDIA_FAILURE_MESSAGE = '生成失败：服务商已明确拒绝请求或任务已失败';
 
 /** 同组占位节点若已开始独立生成，不再归旧批次终态所有。 */
 export function failedTaskNodeIds(task: PendingTask): Set<string> {
-  const store = useAppStore.getState();
-  const tasks = loadAll();
-  return new Set([...getBatchTaskNodeIds(task, store.nodes), task.mediaContext?.canvasNodeId ?? task.nodeId]
-    .filter((nodeId) => nodeId === task.nodeId || (!isMediaOperationActive(task.projectId, nodeId)
-      && !tasks.some((other) => other.projectId === task.projectId && other.nodeId === nodeId && !matchesReceipt(other, receiptForTask(task))))));
+  const { nodes } = useAppStore.getState();
+  const ids = ownedTaskNodeIds(task, nodes, loadAll());
+  const target = nodes.find((node) => node.id === (task.mediaContext?.canvasNodeId ?? task.nodeId));
+  if (target && !isMediaTargetAvailable(task, target.data)) ids.delete(target.id);
+  return ids;
+}
+
+/** 曾在批次中不代表现在仍属于它。回填保留槽位顺序，状态更新只触及原批次仍拥有的节点。 */
+export function ownedTaskNodeIds(
+  task: PendingTask, nodes: ReadonlyArray<{ id: string; data: BaseNodeData }>, tasks: readonly PendingTask[],
+): Set<string> {
+  if (isMessageOnlyTask(task)) return new Set();
+  const source = nodes.find((node) => node.id === task.nodeId);
+  const ids = getBatchTaskNodeIds(task, nodes);
+  const canvasId = task.mediaContext?.canvasNodeId ?? task.nodeId;
+  return new Set([...ids, canvasId].filter((nodeId, index) => {
+    if (tasks.some((other) => other.projectId === task.projectId && other.nodeId === nodeId && !matchesReceipt(other, task))) return false;
+    if (nodeId === task.nodeId) return true;
+    if (isMediaOperationActive(task.projectId, nodeId)) return false;
+    if (nodeId === canvasId) return true;
+    const data = nodes.find((node) => node.id === nodeId)?.data;
+    if (!source || data?.type !== 'ai-image' || data.batchGroupId !== source.data.batchGroupId) return false;
+    const stamp = mediaOutputStamp(data);
+    return task.imageBatchSlots ? stamp === task.imageBatchSlots[index]?.stamp
+      : stamp === 'empty' || data.artifactId === imageBatchArtifactId(task, index);
+  }));
 }
 
 /** 后台失败只更新原消息；未落盘时保留终态记录，不能丢失其唯一交付身份。 */
 export async function persistFailedMediaMessage(task: PendingTask): Promise<void> {
-  const context = task.mediaContext ?? task.runninghubMessage;
-  if (!context?.messageId || !context.conversationId) return;
+  const context = task.mediaContext ?? task.runninghubMessage ?? task.workflowApiMessage;
+  if (!context?.messageId || !context.conversationId || context.projectId !== task.projectId) return;
   const patch = { mediaStatus: 'failed' as const, mediaError: CONFIRMED_MEDIA_FAILURE_MESSAGE };
   const { getConversationMessages, putChatMessage } = await import('../../indexedDbService');
   for (let offset = 0; ; offset += 50) {
     const page = await getConversationMessages(context.conversationId, offset, 50);
-    if (!loadAll().some((item) => matchesReceipt(item, receiptForTask(task)))) return;
+    if (!loadAll().some((item) => matchesReceipt(item, task))) return;
     const state = useAppStore.getState();
     const currentMessage = state.currentProjectId === task.projectId ? state.messages.find((message) =>
       message.id === context.messageId && message.conversationId === context.conversationId) : undefined;
@@ -1155,13 +1460,13 @@ export async function persistFailedMediaMessage(task: PendingTask): Promise<void
     const message = currentMessage ?? storedMessage;
     if (message) {
       // 已成功的消息不能被旧终态回调覆盖；失败消息也要确认落盘后才能清理回执。
-      if (message.mediaStatus === 'succeeded') return;
+      if (message.role !== 'assistant' || message.mediaStatus === 'succeeded' || message.mediaResult) return;
       if (currentMessage) {
         const { persistMessage } = await import('../../chat/chatHistoryService');
         await persistMessage({ ...currentMessage, ...patch }, task.projectId, context.conversationId);
         if (useAppStore.getState().currentProjectId === task.projectId
           && useAppStore.getState().messages.find((item) => item.id === context.messageId) === currentMessage) {
-          state.updateMessage(currentMessage.id, patch);
+          state.updateMessage(currentMessage.id, patch, { persistence: 'manual' });
         }
       } else if (storedMessage) await putChatMessage({ ...storedMessage, ...patch, updatedAt: Date.now() });
       return;
@@ -1171,7 +1476,7 @@ export async function persistFailedMediaMessage(task: PendingTask): Promise<void
 }
 
 /** 仅用于已确认的拒绝或终态失败；完整身份防止旧回调清理新尝试。 */
-export function removeFailedMediaTask(receipt: MediaTaskReceipt): void {
+export function removeFailedMediaTask(receipt: MediaTaskReceipt): void | Promise<void> {
   if (runtime.stoppedProjectIds.has(receipt.projectId)) return;
   const tasks = loadAll();
   const task = tasks.find((item) => matchesReceipt(item, receipt));
@@ -1182,13 +1487,13 @@ export function removeFailedMediaTask(receipt: MediaTaskReceipt): void {
     return;
   }
   const store = useAppStore.getState();
-  const hasMessage = !!(task.mediaContext?.messageId || task.runninghubMessage?.messageId);
+  const hasMessage = !!(task.mediaContext?.messageId || task.runninghubMessage?.messageId || task.workflowApiMessage?.messageId);
   if (store.currentProjectId !== task.projectId || (hasMessage && !task.terminalFailure)) {
     // 原项目的持久化节点可能仍为 loading；留下有限终态，避免切回时误判提交未知。
     saveAll(tasks.map((item) => matchesReceipt(item, receipt) ? { ...item, terminalFailure: true } : item));
     if (hasMessage && store.currentProjectId === task.projectId) {
       // 同项目也可能已切换对话，调用方的当前消息守卫不会再回写原消息。
-      void persistFailedMediaMessage(task).then(() => {
+      return persistFailedMediaMessage(task).then(() => {
         if (useAppStore.getState().currentProjectId === task.projectId) removeFailedMediaTask(receipt);
       }).catch(() => { /* 持久化失败保留终态，下一次项目恢复继续交付失败状态。 */ });
     }
@@ -1220,9 +1525,11 @@ export function isRecoverableVideoTask(task: PendingTask): boolean {
     && RECOVERABLE_VIDEO_TASK_TYPES.includes(task.taskType);
 }
 
+/** Agent 只支持通用恢复。旧云节点、插件和编辑器保留各自的交付目标和确认流程。 */
 export function canResumeMediaTask(task: PendingTask): boolean {
-  return (isRecoverableMediaTask(task) || isRecoverableVideoTask(task))
-    && !task.terminalFailure && (hasMuseQueryIdentity(task)
+  return task.taskType !== 'runninghub' && !isUnavailableLocalResult(task) && !task.mediaContext?.pluginDelivery && !task.mediaContext?.editorTransition
+    && (isRecoverableMediaTask(task) || isRecoverableVideoTask(task))
+    && !task.terminalFailure && (hasMuseQueryIdentity(task) || canRetrieveKnownImages(task)
       || task.submitted && !!task.taskId && !task.mediaSubmissionUncertain && task.mediaRecoveryState !== 'submit_unknown')
     && (runtime.videoResumePromises.has(task.nodeId) || !isMediaOperationActive(task.projectId, task.nodeId));
 }
@@ -1240,14 +1547,26 @@ export function isCurrentVideoTask(task: PendingTask, signal?: AbortSignal): boo
   const store = useAppStore.getState();
   return !signal?.aborted && store.currentProjectId === task.projectId
     && store.nodes.some((node) => node.id === task.nodeId)
-    && loadAll().some((item) => item.nodeId === task.nodeId && item.projectId === task.projectId && item.taskId === task.taskId);
+    && loadAll().some((item) => matchesReceipt(item, task));
+}
+
+export function isMediaTargetAvailable(task: PendingTask, data: BaseNodeData): boolean {
+  if (task.mediaContext?.deliveryMode === 'message' || task.mediaContext?.editorTransition
+    || !['ai-image', 'ai-video', 'ai-audio', 'ai-panorama', 'ai-animation'].includes(task.nodeType)) return true;
+  if (getGenerationNodeType(data.type) !== task.nodeType && !(task.nodeType === 'ai-image'
+    && ['ai-panorama', 'ai-animation'].includes(data.type))) return false;
+  const stamp = mediaOutputStamp(data);
+  if (stamp === task.deliveredNodeStamp || stamp === task.imageBatchSlots?.[0]?.stamp) return true;
+  if (!task.imageBatchSlots && !task.deliveredNodeStamp && task.nodeType === 'ai-image'
+    && data.artifactId === imageBatchArtifactId(task, 0)) return true;
+  return stamp === (task.mediaTargetStamp ?? 'empty');
 }
 
 export function isCurrentMediaTask(task: PendingTask, signal?: AbortSignal): boolean {
   const store = useAppStore.getState();
   return !signal?.aborted && store.currentProjectId === task.projectId
-    && loadAll().some((item) => matchesReceipt(item, receiptForTask(task)))
-    && (!!task.mediaContext?.messageId || !!task.mediaContext?.editorTransition || store.nodes.some((node) => node.id === task.nodeId));
+    && loadAll().some((item) => matchesReceipt(item, task))
+    && (!!task.mediaContext?.messageId || !!task.mediaContext?.editorTransition || !!task.mediaContext?.pluginDelivery || store.nodes.some((node) => node.id === task.nodeId));
 }
 
 export function guardVideoTaskQuery(task: PendingTask, signal: AbortSignal) {
@@ -1299,16 +1618,20 @@ export function pauseVideoNodeTask(nodeId: string, expectedTaskId?: string, erro
   const previousDiagnostic = error === undefined && !reason ? task.mediaFailureDiagnostic : undefined;
   updatePendingTask(nodeId, {
     videoRecoveryState: 'paused',
-    mediaFailureDiagnostic: saveFailure ? { kind: 'persistence', failureKind } : previousDiagnostic,
+    mediaFailureDiagnostic: saveFailure ? { kind: 'persistence', failureKind }
+      : task.taskType !== 'comfyui' && error !== undefined ? deliveryPending ? videoSaveDiagnostic(error) : videoDiagnostic(error) : previousDiagnostic,
     videoRecoveryMessage: saveFailure ? undefined : failure?.message ?? (reason ? VIDEO_PAUSE_MESSAGES[reason] : undefined),
     mediaRecoveryState: deliveryPending ? 'delivery_pending' : 'query_paused',
     mediaRecoveryReason: reason ?? 'query_interrupted',
     comfyQueryHttpStatus,
-  }, task.taskId, task.attemptId);
+  }, task.taskId, task.attemptId, task.projectId);
   if (isCurrentVideoTask(task)) {
     useAppStore.getState().updateNodeDataTransient(nodeId, { status: 'idle', error: undefined, videoTaskState: 'paused',
       mediaTaskState: deliveryPending ? 'delivery_pending' : 'paused', mediaTaskStage: undefined,
       generationStartedAt: task.videoGenerationStartedAt });
+    if (!deliveryPending && reason !== 'canvas_changed' && (error !== undefined || reason === 'query_timeout')) {
+      scheduleLegacyVideoResume({ ...task, mediaRecoveryReason: reason, mediaFailureDiagnostic: previousDiagnostic }, error);
+    }
   }
   return new VideoPollingPausedError(receiptForTask(task), getComfyQueryAuthorizationMessage(comfyQueryHttpStatus));
 }
@@ -1323,7 +1646,7 @@ export function completeVideoNodeTask(nodeId: string, expectedTaskId?: string): 
   if (task && isRecoverableVideoTask(task) && isCurrentVideoTask(task)
     && (expectedTaskId === undefined || task.taskId === expectedTaskId)) {
     completeMediaNodeTask(receiptForTask(task));
-    if (loadAll().some((item) => matchesReceipt(item, receiptForTask(task)))) return;
+    if (loadAll().some((item) => matchesReceipt(item, task))) return;
     // localStorage 删除不会通知节点：完成同一任务时同步清除暂停标记，
     // 让已挂载的重试卡片收到 Store 更新，避免视频已交付仍显示旧提示。
     useAppStore.getState().updateNodeDataTransient(nodeId, { videoTaskState: undefined });
@@ -1373,7 +1696,7 @@ export function prepareVideoNodeGeneration(nodeId: string): void {
   const { nodeWidth, nodeHeight } = source.data;
   const originalTasks = loadAll();
   const tasks = originalTasks.map((item) => item.nodeId === nodeId && item.projectId === task.projectId
-    ? { ...item, nodeId: recoveryNodeId, mediaContext: item.mediaContext
+    ? { ...item, nodeId: recoveryNodeId, mediaTargetStamp: 'empty', deliveredNodeStamp: undefined, mediaContext: item.mediaContext
       ? { ...item.mediaContext, canvasNodeId: recoveryNodeId } : undefined } : item);
   // 先确保任务身份可持久化，再进行一次画布历史写入。
   saveAll(tasks);
@@ -1393,20 +1716,48 @@ export function prepareVideoNodeGeneration(nodeId: string): void {
   store.updateNodeDataTransient(nodeId, { videoTaskState: undefined, mediaTaskState: undefined, mediaTaskStage: undefined, error: undefined });
 }
 
-/** 再次生成是显式的新任务；先保留旧任务，不能覆盖其唯一恢复身份。 */
-export function prepareMediaNodeGeneration(nodeId: string): void {
+/** 仅允许用户明确确认的原回执迁到恢复节点。批次及自动入口不得代替用户重做。 */
+export function prepareMediaNodeGeneration(nodeId: string, confirmedRestart?: MediaTaskReceipt): void {
   const store = useAppStore.getState();
   if (store.currentProjectId && isNativeMediaNodeBusy(store.currentProjectId, nodeId)) throw new Error('原媒体任务正在处理');
   const nativeRecoveryState = getNativeMediaNodeRecovery(nodeId, store)
     && store.nodes.find((node) => node.id === nodeId)?.data.mediaTaskState;
   if (nativeRecoveryState === 'submit_unknown') throw new Error('提交状态未知，请到对应平台核对；应用不会自动重新生成。');
   if (nativeRecoveryState === 'paused' || nativeRecoveryState === 'delivery_pending') throw new Error('查询已暂停，任务已保留');
-  const task = loadAll().find((item) => item.nodeId === nodeId && item.projectId === store.currentProjectId);
-  if (!task) return;
+  // 新画布的媒体任务以原生回执为准，旧队列既不能授予重做资格，也不能阻止其他项目提交。
+  const context = store.projectExecutionContext;
+  if (context?.modelGeneration === 1 && store.nodes.find((node) => node.id === nodeId)?.data.type !== 'ai-text') {
+    if (context.kind !== 'canvas' || context.canvasId !== store.currentProjectId || confirmedRestart) {
+      throw new Error('原媒体任务或画布已变化，未重新提交');
+    }
+    return;
+  }
+  const tasks = loadAll().filter((item) => item.projectId === store.currentProjectId);
+  const task = tasks.find((item) => item.nodeId === nodeId);
+  if (confirmedRestart && !matchesReceipt(confirmedRestart, task)) throw new Error('原任务已变化，未重新提交');
+  if (!task) {
+    const batch = tasks.find((item) => !item.terminalFailure && item.nodeType === 'ai-image'
+      && ownedTaskNodeIds(item, store.nodes, tasks).has(nodeId));
+    if (batch) {
+      if (batch.mediaSubmissionUncertain || batch.runninghubSubmissionUncertain || !batch.submitted || !batch.taskId) {
+        throw new MediaTaskPausedError(receiptForTask(batch), 'submit_unknown');
+      }
+      throw new Error('此图片属于尚未交付的批次，请先从原节点继续取回，未重新生成');
+    }
+    return;
+  }
   if (task.terminalFailure) { removeFailedMediaTask(receiptForTask(task)); return; }
-  if (!isRecoverableMediaTask(task)) return;
-  if (!task.taskId || !task.submitted || task.mediaSubmissionUncertain || task.mediaRecoveryState === 'submit_unknown') {
+  const cloud = task.taskType === 'runninghub-workflow' || task.taskType === 'runninghub-model' || task.taskType === 'workflow-api';
+  if (!isRecoverableMediaTask(task) && !cloud) throw new Error('该节点仍有未交付的生成任务，请先核对原任务');
+  if (!task.taskId || !task.submitted || task.mediaSubmissionUncertain || task.runninghubSubmissionUncertain || isUnavailableLocalResult(task)
+    || task.runninghubRecoveryState === 'submit_unknown' || task.workflowApi?.state === 'submit_unknown' || task.mediaRecoveryState === 'submit_unknown') {
     throw new MediaTaskPausedError(receiptForTask(task), 'submit_unknown');
+  }
+  if (cloud && !(task.nodeType === 'ai-video' && task.videoRecoveryState === 'paused' && isRecoverableVideoTask(task))) {
+    throw new Error('该节点仍有未交付的云任务，请先继续取回原任务');
+  }
+  if (!confirmedRestart || task.nodeType === 'ai-video' && (task.videoRecoveryState !== 'paused' || !isRecoverableVideoTask(task))) {
+    throw new Error('该节点仍有未交付的生成任务，请先继续查询');
   }
   if (task.nodeType === 'ai-video') { prepareVideoNodeGeneration(nodeId); return; }
   if (!task.mediaRecoveryState) throw new Error('该节点仍有未交付的生成任务，请先继续查询');
@@ -1415,11 +1766,16 @@ export function prepareMediaNodeGeneration(nodeId: string): void {
   if (!source) return;
   const recoveryNodeId = generateId();
   const placement = derivedNodePlacement(source);
-  const retainedCandidate = task.nodeType === 'ai-image' && (task.expectedImageOutputs ?? 1) > 1
+  const retainedCandidate = task.nodeType === 'ai-image' && Math.max(task.expectedImageOutputs ?? 1, task.batchCount ?? 1) > 1
+    && isMediaTargetAvailable(task, source.data)
     && source.data.artifactId === imageBatchArtifactId(receiptForTask(task), 0) && Boolean(source.data.imageUrl);
   const originalTasks = loadAll();
   saveAll(originalTasks.map((item) => item.nodeId === nodeId && item.projectId === task.projectId
-    ? { ...item, nodeId: recoveryNodeId,
+    ? { ...item, nodeId: recoveryNodeId, deliveredNodeStamp: undefined,
+      mediaTargetStamp: retainedCandidate ? mediaOutputStamp(source.data) : 'empty',
+      imageBatchSlots: item.imageBatchSlots?.map((slot, index) => index ? slot : {
+        nodeId: recoveryNodeId, stamp: retainedCandidate ? mediaOutputStamp(source.data) : 'empty',
+      }),
       ...(task.nodeType === 'ai-image' && (task.expectedImageOutputs ?? 1) > 1
         ? { imageOutputNodeIds: [...new Set([...(item.imageOutputNodeIds ?? []), nodeId])] } : {}),
       mediaContext: item.mediaContext
@@ -1430,6 +1786,7 @@ export function prepareMediaNodeGeneration(nodeId: string): void {
       data: { ...source.data, label: `${source.data.label} · 待恢复`, displayId: getNextDisplayId(store.nodes),
         status: 'idle', error: undefined,
         ...(!retainedCandidate ? { imageUrl: undefined, audioUrl: undefined, thumbnailUrl: undefined,
+          videoUrl: undefined, artifactId: undefined, assetId: undefined, relativePath: undefined,
           output: undefined, sourceUrl: undefined, filePath: undefined } : {}),
         mediaTaskState: task.mediaRecoveryState === 'delivery_pending' ? 'delivery_pending' : 'paused', mediaTaskStage: undefined } }]);
   } catch (error) { saveAll(originalTasks); throw error; }
@@ -1469,7 +1826,17 @@ function inferLegacyProviderConfigId(task: LegacyPendingTask): string | undefine
 
 function sanitizePendingTask(task: LegacyPendingTask): PendingTask {
   const { baseUrl: legacyBaseUrl, comfyQueryHttpStatus, comfyOutputFile, comfyTextOutputNodeIds, mediaDownloadAccess, resultUrls, mediaFailureDiagnostic, terminalFailure,
-    imageOutputNodeIds, imageOutputCountRange, credentialProof, ...safeTask } = task;
+    imageOutputNodeIds, imageOutputCountRange, imageBatchSlots, imageTaskIndexes, deliveredNodeStamp, mediaHistoryPending,
+    stagedMediaCount, stagedMediaResults, credentialProof, ...safeTask } = task;
+  const validStamp = (stamp: unknown) => typeof stamp === 'string' && /^(empty|[a-f0-9]{1,8}-[a-f0-9]{1,8})$/.test(stamp);
+  const validTaskIndexes = task.nodeType === 'ai-image' && Array.isArray(imageTaskIndexes)
+    && imageTaskIndexes.length === task.taskIds?.length && imageTaskIndexes.length > 0
+    && imageTaskIndexes.every((index, i) => Number.isInteger(index) && index >= 0
+      && index < Math.min(task.batchCount ?? 1, MAX_IMAGE_LAYER_COUNT) && (!i || index > imageTaskIndexes[i - 1]));
+  const validSlots = task.nodeType === 'ai-image' && Array.isArray(imageBatchSlots) && imageBatchSlots[0]?.nodeId === task.nodeId
+    && imageBatchSlots.length <= MAX_IMAGE_LAYER_COUNT && imageBatchSlots.every((slot) =>
+      typeof slot?.nodeId === 'string' && !!slot.nodeId && slot.nodeId.length <= 512 && validStamp(slot.stamp))
+    && new Set(imageBatchSlots.map((slot) => slot.nodeId)).size === imageBatchSlots.length;
   delete safeTask.apiKey;
   const providerConfigId = inferLegacyProviderConfigId(task);
   const parameters = sanitizeMediaParameters(task.mediaContext?.parameters);
@@ -1494,6 +1861,13 @@ function sanitizePendingTask(task: LegacyPendingTask): PendingTask {
     ...(textOutputNodeIds.length ? { comfyTextOutputNodeIds: textOutputNodeIds } : {}),
     ...(isImageOutputCountRange(imageOutputCountRange) ? { imageOutputCountRange } : {}),
     ...(migratedImageNodes.length ? { imageOutputNodeIds: migratedImageNodes } : {}),
+    ...(validStamp(deliveredNodeStamp) && deliveredNodeStamp !== 'empty' ? { deliveredNodeStamp } : {}),
+    ...(stagedMediaResults === true ? { stagedMediaResults: true as const,
+      ...(typeof stagedMediaCount === 'number' && Number.isInteger(stagedMediaCount) && stagedMediaCount >= 1 && stagedMediaCount <= 32
+        ? { stagedMediaCount } : {}) } : {}),
+    ...(validTaskIndexes ? { imageTaskIndexes: [...imageTaskIndexes] } : {}),
+    ...(mediaHistoryPending === true && validStamp(deliveredNodeStamp) && deliveredNodeStamp !== 'empty' ? { mediaHistoryPending: true } : {}),
+    ...(validSlots ? { imageBatchSlots: imageBatchSlots.map(({ nodeId, stamp }) => ({ nodeId, stamp })) } : {}),
     ...(sanitizeMediaFailureDiagnostic(mediaFailureDiagnostic) ? { mediaFailureDiagnostic: sanitizeMediaFailureDiagnostic(mediaFailureDiagnostic) } : {}),
     ...(terminalFailure === true ? { terminalFailure: true as const } : {}),
     ...(task.taskType === 'comfyui' && legacyBaseUrl ? { baseUrl: legacyBaseUrl } : {}),
@@ -1501,6 +1875,7 @@ function sanitizePendingTask(task: LegacyPendingTask): PendingTask {
     ...(task.mediaContext ? { mediaContext: { projectId: task.projectId,
       conversationId: task.mediaContext.conversationId, messageId: task.mediaContext.messageId,
       deliveryMode: task.mediaContext.deliveryMode, canvasNodeId: task.mediaContext.canvasNodeId, modelId: task.mediaContext.modelId,
+      pluginDelivery: sanitizePluginDelivery(task.mediaContext.pluginDelivery),
       ...(sanitizeEditorTransition(task.mediaContext.editorTransition) ? { editorTransition: sanitizeEditorTransition(task.mediaContext.editorTransition) } : {}),
       ...(parameters ? { parameters } : {}) } } : {}),
   };
@@ -1510,19 +1885,29 @@ function updateMediaTaskSnapshot(tasks: PendingTask[], serialized: string | null
   const snapshot = runtime.mediaTaskSnapshot;
   if (snapshot.serialized === serialized) return;
   snapshot.serialized = serialized;
+  for (const [nodeId, pause] of videoPauses) {
+    if (!tasks.some((task) => matchesReceipt(task, pause.receipt) && mayQueryVideo(task))) videoPauses.delete(nodeId);
+  }
   const key = (task: MediaTaskReceipt) => JSON.stringify([task.projectId, task.nodeId, task.attemptId]);
   const previous = new Map(snapshot.tasks.map((task) => [key(task), task]));
   const next = tasks.map((task): MediaTaskSnapshot => {
+    const pause = videoPauses.get(task.nodeId);
+    const diagnostic = pause && matchesReceipt(task, pause.receipt) ? { kind: pause.reason } : task.mediaFailureDiagnostic;
+    const context = task.mediaContext ?? task.runninghubMessage ?? task.workflowApiMessage;
+    const cloudState = task.workflowApi?.state ?? task.runninghubRecoveryState;
     const view: MediaTaskSnapshot = {
       projectId: task.projectId, nodeId: task.nodeId, taskId: task.taskId, attemptId: task.attemptId,
-      submitted: task.submitted, mediaRecoveryState: task.mediaRecoveryState,
+      submitted: task.submitted, mediaRecoveryState: task.mediaRecoveryState ?? (cloudState === 'save_pending' ? 'delivery_pending'
+        : cloudState === 'submit_unknown' ? 'submit_unknown' : undefined),
       taskType: task.taskType,
-      mediaSubmissionUncertain: task.mediaSubmissionUncertain, expectedImageOutputs: task.expectedImageOutputs,
+      ...(task.nodeType === 'ai-video' && diagnostic ? { mediaFailureDiagnostic: Object.freeze({ ...diagnostic }) } : {}),
+      mediaSubmissionUncertain: task.mediaSubmissionUncertain ?? task.runninghubSubmissionUncertain, expectedImageOutputs: task.expectedImageOutputs,
       ...(task.imageOutputCountRange ? { imageOutputCountRange: Object.freeze({ ...task.imageOutputCountRange }) } : {}),
       ...(task.terminalFailure ? { terminalFailure: true as const } : {}),
-      ...(task.mediaContext ? { mediaContext: Object.freeze({ conversationId: task.mediaContext.conversationId,
-        messageId: task.mediaContext.messageId,
-        ...(task.mediaContext.editorTransition ? { editorTransition: Object.freeze({
+      ...(context ? { mediaContext: Object.freeze({ conversationId: context.conversationId,
+        messageId: context.messageId,
+        ...(task.mediaContext?.pluginDelivery ? { pluginDelivery: Object.freeze({ ...task.mediaContext.pluginDelivery }) } : {}),
+        ...(task.mediaContext?.editorTransition ? { editorTransition: Object.freeze({
           anchorNodeId: task.mediaContext.editorTransition.anchorNodeId, requestId: task.mediaContext.editorTransition.requestId,
           ...(task.mediaContext.editorTransition.delivered ? { delivered: true as const } : {}),
         }) } : {}) }) } : {}),
@@ -1607,12 +1992,18 @@ export function saveAll(tasks: PendingTask[]): void {
   let raw: string | null;
   try { raw = localStorage.getItem(STORAGE_KEY); }
   catch { throw new PendingMediaTaskSourceError('MEDIA_PENDING_SOURCE_UNAVAILABLE'); }
-  parseLegacyPendingTaskSource(raw);
+  const previous = parseLegacyPendingTaskSource(raw);
   parseLegacyPendingTaskSource(JSON.stringify(tasks));
   const sanitized = tasks.map(sanitizePendingTask);
   const serialized = JSON.stringify(sanitized);
   try { localStorage.setItem(STORAGE_KEY, serialized); }
   catch { throw new PendingMediaTaskSourceError('MEDIA_PENDING_SOURCE_UNAVAILABLE'); }
+  for (const task of previous) {
+    if ((task.mediaContext?.pluginDelivery || ['workflow-api', 'runninghub-workflow', 'runninghub-model'].includes(task.taskType))
+      && !sanitized.some((next) => matchesReceipt(next, task))) releaseCloudOutputs(task);
+    if (task.stagedMediaResults && !sanitized.some((next) => next.projectId === task.projectId
+      && next.attemptId === task.attemptId && next.stagedMediaResults)) releaseStagedMedia(task);
+  }
   updateMediaTaskSnapshot(sanitized, serialized);
   runtime.mediaTaskListeners.forEach((listener) => listener());
   let changed = false;
@@ -1627,8 +2018,9 @@ export function saveAll(tasks: PendingTask[]): void {
 /** 保存一条待续任务（同一 nodeId 会覆盖旧记录） */
 export function savePendingTask(task: PendingTask): MediaTaskReceipt {
   const mediaContext = task.mediaContext ?? runtime.mediaTaskContexts.get(task.nodeId);
+  const reservation = mediaContext && hostReservations.get(mediaContext);
   task = { ...task, projectId: mediaContext?.projectId ?? task.projectId,
-    attemptId: task.attemptId ?? generateId(), mediaContext };
+    attemptId: task.attemptId ?? reservation?.attemptId ?? generateId(), mediaContext };
   // 这些 Provider 在建立此占位后才提交远端异步任务。旧队列没有新画布代际，
   // 在提交前明确拒绝，不要留下无法恢复的付费任务；同步结果和本地 Comfy 保持原路径。
   const state = useAppStore.getState();
@@ -1644,8 +2036,22 @@ export function savePendingTask(task: PendingTask): MediaTaskReceipt {
   if (!task.submitted && knownAsync && nativeTarget) {
     throw new Error('新项目暂不支持异步媒体任务恢复，未提交请求');
   }
+  const original = state.currentProjectId === task.projectId
+    ? state.nodes.find((entry) => entry.id === (mediaContext?.canvasNodeId ?? task.nodeId)) : undefined;
+  if (original && !task.mediaTargetStamp) task.mediaTargetStamp = mediaOutputStamp(original.data);
+  const targets = task.nodeType === 'ai-image' && imageBatchSubmissionTargets(task.projectId, task.nodeId);
+  if (targets && original) task.imageBatchSlots = targets.map((nodeId) => ({
+    nodeId, stamp: mediaOutputStamp(state.nodes.find((node) => node.id === nodeId)?.data ?? {}),
+  }));
   task = sanitizePendingTask(task);
-  const tasks = loadAll().filter((t) => t.nodeId !== task.nodeId || t.projectId !== task.projectId);
+  const previous = loadAll();
+  if (!task.submitted && previous.some((item) => item.nodeId === task.nodeId
+    && item.projectId === task.projectId && !item.terminalFailure
+    && !(reservation && matchesReceipt(item, reservation) && !item.submitted))) {
+    throw new Error('此节点已有未交付或待核对的任务，未重新提交');
+  }
+  if (mediaContext && reservation) hostReservations.delete(mediaContext);
+  const tasks = previous.filter((t) => t.nodeId !== task.nodeId || t.projectId !== task.projectId);
   if (task.nodeType === 'ai-video') {
     const startedAt = task.videoGenerationStartedAt
       ?? useAppStore.getState().nodes.find((node) => node.id === task.nodeId)?.data.generationStartedAt;
@@ -1654,22 +2060,38 @@ export function savePendingTask(task: PendingTask): MediaTaskReceipt {
   }
   tasks.push(task);
   saveAll(tasks);
+  if (previous.some((item) => item.nodeId === task.nodeId && item.projectId === task.projectId
+    && isRelayVideoTask(item) && !matchesReceipt(item, task))) stopVideoAutoResume(task.nodeId, task.projectId);
   notifyMediaReceipt(task);
   return receiptForTask(task);
 }
 
+/** 项目副本可能连尝试 ID 都相同。缺少项目身份的旧回调只允许命中唯一一条。 */
+function pendingMutationIndex(tasks: PendingTask[], nodeId: string, taskId?: string, attemptId?: string, projectId?: string): number {
+  const owner = projectId ?? (attemptId === undefined
+    ? runtime.mediaTaskContexts.get(nodeId)?.projectId ?? useAppStore.getState().currentProjectId : undefined);
+  let found = -1;
+  for (const [index, task] of tasks.entries()) {
+    if (task.nodeId !== nodeId || owner && task.projectId !== owner) continue;
+    if ((projectId !== undefined || attemptId !== undefined) && task.attemptId !== attemptId) continue;
+    if (found !== -1) return -1;
+    found = index;
+  }
+  return found !== -1 && (taskId === undefined || tasks[found].taskId === taskId) ? found : -1;
+}
+
 /** 更新已保存的待续任务（如回填 taskId） */
-export function updatePendingTask(nodeId: string, patch: Partial<PendingTask>, expectedTaskId?: string, expectedAttemptId?: string): MediaTaskReceipt | undefined {
+export function updatePendingTask(nodeId: string, patch: Partial<PendingTask>, expectedTaskId?: string, expectedAttemptId?: string,
+  expectedProjectId?: string): MediaTaskReceipt | undefined {
   const tasks = loadAll();
-  const candidates = tasks.filter((task) => task.nodeId === nodeId);
-  const projectId = runtime.mediaTaskContexts.get(nodeId)?.projectId ?? useAppStore.getState().currentProjectId;
-  const idx = tasks.findIndex((task) => task.nodeId === nodeId
-    && (expectedAttemptId !== undefined ? task.attemptId === expectedAttemptId
-      : candidates.length === 1 || task.projectId === projectId));
+  const idx = pendingMutationIndex(tasks, nodeId, expectedTaskId, expectedAttemptId, expectedProjectId);
   if (idx === -1) return;
-  if (expectedTaskId !== undefined && tasks[idx].taskId !== expectedTaskId) return;
-  if (expectedAttemptId !== undefined && tasks[idx].attemptId !== expectedAttemptId) return;
   const previous = tasks[idx];
+  const pause = videoPauses.get(nodeId);
+  if (pause && matchesReceipt(previous, pause.receipt)) {
+    videoPauses.delete(nodeId);
+    runtime.mediaTaskSnapshot.serialized = undefined;
+  }
   tasks[idx] = { ...previous, ...patch, nodeId: previous.nodeId, projectId: previous.projectId, attemptId: previous.attemptId };
   const outcome = runtime.mediaResumeOutcomes.get(JSON.stringify([previous.projectId, previous.nodeId]));
   if (outcome && matchesReceipt(previous, outcome.receipt)) outcome.receipt = receiptForTask(tasks[idx]);
@@ -1679,30 +2101,23 @@ export function updatePendingTask(nodeId: string, patch: Partial<PendingTask>, e
 }
 
 /** 移除一条待续任务（轮询完成/失败/取消时调用） */
-export function removePendingTask(nodeId: string, expectedTaskId?: string, expectedAttemptId?: string): void {
+export function removePendingTask(nodeId: string, expectedTaskId?: string, expectedAttemptId?: string,
+  expectedProjectId?: string): void {
   const pollingProjectId = runtime.mediaTaskContexts.get(nodeId)?.projectId ?? runtime.pollingProjects.get(nodeId)
     ?? useAppStore.getState().currentProjectId;
   if (pollingProjectId && runtime.stoppedProjectIds.has(pollingProjectId)) return;
   const tasks = loadAll();
-  const candidates = tasks.filter((task) => task.nodeId === nodeId);
-  const contextProjectId = runtime.mediaTaskContexts.get(nodeId)?.projectId ?? useAppStore.getState().currentProjectId;
-  const task = candidates.find((item) => expectedAttemptId !== undefined ? item.attemptId === expectedAttemptId
-    : candidates.length === 1 || item.projectId === contextProjectId);
-  if (expectedTaskId !== undefined && task?.taskId !== expectedTaskId) return;
-  if (expectedAttemptId !== undefined && task?.attemptId !== expectedAttemptId) return;
-  if (task && runtime.stoppedProjectIds.has(task.projectId)) return;
+  const task = tasks[pendingMutationIndex(tasks, nodeId, expectedTaskId, expectedAttemptId, expectedProjectId)];
+  if (!task || runtime.stoppedProjectIds.has(task.projectId)) return;
   const currentProjectId = useAppStore.getState().currentProjectId;
 
   // 后台请求可能在用户切换到其他项目后才结束。此时不能删除原项目的
   // pending 记录，否则切回去时 loading 节点会被当作孤立任务。
-  if (task && currentProjectId && task.projectId !== currentProjectId) {
-    return;
-  }
+  if (currentProjectId && task.projectId !== currentProjectId) return;
 
-  if (!task) return;
-  if (task.mediaContext?.editorTransition && (task.submitted || task.mediaSubmissionUncertain
+  if ((task.mediaContext?.editorTransition || task.mediaContext?.pluginDelivery) && (task.submitted || task.mediaSubmissionUncertain
     || task.runninghubSubmissionUncertain || task.mediaRecoveryState === 'submit_unknown')) return;
-  saveAll(tasks.filter((item) => !matchesReceipt(item, receiptForTask(task))));
+  saveAll(tasks.filter((item) => !matchesReceipt(item, task)));
   runtime.runninghubMessageWaiters.get(nodeId)?.();
   runtime.runninghubMessageWaiters.delete(nodeId);
   runtime.workflowApiMessageWaiters.get(nodeId)?.();
@@ -1717,18 +2132,23 @@ export function clearProjectTasks(projectId: string): void {
 
 /** 获取指定项目的所有待续任务 */
 export function getPendingTasksForProject(projectId: string): PendingTask[] {
-  return loadAll().filter((t) => t.projectId === projectId);
+  const tasks = loadAll().filter((t) => t.projectId === projectId);
+  for (const task of tasks) {
+    const pause = videoPauses.get(task.nodeId);
+    if (pause && matchesReceipt(task, pause.receipt) && mayQueryVideo(task)) task.mediaFailureDiagnostic = { kind: pause.reason };
+  }
+  return tasks;
 }
 
 export function getBatchTaskNodeIds(
   task: PendingTask,
   nodes: ReadonlyArray<{ id: string; data: BaseNodeData }>,
 ): string[] {
+  if (task.imageBatchSlots) return task.imageBatchSlots.map((slot) => slot.nodeId);
   if (task.nodeType !== 'ai-image' || (task.batchCount ?? 1) <= 1) return [task.nodeId];
   const sourceNode = nodes.find((node) => node.id === task.nodeId);
   const batchGroupId = sourceNode?.data.batchGroupId;
   if (!batchGroupId) return [task.nodeId];
-  return nodes
-    .filter((node) => node.id === task.nodeId || node.data.batchGroupId === batchGroupId)
-    .map((node) => node.id);
+  return [task.nodeId, ...nodes.filter((node) => node.id !== task.nodeId && node.data.batchGroupId === batchGroupId)
+    .map((node) => node.id)].slice(0, task.batchCount);
 }

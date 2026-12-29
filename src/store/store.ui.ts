@@ -9,6 +9,8 @@ import type { AssetImageRecord, AssetImageSaveInput } from '../types/assetImage'
 import type { AppUpdateProgress } from '../services/updateService';
 import type { ComfyNodeProgress } from '../types/comfyProgress';
 import type { CharacterLibraryOpenRequest } from '../types/dramaAssets';
+import { readModel3D } from '../types/model3d';
+import type { CinemaBinding } from '../types/cinemaLibrary';
 import { isWsagentSharedImagesNode } from '../types/wsagentShared';
 import { removeDuplicateShotlistPhotography } from '../services/shotlistPromptService';
 
@@ -17,7 +19,18 @@ export type { ComfyNodeProgress, ComfyNodeProgressStage } from '../types/comfyPr
 export type SettingsTab = 'general' | 'appearance' | 'files' | 'api' | 'shortcuts' | 'comfyui' | 'storage' | 'plugins' | 'mcp' | 'seedling' | 'external-agents';
 export const NEW_API_KEY_CONNECTION_ID = '__new__';
 
+export interface ModelStudioRequest {
+  nodeId?: string;
+  projectId: string;
+  selection?: CinemaBinding;
+  jobs?: boolean;
+  newShape?: boolean;
+  importing?: boolean;
+}
+
 export interface UISlice {
+  modelStudio: ModelStudioRequest | null;
+  setModelStudio: (request: ModelStudioRequest | null) => void;
   recentAssetsRevision: number;
   markAssetUsed: (file: Pick<AssetFileEntry, 'path' | 'assetId'>) => Promise<boolean>;
   /** 当前运行期入口请求，不进入项目或配置持久化。 */
@@ -121,6 +134,8 @@ export interface UISlice {
 export const createUISlice: StateCreator<AppState, [], [], UISlice> = (set, get) => ({
   recentAssetsRevision: 0,
   assetsPanelRequest: null,
+  modelStudio: null,
+  setModelStudio: (modelStudio) => set({ modelStudio }),
   markAssetUsed: async (file) => {
     try {
       const { markRecentAssetUsed } = await import('../services/fs/recentAssets');
@@ -204,6 +219,13 @@ export const createUISlice: StateCreator<AppState, [], [], UISlice> = (set, get)
   openNodeDialog: (nodeId, position) => {
     const state = get();
     const node = state.nodes.find((item) => item.id === nodeId);
+    if (node?.data.type === 'ai-3d') {
+      if (state.currentProjectId && state.projectLoadStatus === 'ready') {
+        set({ activeNodeId: null, dialogPosition: null, pendingPresetAction: null,
+          modelStudio: { projectId: state.currentProjectId, nodeId, selection: readModel3D(node.data.model3d)?.binding } });
+      }
+      return;
+    }
     // 宫格与 WSAGENT 互联节点各自处理节点操作，所有入口共用此边界。
     if (node?.type === 'ai-storyboard' || node?.data.type === 'ai-storyboard' || isWsagentSharedImagesNode(node?.data)) {
       set({ activeNodeId: null, dialogPosition: null, pendingPresetAction: null });

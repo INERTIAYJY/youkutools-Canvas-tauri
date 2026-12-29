@@ -2,6 +2,8 @@
  * projectTools — 回归测试：project tools registration。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ProjectSettings } from '../../../src/types';
+import type { CanvasContext } from '../../../src/types/project';
 import { registerProjectAgentTools } from '../../../src/services/chat/tools/projectTools';
 import {
   clearAgentToolRegistryForTests,
@@ -11,6 +13,9 @@ import {
 } from '../../../src/services/chat/toolRegistry';
 import { useAppStore } from '../../../src/store/useAppStore';
 import { validateAgentToolInput } from '../../../src/services/chat/agentToolSchemas';
+import {
+  normalizeProjectSettings, PROJECT_IMAGE_ASPECT_RATIOS, PROJECT_IMAGE_SIZES, PROJECT_VIDEO_ASPECT_RATIOS, PROJECT_VIDEO_RESOLUTIONS,
+} from '../../../src/services/projectSettingsService';
 import {
   MCP_GLOBAL_TOOL_NAMES,
   MCP_SETTINGS_CONVERSATION_ID,
@@ -110,6 +115,31 @@ describe('project tools registration', () => {
     expect(internalTools.some((tool) => tool.id === 'project_delete')).toBe(false);
     expect(mcpTools.some((tool) => tool.id === 'project_switch')).toBe(true);
     expect(mcpTools.some((tool) => tool.id === 'project_delete')).toBe(true);
+  });
+
+  it.each([
+    ['imageSize', '8K'], ['imageSize', '4k'], ['imageAspectRatio', '47:19'],
+    ['videoAspectRatio', '自适应'], ['videoResolution', '4K'],
+    ['videoDuration', 1], ['videoDuration', 16], ['videoDuration', 600], ['videoDuration', 2.5],
+  ] as const)('rejects invalid generation.%s = %s before applying any project settings', (key, value) => {
+    const schema = getAgentTool('project_update_settings')!.inputSchema;
+    expect(validateAgentToolInput(schema, {
+      settings: { defaultModels: { audio: 'general/other' }, generation: { [key]: value } },
+    }).valid).toBe(false);
+  });
+
+  it('accepts project generation choices and retains explicit clears for optional strings', () => {
+    const schema = getAgentTool('project_update_settings')!.inputSchema;
+    const choices = {
+      imageSize: [...PROJECT_IMAGE_SIZES, ''], imageAspectRatio: [...PROJECT_IMAGE_ASPECT_RATIOS, ''],
+      videoAspectRatio: [...PROJECT_VIDEO_ASPECT_RATIOS, ''], videoResolution: PROJECT_VIDEO_RESOLUTIONS,
+      videoDuration: [2, 15],
+    };
+    for (const [key, options] of Object.entries(choices)) {
+      for (const value of options) {
+        expect(validateAgentToolInput(schema, { settings: { generation: { [key]: value } } }).valid).toBe(true);
+      }
+    }
   });
 
   it('rejects local style-reference paths and arbitrary project setting fields', () => {
@@ -330,6 +360,141 @@ describe('project write tools', () => {
       errorCode: 'PROJECT_NAME_REQUIRED',
     });
     expect(createProject).not.toHaveBeenCalled();
+  });
+
+  describe('项目设置的单次交付上下文', () => {
+    const before: CanvasContext = { kind: 'canvas', schemaVersion: 2, modelGeneration: 1,
+      runtimeEpoch: 'before', projectId: 'owner', projectEpoch: 7, canvasId: 'project-1',
+      canvasEpoch: 4, canvasRevision: 3, episodeId: null };
+    const after = { ...before, runtimeEpoch: 'after', projectEpoch: 8 };
+
+    function save(from: CanvasContext, to: CanvasContext, options: {
+      context?: Partial<AgentToolContext>; success?: boolean; episodeRevision?: number; switching?: boolean;
+    } = {}) {
+      const projects = (canvas: CanvasContext, episodeRevision: number) => useAppStore.getState().projects.map((item) =>
+        item.id === canvas.canvasId ? { ...item, nativeView: { projectId: canvas.projectId, canvasId: item.id,
+          episodeId: canvas.episodeId, episodeRevision, episodeContentRevision: 2 } } : item);
+      useAppStore.setState({
+        projects: projects(from, 5), projectExecutionContext: from,
+        updateProjectSettings: async () => {
+          useAppStore.setState({ projectExecutionContext: to, projects: projects(to, options.episodeRevision ?? 6),
+            switchingProjectName: options.switching ? '其他项目' : null });
+          return options.success ?? true;
+        },
+      });
+      return getAgentTool('project_update_settings')!.execute({
+        ...context(), projectScope: from, mcpSessionId: 'session', ...options.context,
+      }, { settings: { modelAutoRouting: true } });
+    }
+
+    it('只将本次普通工程保存后的新版本交给宿主', async () => {
+      const result = await save(before, after);
+      expect(result.status).toBe('success');
+      expect(result.projectSettingsDeliveryCanvas).toEqual(after);
+      expect(result.projectSettingsDeliveryCanvas).not.toBe(after);
+      expect(result.modelContent).not.toContain('runtimeEpoch');
+      expect(result.modelContent).not.toContain('session');
+      expect(before.projectEpoch).toBe(7);
+    });
+
+    it('分集设置只推进本集元数据版本，工程版本不变', async () => {
+      const episode = { ...before, episodeId: 'episode-a' };
+      const saved = { ...episode, runtimeEpoch: 'after' };
+      expect((await save(episode, saved)).projectSettingsDeliveryCanvas).toEqual(saved);
+      for (const revision of [5, 7]) {
+        expect((await save(episode, saved, { episodeRevision: revision })).projectSettingsDeliveryCanvas).toBeUndefined();
+      }
+    });
+
+    it.each([
+      { runtimeEpoch: 'before' }, { runtimeEpoch: undefined }, { modelGeneration: 0 },
+      { projectId: 'other' }, { projectEpoch: 7 }, { projectEpoch: 9 }, { canvasId: 'other' },
+      { canvasEpoch: 5 }, { canvasRevision: 4 }, { episodeId: 'other' },
+    ])('保存后身份或版本不符时不交接 %j', async (changed) => {
+      const result = await save(before, { ...after, ...changed });
+      expect(result.projectSettingsDeliveryCanvas).toBeUndefined();
+    });
+
+    it.each(['project', 'episode'] as const)('核对 %s 原请求和保存前活动画布，不改写原条件', async (kind) => {
+      const project = { kind: 'project', schemaVersion: 2, modelGeneration: 1, projectId: before.projectId,
+        projectEpoch: before.projectEpoch, runtimeEpoch: before.runtimeEpoch } as const;
+      const expected = kind === 'project' ? project : { ...project, kind: 'episode' as const,
+        episodeId: 'episode-a', episodeRevision: 5, episodeContentRevision: 2 };
+      const from = { ...before, episodeId: kind === 'project' ? null : 'episode-a' };
+      const to = { ...after, episodeId: from.episodeId, projectEpoch: from.episodeId ? from.projectEpoch : after.projectEpoch };
+      const typed = { projectScope: expected, executionContext: expected };
+      expect((await save(from, to, { context: typed })).projectSettingsDeliveryCanvas).toEqual(to);
+      expect(typed.projectScope.runtimeEpoch).toBe('before');
+      expect((await save(from, { ...to, canvasRevision: 4 }, { context: typed })).projectSettingsDeliveryCanvas).toBeUndefined();
+      expect((await save(from, to, { context: { ...typed, projectScope: { ...expected, runtimeEpoch: 'stale' } } }))
+        .projectSettingsDeliveryCanvas).toBeUndefined();
+      if (expected.kind === 'episode') {
+        expect((await save(from, to, { context: typed, episodeRevision: 7 })).projectSettingsDeliveryCanvas).toBeUndefined();
+        const stale = { ...expected, episodeContentRevision: 1 };
+        expect((await save(from, to, { context: { projectScope: stale, executionContext: stale } }))
+          .projectSettingsDeliveryCanvas).toBeUndefined();
+      }
+    });
+
+    it('原版本不再有效、普通对话、切换中、未换版本或保存失败都不交接', async () => {
+      for (const overrides of [{ projectScope: { ...before, runtimeEpoch: 'stale' } },
+        { executionContext: { ...before, canvasRevision: 1 } }, { conversationId: 'other' }, { mcpSessionId: undefined }]) {
+        expect((await save(before, after, { context: overrides })).projectSettingsDeliveryCanvas).toBeUndefined();
+      }
+      expect((await save(before, after, { switching: true })).projectSettingsDeliveryCanvas).toBeUndefined();
+      expect((await save(before, before)).projectSettingsDeliveryCanvas).toBeUndefined();
+      const failed = await save(before, after, { success: false });
+      expect(failed.status).toBe('error');
+      expect(failed.projectSettingsDeliveryCanvas).toBeUndefined();
+    });
+  });
+
+  function arrangeSavedSettings(initial: ProjectSettings) {
+    useAppStore.setState((state) => ({
+      projects: state.projects.map((item) => item.id === 'project-1' ? { ...item, settings: initial } : item),
+      updateProjectSettings: async (settings) => {
+        useAppStore.setState((current) => ({
+          projects: current.projects.map((item) => item.id !== 'project-1' ? item : {
+            ...item, settings: normalizeProjectSettings(settings),
+          }),
+        }));
+        return true;
+      },
+    }));
+  }
+
+  it.each(['', '   ', ' general/text-new '])('returns the saved project settings after changing the text model to %j', async (text) => {
+    arrangeSavedSettings({ ...useAppStore.getState().projects[0].settings, defaultModels: { text: 'general/old', image: 'general/keep' } });
+    const result = await getAgentTool('project_update_settings')!.execute(context(), { settings: { defaultModels: { text } } });
+    const reread = await getAgentTool('project_get')!.execute(context(), { projectId: 'project-1' });
+    expect(result.status).toBe('success');
+    const saved = JSON.parse(result.modelContent).settings;
+    expect(saved).toEqual(JSON.parse(reread.modelContent).settings);
+    expect(saved.defaultModels).toEqual({ image: 'general/keep', ...(text.trim() ? { text: text.trim() } : {}) });
+    expect(result.modelContent).not.toContain('filePath');
+  });
+
+  it.each([
+    { patch: { video: '新视频' }, expected: { video: '新视频' } },
+    { patch: { audio: '' }, expected: { audio: undefined } },
+    { patch: {}, expected: {} },
+  ])('keeps legacy prompt suffixes outside a partial update: $patch', async ({ patch, expected }) => {
+    const shared = { image: '旧后缀', text: '旧后缀', video: '旧后缀', audio: '旧后缀' };
+    arrangeSavedSettings({ promptSuffix: '旧后缀' });
+    const read = async () => JSON.parse((await getAgentTool('project_get')!.execute(context(), { projectId: 'project-1' })).modelContent);
+    const before = await read();
+    const result = await getAgentTool('project_update_settings')!.execute(context(), { settings: { promptSuffixes: patch } });
+    expect(result.status).toBe('success');
+    expect((await read()).settings.promptSuffixes).toEqual({ ...shared, ...expected });
+    expect(before.settings.promptSuffixes).toEqual(shared);
+    if ('audio' in patch) expect((await read()).settings.promptSuffixes).not.toHaveProperty('audio');
+    if (!Object.keys(patch).length) expect(useAppStore.getState().projects[0].settings).toEqual({ promptSuffix: '旧后缀' });
+  });
+
+  it('does not reapply the old suffix to a previously cleared field', async () => {
+    arrangeSavedSettings({ promptSuffix: '旧后缀', promptSuffixes: { image: '保留' } });
+    const result = await getAgentTool('project_update_settings')!.execute(context(), { settings: { promptSuffixes: { text: '文字' } } });
+    expect(JSON.parse(result.modelContent).settings.promptSuffixes).toStrictEqual({ image: '保留', text: '文字' });
   });
 
   it('deep-merges safe project settings and preserves private style reference state', async () => {

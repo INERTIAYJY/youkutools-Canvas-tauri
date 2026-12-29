@@ -64,6 +64,36 @@ beforeEach(() => {
   registerMediaAgentTools();
 });
 
+describe('native media model approval', () => {
+  const scope: CanvasContext = { kind: 'canvas', schemaVersion: 2, modelGeneration: 1,
+    projectId: 'owner', canvasId: context.projectId, episodeId: null, projectEpoch: 1, canvasEpoch: 1,
+    canvasRevision: 0, runtimeEpoch: 'qa-native' };
+
+  it.each(['image', 'video', 'audio'] as const)('waits for an explicit %s choice only in collaborative mode', (kind) => {
+    const definition = getAgentTool('media_generate')!;
+    const input = { kind, prompt: 'test', deliveryMode: 'chat', ...(kind === 'audio' ? { audioPurpose: 'speech' } : {}) };
+    for (const binding of [{ executionContext: scope }, { projectScope: scope }]) {
+      const native = { ...context, ...binding };
+      expect(evaluateAgentToolPolicy(definition, input, native)).toMatchObject({
+        outcome: 'require_approval', approvalKind: 'media_generation',
+      });
+      for (const mode of ['autonomous', 'plan'] as const) {
+        expect(evaluateAgentToolPolicy(definition, input, { ...native, mode }).outcome).toBe('deny');
+      }
+      const mcp = { ...native, conversationId: `mcp-control-${native.projectId}`, mcpSessionId: 'test' };
+      expect(evaluateAgentToolPolicy(definition, input, mcp).outcome).toBe('deny');
+      expect(evaluateAgentToolPolicy(definition, { ...input, modelRef: 'general/missing' }, native).outcome).toBe('deny');
+    }
+  });
+
+  it('still rejects incomplete audio inputs before asking for a model', () => {
+    const native = { ...context, projectScope: scope };
+    expect(evaluateAgentToolPolicy(getAgentTool('media_generate')!,
+      { kind: 'audio', prompt: 'test', deliveryMode: 'chat' }, native))
+      .toMatchObject({ outcome: 'deny', reason: expect.stringContaining('用途') });
+  });
+});
+
 describe('read-only pending task source', () => {
   it('does not migrate legacy storage during a query and refuses corrupted source without claiming no paid tasks', async () => {
     const query = getAgentTool('media_pending_tasks')!;
@@ -114,7 +144,7 @@ describe('keyed media operation progress', () => {
       id: imageBatchArtifactId(receipt, index), taskReceipt: receipt,
       url: `asset://mj-${index}.png`, sourceUrl: `https://private.example/mj-${index}`, filePath: `mj-${index}.png`,
     }));
-    savePendingTask({ ...receipt, nodeType: 'ai-image', provider: 'general', taskType: 'custom-protocol', submitted: true,
+    const submit = () => savePendingTask({ ...receipt, nodeType: 'ai-image', provider: 'general', taskType: 'custom-protocol', submitted: true,
       batchCount: 4, expectedImageOutputs: 4, resultUrls: artifacts.map((item) => item.sourceUrl),
       mediaContext: { projectId: 'project-1', conversationId: toolContext.conversationId,
         messageId: 'receipt-message', deliveryMode: 'message' } });
@@ -131,8 +161,10 @@ describe('keyed media operation progress', () => {
       await writes[index].promise;
       durableMessageIds.add(message.id);
     });
-    const generate = vi.spyOn(generationRuntime, 'runMediaGeneration').mockResolvedValue({ ...artifacts[0],
-      expectedOutputCount: 4, additionalResults: artifacts.slice(1) });
+    const generate = vi.spyOn(generationRuntime, 'runMediaGeneration').mockImplementation(async () => {
+      submit();
+      return { ...artifacts[0], expectedOutputCount: 4, additionalResults: artifacts.slice(1) };
+    });
     let settled = false;
     const running = definition.execute(toolContext, input).then((result) => { settled = true; return result; });
     try {
@@ -305,6 +337,43 @@ describe('keyed media operation progress', () => {
     vi.spyOn(generationRuntime, 'runMediaGeneration').mockResolvedValue({ ...artifact, persistence: 'failed' });
     expect(await definition.execute(toolContext, input)).toMatchObject({ status: 'success' });
     expect(progress).toHaveBeenLastCalledWith(context.taskId, expect.objectContaining({ phase: 'partial', mediaStage: 'generated', persistence: 'failed' }));
+  });
+
+  it('MCP 同消息在进度落盘中重入或交付后重放，均不重复生成或创建占位', async () => {
+    const { definition, toolContext, input, artifact } = keyedMedia();
+    let release!: () => void;
+    const saving = new Promise<void>((resolve) => { release = resolve; });
+    vi.spyOn(operationProgress, 'recordMcpOperationProgress').mockResolvedValue(undefined).mockReturnValueOnce(saving);
+    const generate = vi.spyOn(generationRuntime, 'runMediaGeneration').mockResolvedValue(artifact);
+    const count = useAppStore.getState().nodes.length;
+    const running = definition.execute(toolContext, input);
+    try {
+      await expect(definition.execute(toolContext, input)).resolves.toMatchObject({ errorCode: 'AGENT_MEDIA_SLOT_OCCUPIED' });
+      expect(generate).not.toHaveBeenCalled();
+    } finally { release(); }
+    expect(await running).toMatchObject({ status: 'success' });
+    await expect(definition.execute(toolContext, input)).resolves.toMatchObject({ errorCode: 'AGENT_MEDIA_SLOT_OCCUPIED' });
+    expect(generate).toHaveBeenCalledOnce();
+    expect(useAppStore.getState().nodes.length).toBe(count + 1);
+  });
+
+  it.each(['保留成功', '写入失败'])('普通助手顺序执行两次时先保存上一项，%s', async (phase) => {
+    const { definition, toolContext, input, artifact } = keyedMedia('chat');
+    useAppStore.setState({ agentTasks: [] });
+    const history = vi.spyOn(chatHistory, 'persistMessage').mockImplementation(async (card) => {
+      if (phase === '写入失败' && card.id === 'media-output-' + artifact.id) throw new Error('disk offline');
+    });
+    const generate = vi.spyOn(generationRuntime, 'runMediaGeneration').mockResolvedValueOnce(artifact)
+      .mockResolvedValueOnce({ ...artifact, id: 'second' });
+    expect(await definition.execute(toolContext, input)).toMatchObject({ status: 'success' });
+    const again = await definition.execute(toolContext, { ...input, prompt: '另一张图' });
+    const success = phase === '保留成功';
+    expect(again).toMatchObject({ status: success ? 'success' : 'error' });
+    expect(history).toHaveBeenCalledWith(expect.objectContaining({ id: 'media-output-' + artifact.id, mediaResult: artifact }),
+      context.projectId, toolContext.conversationId);
+    expect(generate).toHaveBeenCalledTimes(success ? 2 : 1);
+    const results = useAppStore.getState().messages.map((message) => message.mediaResult?.id);
+    expect(results).toEqual(success ? ['second', artifact.id] : [artifact.id]);
   });
 
   it('adds no metadata wait before ordinary no-key generation', async () => {
@@ -519,20 +588,40 @@ describe('原生媒体阶段恢复的effect边界', () => {
 });
 
 describe('media_generate display parameters', () => {
+  it.each(['image', 'video', 'audio'] as const)('按选中的 %s 连接和厂商默认地址审批，拒绝无地址的自定义连接', (kind) => {
+    useAppStore.setState((state) => ({ config: { ...state.config, providers: {
+      imported: { name: '导入', catalogId: 'google', apiKey: 'selected', baseUrl: '   ' },
+      other: { name: '其他', catalogId: 'google', apiKey: 'another', baseUrl: 'https://other.example' },
+    }, generalModels: [{ id: 'imported', name: '模型', modelId: 'test', category: kind, providerConfigId: 'imported' }] } }));
+    const tool = getAgentTool('media_generate')!;
+    const input = { kind, prompt: '山谷', deliveryMode: 'chat', modelRef: 'general/imported',
+      ...(kind === 'audio' ? { audioPurpose: 'speech' } : {}) };
+    const setAddress = (catalogId: string, baseUrl: string) => useAppStore.setState((state) => ({
+      config: { ...state.config, providers: { ...state.config.providers,
+        imported: { ...state.config.providers.imported, catalogId, baseUrl },
+      } },
+    }));
+    expect(tool.authorize?.(context, input).allowed).toBe(true);
+    setAddress('custom-openai', '   ');
+    expect(tool.authorize?.(context, input).allowed).toBe(false);
+    setAddress('custom-openai', ' https://gateway.example/v1 ');
+    expect(tool.authorize?.(context, input).allowed).toBe(true);
+  });
+
   it('同型号的万象分组以独立模型引用选择各自连接', async () => {
     useAppStore.setState((state) => ({ config: { ...state.config, providers: {
-      'relay-a': { name: 'A 组', catalogId: 'relayonapi', relayonGroup: 'image', apiKey: 'group-a-key', baseUrl: '' },
       'relay-b': { name: 'B 组', catalogId: 'relayonapi', relayonGroup: 'default', apiKey: 'group-b-key', baseUrl: 'https://relayonapi.com/v1' },
     }, generalModels: [
       { id: 'relay-a-image', name: 'Image', modelId: 'image-2.5-flare', category: 'image', providerConfigId: 'relay-a' },
       { id: 'relay-b-image', name: 'Image', modelId: 'image-2.5-flare', category: 'image', providerConfigId: 'relay-b' },
     ] } }));
     const tool = getAgentTool('media_generate')!;
+    vi.spyOn(chatHistory, 'persistMessage').mockResolvedValue(undefined);
     const common = { kind: 'image', prompt: '山谷', deliveryMode: 'chat' };
     expect(tool.authorize?.(context, { ...common, modelRef: 'general/relay-a-image' }).allowed).toBe(false);
     expect(tool.authorize?.(context, { ...common, modelRef: 'general/relay-b-image' }).allowed).toBe(true);
     useAppStore.setState((state) => ({ config: { ...state.config, providers: { ...state.config.providers,
-      'relay-a': { ...state.config.providers['relay-a'], baseUrl: 'https://relayonapi.com/v1' },
+      'relay-a': { name: 'A 组', catalogId: 'relayonapi', relayonGroup: 'image', apiKey: 'group-a-key', baseUrl: '' },
     } } }));
     useAppStore.setState({ messages: [{ id: 'relay-message', conversationId: context.conversationId,
       role: 'assistant', content: '', timestamp: 1, status: 'executing', agentTaskId: context.taskId }] });
@@ -969,6 +1058,28 @@ describe('media_generate display parameters', () => {
     if (prepared.ok) expect(prepared.prepared.input).toMatchObject({ modelRef: 'general/video-default' });
   });
 
+  it.each([
+    ['music', 'gpt-4o-mini-tts', 'flowmusic', '旁白'],
+    ['speech', 'flowmusic', 'gpt-4o-mini-tts', '配乐'],
+    ['music', 'gpt-4o-mini-tts', 'flowmusic', '开场'],
+  ] as const)('matches %s before ranking audio models by default and prompt (%s, %s, %s)', (audioPurpose, fallback, expected, prompt) => {
+    useAppStore.setState((state) => ({
+      config: { ...state.config, providers: { apimart: {
+        name: 'APIMart', apiKey: 'test-only-key', selectedModels: [
+          { id: 'gpt-4o-mini-tts', provider: 'apimart', category: 'audio', name: 'TTS', description: '旁白' },
+          { id: 'flowmusic', provider: 'apimart', category: 'audio', name: 'Music', description: '配乐' },
+        ],
+      } } },
+      projects: state.projects.map((project) => ({ ...project, settings: {
+        modelAutoRouting: true, defaultModels: { audio: `apimart/${fallback}` },
+      } })),
+    }));
+    const prepared = prepareAgentToolCall({
+      callId: 'auto-audio', toolId: 'media_generate', input: { kind: 'audio', prompt, deliveryMode: 'chat', audioPurpose },
+    }, { ...context, mode: 'autonomous' });
+    expect(prepared.ok && prepared.prepared.input).toMatchObject({ modelRef: `apimart/${expected}`, audioPurpose });
+  });
+
   it('autonomous routing ranks user model descriptions and overrides the default', () => {
     useAppStore.setState((state) => ({
       config: {
@@ -999,6 +1110,20 @@ describe('media_generate display parameters', () => {
 
     expect(prepared).toMatchObject({ ok: true });
     if (prepared.ok) expect(prepared.prepared.input).toMatchObject({ modelRef: 'general/video-anime' });
+  });
+
+  it.each([
+    [undefined, {}],
+    [{ videoAspectRatio: '16:9' }, { aspectRatio: '16:9' }],
+    [{ videoResolution: '720p' }, { resolution: '720p' }],
+    [{ videoDuration: 6 }, { duration: 6 }],
+  ] as const)('omits unset video defaults before schema validation for %j', (generation, expected) => {
+    useAppStore.setState((state) => ({
+      projects: state.projects.map((project) => ({ ...project, settings: { generation } })),
+    }));
+    const input = { kind: 'video', prompt: '生成视频', deliveryMode: 'chat' };
+    const prepared = prepareAgentToolCall({ callId: 'partial-video', toolId: 'media_generate', input }, context);
+    expect(prepared.ok && prepared.prepared.input).toStrictEqual({ ...input, ...expected });
   });
 
   it('locks project video defaults before approval and exposes them in the display', () => {

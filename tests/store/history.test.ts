@@ -69,8 +69,8 @@ vi.mock('../../src/services/pollManager', () => ({
 
 vi.mock('../../src/services/fs/trash', async (original) => ({
   ...await original<typeof import('../../src/services/fs/trash')>(),
-  stageDeletedNativeGeneratedImage: vi.fn(async () => true),
-  restoreNativeGeneratedImageFromTrash: vi.fn(async () => true),
+  stageDeletedNativeGeneratedMedia: vi.fn(async () => true),
+  restoreNativeGeneratedMediaFromTrash: vi.fn(async () => true),
 }));
 vi.mock('../../src/services/confirmDialog', () => ({ confirmAction: vi.fn(async () => false) }));
 
@@ -740,6 +740,29 @@ describe('automatic connection mentions', () => {
     useAppStore.getState().onConnect({ source: 'target', target: 'source', sourceHandle: 'left', targetHandle: 'right' });
     expect(targetPrompt()).toBe('@{source:source}');
     expect(useAppStore.getState().nodes[0].data.prompt).toBeUndefined();
+  });
+
+  it.each(['source-text', 'source-image', 'source-video', 'source-audio'] as const)('honors the mention setting in the original %s editor', (type) => {
+    const target = { ...node('target', { type, role: 'source', prompt: '保留描述', output: '原素材' }), type };
+    useAppStore.setState({ currentProjectId: 'p', nodes: [node('source'), node('other'), target] });
+    useAppStore.getState().openNodeDialog('target');
+    useAppStore.getState().onConnect({ source: 'target', target: 'source', sourceHandle: 'left', targetHandle: 'right' });
+    expect(targetPrompt()).toBe('保留描述 @{source:source}');
+    expect(useAppStore.getState().connectSelectedNodes(['source', 'other'], 'target', 'p')).toBe(1);
+    expect(useAppStore.getState().nodes.find((item) => item.id === 'target')).toMatchObject({
+      type, data: { type, role: 'source', prompt: '保留描述 @{source:source} @{other:other}', output: '原素材' },
+    });
+  });
+
+  it.each([false, true])('leaves original sources untouched when closed or disabled (open=%s)', (open) => {
+    useAppStore.setState((state) => ({
+      nodes: [node('source'), { ...node('target', { type: 'source-image', prompt: '原提示词' }), type: 'source-image' }],
+      config: { ...state.config, autoMentionOnConnect: !open },
+    }));
+    if (open) useAppStore.getState().openNodeDialog('target');
+    connect();
+    expect(targetPrompt()).toBe('原提示词');
+    expect(useAppStore.getState().edges).toHaveLength(1);
   });
 
   it.each(['ai-image', 'ai-video', 'ai-audio'] as const)('mentions later connections in an open %s source-node dialog', (type) => {

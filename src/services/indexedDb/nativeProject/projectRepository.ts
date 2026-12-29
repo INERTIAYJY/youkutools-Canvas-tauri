@@ -6,6 +6,7 @@ import type { ProjectSettings } from '../../../types';
 import type { CreationProfileSelection } from '../../../types/creationProfile';
 import type { AgentTeamProfile } from '../../../types/agentTeam';
 import type { ProjectModelTransferExchange } from '../../../types/projectModelTransfer';
+import type { NativeProjectImportJournal } from './transferRepository';
 import { configValuesEqual } from '../../configPatch';
 import { readNativeProjectExchange } from '../projectModelTransferRepository';
 import { validateProjectModelTransferAggregate } from '../projectModelBusinessRepository';
@@ -13,6 +14,43 @@ import { hasControlCharacters } from '../../../utils/controlCharacters';
 import { isProjectSnapshotDataUrl } from '../../projectSnapshotValidation';
 import { assertProjectModelProjectSettings, assertProjectModelSettingsPolicy, withProjectTextModel } from '../../projectModelSettings';
 import { nativeChatImagePaths } from '../../../utils/chatImageReference';
+import { reconcileSettledTransfer, withLegacyTransferClaim } from '../../projectStore/transferGuard';
+import { nativeImageMoveKey, nativeImageProcessFence, withFolderImageMoveFence } from '../../projectStore/namedImageMove';
+import {
+  ensureFolderRegistryLoaded,
+  isFolderStoreEnabled,
+  isRegisteredFolderProject,
+  resolveFolderProjectOwner,
+} from '../../projectStore/registryCache';
+import {
+  convertFolderProjectToSeries,
+  createFolderEpisode,
+  deleteFolderEpisode,
+  isRemovedFolderProject,
+  listFolderProjectIdentities,
+  listFolderRetiredIds,
+  readFolderCanvasPreviews,
+  readFolderEpisodeContent,
+  readFolderOutputHistoryTarget,
+  readFolderProjectAggregate,
+  readFolderProjectCapture,
+  readFolderProjectChatImagePaths,
+  readFolderProjectContent,
+  readFolderProjectSelection,
+  reorderFolderEpisodes,
+  saveFolderCanvasPreview,
+  saveFolderEpisodeContent,
+  saveFolderProjectContent,
+  saveFolderProjectTextModel,
+  saveFolderProjectView,
+  updateFolderEpisodeComposite,
+  updateFolderEpisodeMetadata,
+  updateFolderProjectMetadata,
+} from '../../projectStore/folderProjectRepository';
+
+function shouldUseFolderStore(options?: NativeProjectOptions): boolean {
+  return !options?.factory && isFolderStoreEnabled();
+}
 
 export const NATIVE_PROJECT_DATABASE_NAME = 'ai-canvas-native-projects-v2' as const;
 export const NATIVE_PROJECT_DATABASE_VERSION = 4 as const;
@@ -33,6 +71,7 @@ const MEDIA_TASK_INDEXES = {
 const EXCHANGE_INDEXES = { ...MEDIA_TASK_INDEXES, [NATIVE_ASSET_BY_PROJECT]: ['kind', 'record.projectId'] };
 export const TRANSFER_BY_PROJECT_PHASE = 'transferByProjectKindPhase';
 export const TRANSFER_BY_MODE_PHASE = 'transferByKindModePhase';
+export const NATIVE_PENDING_IMPORT_PHASES = ['prepared', 'media_publishing', 'media_ready', 'db_committed'] as const;
 const TRANSFER_INDEXES = {
   [TRANSFER_BY_PROJECT_PHASE]: ['projectId', 'kind', 'phase'],
   [TRANSFER_BY_MODE_PHASE]: ['kind', 'mode', 'phase'],
@@ -93,12 +132,6 @@ export function stringKeyPrefix(parts: readonly string[]): IDBKeyRange {
   return IDBKeyRange.bound([...parts], [...parts, []], false, true);
 }
 
-const nativeImageProcessFence = async (projectId: string, action: 'claim' | 'recover', nonce?: string) => {
-  const { invoke } = await import('@tauri-apps/api/core');
-  await invoke('relocate_native_named_image', { projectId, action, ...(nonce ? { nonce } : {}) });
-};
-
-const nativeImageMoveKey = (id: string) => 'native-named-image-move:' + id;
 type ImageMoveMarker = { operationId: string; kind: 'native-named-image-move-v1'; nonce: string;
   canvasId: string; placement?: 'working' | 'settled' | 'uncertain' };
 const settledNativeImageMoves = new Map<string, ImageMoveMarker>();
@@ -111,12 +144,12 @@ function isExactImageMoveMarker(value: ImageMoveMarker | undefined, projectId: s
 /** Call with the project's Web Lock held. Removing a positively settled
  * marker never increments revisions (the current live save already owns them). */
 async function removeSettledNativeImageMove(db: IDBDatabase, projectId: string, marker: ImageMoveMarker,
-  options: NativeProjectOptions): Promise<boolean> {
+  options: NativeProjectOptions, openingDirectory = false): Promise<boolean> {
   if (marker.placement !== 'settled' || !isNativeCanvasId(marker.canvasId)
     || !isExactImageMoveMarker(marker, projectId, marker.canvasId, marker.nonce)
     || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(marker.nonce)) return false;
   try { await nativeImageProcessFence(projectId, 'recover'); } catch { return false; }
-  return transact(db, 'readwrite', options, async (tx) => {
+  const cleared = await transact(db, 'readwrite', options, async (tx) => {
     const store = tx.objectStore(TRANSFER);
     const key = nativeImageMoveKey(projectId);
     const current = await request(store.get(key)) as ImageMoveMarker | undefined;
@@ -125,6 +158,8 @@ async function removeSettledNativeImageMove(db: IDBDatabase, projectId: string, 
     await request(store.delete(key));
     return true;
   }, [TRANSFER], true);
+  if (cleared && !openingDirectory) await reconcileSettledTransfer(projectId, options);
+  return cleared;
 }
 
 async function retrySettledNativeImageMove(projectId: string, options: NativeProjectOptions): Promise<void> {
@@ -166,7 +201,8 @@ async function invalidateAbandonedNativeImageMove(tx: IDBTransaction, projectId:
 /** Reopening may clear a marker only after proving no live owner. The
  * separate write-ahead locations survive process exit and are resolved by
  * the normal project hydrator regardless of which rename stage completed. */
-export async function recoverAbandonedNativeImageMove(projectId: string, options: NativeProjectOptions = {}): Promise<void> {
+export async function recoverAbandonedNativeImageMove(projectId: string, options: NativeProjectOptions = {},
+  mode: 'legacy' | 'directory-activation' = 'legacy'): Promise<void> {
   if (!isNativeProjectId(projectId) || typeof navigator === 'undefined' || !navigator.locks) return;
   const key = nativeImageMoveKey(projectId);
   await navigator.locks.request(key, { ifAvailable: true }, async (lock) => {
@@ -177,17 +213,19 @@ export async function recoverAbandonedNativeImageMove(projectId: string, options
       const marker = await transact(db, 'readonly', options, (tx) => request(tx.objectStore(TRANSFER).get(key)), [TRANSFER]) as ImageMoveMarker | undefined;
       if (!marker) return;
       if (marker.placement === 'settled') {
-        if (await removeSettledNativeImageMove(db, projectId, marker, options)) settledNativeImageMoves.delete(projectId);
+        if (await removeSettledNativeImageMove(db, projectId, marker, options, mode === 'directory-activation')) settledNativeImageMoves.delete(projectId);
         else settledNativeImageMoves.set(projectId, marker);
         return;
       }
-      if (marker.placement !== undefined) return;
+      // 目录接续已持有项目队列，不能在旧备份上推进画布版本或推定未证明的移动已经结束。
+      if (mode === 'directory-activation' || marker.placement !== undefined) return;
       // The Web Lock could have been released by a renderer crash while a
       // spawned Rust worker is still running. Native revocation is required.
       try { await nativeImageProcessFence(projectId, 'recover'); }
       catch { return; }
       await transact(db, 'readwrite', options, (tx) => invalidateAbandonedNativeImageMove(tx, projectId),
         [TRANSFER, CANVASES, REVISIONS], true);
+      await reconcileSettledTransfer(projectId, options);
     } finally { db.close(); }
   });
 }
@@ -200,6 +238,12 @@ export async function withNativeImageMoveFence<T>(projectId: string, canvasId: s
   work: (permit: NativeImageMovePermit) => Promise<T>, options: NativeProjectOptions = {}): Promise<T | undefined> {
   if (!isNativeProjectId(projectId) || !isNativeCanvasId(canvasId) || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0
     || typeof navigator === 'undefined' || !navigator.locks) return undefined;
+  if (shouldUseFolderStore(options)) {
+    await ensureFolderRegistryLoaded();
+    if (isRegisteredFolderProject(projectId)) {
+      return withFolderImageMoveFence(projectId, canvasId, expectedRevision, work, options.signal);
+    }
+  }
   const key = nativeImageMoveKey(projectId);
   const permit = Object.freeze({ projectId, nonce: crypto.randomUUID() });
   await retrySettledNativeImageMove(projectId, options);
@@ -211,7 +255,7 @@ export async function withNativeImageMoveFence<T>(projectId: string, canvasId: s
     try {
       await nativeImageProcessFence(projectId, 'claim', permit.nonce);
       nativeClaimed = true;
-      const owner = await transact(db, 'readwrite', options, async (tx) => {
+      const owner = await withLegacyTransferClaim(projectId, options, () => transact(db, 'readwrite', options, async (tx) => {
         const store = tx.objectStore(TRANSFER);
         // The exclusive lock proves no previous live owner, including when a
         // runtime exited after committing its placement but before cleanup.
@@ -223,7 +267,7 @@ export async function withNativeImageMoveFence<T>(projectId: string, canvasId: s
         if (revision?.changeRevision !== expectedRevision || canvas?.projectId !== projectId) return false;
         await request(store.add({ operationId: key, kind: 'native-named-image-move-v1', nonce: permit.nonce, canvasId, placement: 'working' } satisfies ImageMoveMarker));
         return true;
-      }, [TRANSFER, CANVASES, REVISIONS, EXCHANGE], true);
+      }, [TRANSFER, CANVASES, REVISIONS, EXCHANGE], true), { expectedRevision, onConflict: false });
       if (!owner) return undefined;
       let outcome: 'settled' | 'uncertain' = 'uncertain';
       try {
@@ -275,12 +319,18 @@ export async function assertNoPendingNativeSharedSync(tx: IDBTransaction, projec
 
 async function assertNativeProjectTransition(tx: IDBTransaction, projectId: string, exceptOperationId?: string,
   permit?: NativeImageMovePermit): Promise<void> {
+  const block = await readNativeProjectTransitionBlock(tx, projectId, exceptOperationId, permit);
+  if (block) fail(block);
+}
+
+export async function readNativeProjectTransitionBlock(tx: IDBTransaction, projectId: string, exceptOperationId?: string,
+  permit?: NativeImageMovePermit): Promise<string | undefined> {
   const transfer = tx.objectStore(TRANSFER);
   const lock = await request(transfer.get(nativeImageMoveKey(projectId))) as ImageMoveMarker | undefined;
   if (lock && (!permit || permit.projectId !== projectId || !lock.nonce || permit.nonce !== lock.nonce
     || lock.placement !== undefined && lock.placement !== 'working'))
-    return fail('project-named-image-relocation-pending');
-  if (permit && !lock) return fail('project-named-image-relocation-pending');
+    return 'project-named-image-relocation-pending';
+  if (permit && !lock) return 'project-named-image-relocation-pending';
   const byProject = transfer.index('projectId'), byPhase = transfer.index(TRANSFER_BY_PROJECT_PHASE);
   const inProject = IDBKeyRange.bound([projectId], [projectId + '\0'], false, true);
   const [total, indexed] = await Promise.all([request(byProject.count(projectId)), request(byPhase.count(inProject))]);
@@ -290,9 +340,9 @@ async function assertNativeProjectTransition(tx: IDBTransaction, projectId: stri
     // 旧库损坏或不完整记录可能未进入复合索引，保留原冻结判断。
     const rows = (await request(byProject.getAll(projectId)) as TransferGuardRow[])
       .filter((row) => isForeign(row.operationId) && row.phase !== 'finalized' && row.phase !== 'aborted');
-    if (rows.some((row) => row.kind === 'native-shared-sync')) return fail('project-shared-sync-pending');
+    if (rows.some((row) => row.kind === 'native-shared-sync')) return 'project-shared-sync-pending';
     if (rows.some((row) => row.kind === 'native-project-update' || row.kind === 'project-model-import' && isProjectReplacement(row))) {
-      return fail('project-update-pending');
+      return 'project-update-pending';
     }
     return;
   }
@@ -305,9 +355,9 @@ async function assertNativeProjectTransition(tx: IDBTransaction, projectId: stri
     containsOther('native-project-update'),
     Promise.all(openTransferRanges(projectId, 'project-model-import').map((range) => request(byPhase.getAll(range)) as Promise<TransferGuardRow[]>)),
   ]);
-  if (sharedSync) return fail('project-shared-sync-pending');
+  if (sharedSync) return 'project-shared-sync-pending';
   if (legacyUpdate || imports.some((rows) => rows.some((row) => isForeign(row.operationId) && isProjectReplacement(row)))) {
-    return fail('project-update-pending');
+    return 'project-update-pending';
   }
 }
 
@@ -448,11 +498,22 @@ export async function readNativeCanvasPreviews(targets: readonly { projectId: st
   options: NativeProjectOptions = {}): Promise<Map<string, CanvasPreview>> {
   const previews = new Map<string, CanvasPreview>();
   if (!targets.length) return previews;
+  let remaining = targets;
+  if (shouldUseFolderStore(options)) {
+    await ensureFolderRegistryLoaded();
+    const folderTargets = targets.filter((item) => isRegisteredFolderProject(item.projectId));
+    if (folderTargets.length) {
+      const folderPreviews = await readFolderCanvasPreviews(folderTargets);
+      for (const [canvasId, preview] of folderPreviews) previews.set(canvasId, preview);
+      remaining = targets.filter((item) => !isRegisteredFolderProject(item.projectId));
+    }
+    if (!remaining.length) return previews;
+  }
   const database = await openNativeProjectDatabase(false, options);
   if (!database) return previews;
   try {
     return await transact(database, 'readonly', options, async (tx) => {
-      await Promise.all(targets.map(async ({ projectId, canvasId }) => {
+      await Promise.all(remaining.map(async ({ projectId, canvasId }) => {
         if (!isNativeProjectId(projectId) || !isNativeCanvasId(canvasId)) return;
         const key = canvasPreviewKey(canvasId);
         const [project, canvas, row] = await Promise.all([
@@ -475,6 +536,13 @@ export async function saveNativeCanvasPreview(input: { projectId: string; canvas
   const { projectId, canvasId, expectedCanvasEpoch, snapshot } = input;
   if (!isNativeProjectId(projectId) || !isNativeCanvasId(canvasId) || !Number.isSafeInteger(expectedCanvasEpoch) || expectedCanvasEpoch < 0
     || snapshot !== undefined && !isNativePreviewSnapshot(snapshot)) return fail('invalid-canvas-preview');
+  if (shouldUseFolderStore(options)) {
+    await ensureFolderRegistryLoaded();
+    if (isRegisteredFolderProject(projectId)) {
+      await saveFolderCanvasPreview({ projectId, canvasId, snapshot });
+      return;
+    }
+  }
   const database = await openNativeProjectDatabase(false, options);
   if (!database) return fail('project-not-found');
   try {
@@ -573,13 +641,101 @@ export async function createNativeProject(input: NativeProjectCreateInput, optio
 export interface NativeProjectIdentities { project: ProjectRecord; episodeIds: string[]; canvasIds: string[]; episodes: EpisodeRecord[] }
 interface NativeIdentityCatalog { entries: NativeProjectIdentities[]; unavailableIds: Set<string> }
 
-/** 只读取项目根、分集摘要及画布键，打开时重新核验具体实体关系。 */
-async function scanNativeProjectIdentities(options: NativeProjectOptions, isolateInvalidProjects: boolean): Promise<NativeIdentityCatalog> {
-  const unavailableIds = new Set<string>();
+/** 逐条投影摘要，避免同时持有多个待续接操作的完整画布和归档。 */
+export function collectTransferSummaries<Row, Summary>(index: IDBIndex, key: IDBValidKey,
+  summarize: (row: Row) => Summary | undefined): Promise<Summary[]> {
+  return new Promise((resolve, reject) => {
+    const rows: Summary[] = [];
+    const reading = index.openCursor(key);
+    reading.onerror = () => reject(reading.error ?? new Error('读取项目操作失败'));
+    reading.onsuccess = () => {
+      const cursor = reading.result;
+      if (!cursor) { resolve(rows); return; }
+      try {
+        const summary = summarize(cursor.value as Row);
+        if (summary !== undefined) rows.push(summary);
+        cursor.continue();
+      } catch (error) { reject(error); }
+    };
+  });
+}
+
+/** 只读新建导入的待处理阶段，不扫描已完成的归档。 */
+export async function summarizeNativePendingNewImports<T>(tx: IDBTransaction,
+  summarize: (row: NativeProjectImportJournal, phase: typeof NATIVE_PENDING_IMPORT_PHASES[number]) => T | undefined): Promise<T[]> {
+  const index = tx.objectStore(TRANSFER).index(TRANSFER_BY_MODE_PHASE);
+  const results: T[][] = [];
+  for (const phase of NATIVE_PENDING_IMPORT_PHASES) {
+    results.push(await collectTransferSummaries(index, ['project-model-import', 'import-new', phase],
+      (row: NativeProjectImportJournal) => summarize(row, phase)));
+  }
+  return results.flat();
+}
+
+/** 预建的目录和 db_committed 的旧库记录都不是可打开的成品。续办仍按原操作读取。 */
+async function pendingNewImportProjectIds(tx: IDBTransaction, unavailableIds?: Set<string>): Promise<Set<string>> {
+  const owners = await summarizeNativePendingNewImports<string>(tx, (row) => {
+    const owner = row.projectId;
+    if (!isNativeProjectId(owner) || row.targetProjectId !== owner || row.next?.project?.id !== owner) return;
+    if (unavailableIds) {
+      unavailableIds.add(owner);
+      if (Array.isArray(row.next.episodes)) for (const episode of row.next.episodes) {
+        if (episode?.projectId === owner && isNativeEpisodeId(episode.id)) unavailableIds.add(episode.id);
+      }
+      if (Array.isArray(row.next.canvases)) for (const canvas of row.next.canvases) {
+        if (canvas?.projectId === owner && isNativeCanvasId(canvas.id)) unavailableIds.add(canvas.id);
+      }
+    }
+    return owner;
+  });
+  return new Set(owners);
+}
+
+/** 供直接打开文件夹前拦截尚未收尾的导入，含旧版本已登记的空工程。 */
+export async function readPendingNewImportProjectIds(options: NativeProjectOptions = {}): Promise<Set<string>> {
   const database = await openNativeProjectDatabase(false, options);
-  if (!database) return { entries: [], unavailableIds };
+  if (!database) return new Set();
   try {
-    return await transact(database, 'readonly', options, async (tx) => {
+    return await transact(database, 'readonly', options, (tx) => pendingNewImportProjectIds(tx), [TRANSFER]);
+  } finally { database.close(); }
+}
+
+const hiddenLegacyPrefix = 'hidden-folder-fallback:';
+
+/** 仅隐藏原位升级前的兜底记录。登记仍存在或手动重新打开时，以目录项目为准。 */
+export async function hideLegacyFolderFallback(projectId: string, options: NativeProjectOptions = {}): Promise<void> {
+  if (!isNativeProjectId(projectId)) return fail('invalid-project-id');
+  const database = await openNativeProjectDatabase(false, options);
+  if (!database) return;
+  try {
+    await transact(database, 'readwrite', options, async (tx) => {
+      if (await request(tx.objectStore(ROOTS).getKey(projectId)) === undefined) return;
+      await request(tx.objectStore(EXCHANGE).put({ projectId: hiddenLegacyPrefix + projectId }));
+    }, [ROOTS, EXCHANGE], true);
+  } finally { database.close(); }
+}
+
+async function hiddenLegacyFolderIds(tx: IDBTransaction): Promise<Set<string>> {
+  const keys = await request(tx.objectStore(EXCHANGE).getAllKeys(IDBKeyRange.bound(hiddenLegacyPrefix, hiddenLegacyPrefix + '\uffff')));
+  return new Set(keys.map((key) => String(key).slice(hiddenLegacyPrefix.length)).filter(isNativeProjectId));
+}
+
+/** 同一事务读取项目根、分集摘要、画布键和未完成导入的占用身份。 */
+async function scanNativeProjectIdentities(
+  options: NativeProjectOptions,
+  isolateInvalidProjects: boolean,
+  invalidUpgrades?: Map<string, string>,
+): Promise<NativeIdentityCatalog> {
+  const unavailableIds = new Set<string>();
+  const useFolderStore = shouldUseFolderStore(options);
+  const folderEntries: NativeProjectIdentities[] = useFolderStore
+    ? await listFolderProjectIdentities()
+    : [];
+  const folderIds = new Set(folderEntries.map((entry) => entry.project.id));
+  const database = await openNativeProjectDatabase(false, options);
+  if (!database) return { entries: folderEntries, unavailableIds };
+  try {
+    const idbCatalog = await transact(database, 'readonly', options, async (tx) => {
       const memberLimit = 1_000_000;
       const canvasStore = tx.objectStore(CANVASES);
       const memberships = new Promise<Array<{ projectId: IDBValidKey; id: IDBValidKey }>>((resolve, reject) => {
@@ -593,20 +749,24 @@ async function scanNativeProjectIdentities(options: NativeProjectOptions, isolat
         };
         cursor.onerror = () => reject(cursor.error ?? new Error('indexeddb-index-failed'));
       });
-      const [projects, episodes, canvases, canvasCount] = await Promise.all([
+      const [projects, episodes, canvases, canvasCount, pendingImports, hidden] = await Promise.all([
         request(tx.objectStore(ROOTS).getAll(undefined, 200_001)) as Promise<ProjectRecord[]>,
         request(tx.objectStore(EPISODES).getAll(undefined, memberLimit + 1)) as Promise<EpisodeRecord[]>,
         memberships, request(canvasStore.count()),
+        pendingNewImportProjectIds(tx, unavailableIds),
+        hiddenLegacyFolderIds(tx),
       ]);
       if (projects.length > 200_000 || episodes.length > memberLimit || canvasCount > memberLimit) return fail('catalog-limit');
       const entries = new Map<string, NativeProjectIdentities>();
       const invalidOwners = new Set<string>();
       const invalidate = (code: string, owner: unknown, id?: unknown) => {
-        if (!isolateInvalidProjects) fail(code);
+        if (!isolateInvalidProjects || (invalidUpgrades && !isNativeProjectId(owner))) fail(code);
         if (typeof owner === 'string') { invalidOwners.add(owner); unavailableIds.add(owner); }
         if (typeof id === 'string') unavailableIds.add(id);
       };
       for (const project of projects) {
+        // 脱机移除仅记在本机。与原位升级的隐藏记录一样，保留旧身份但不重新列出。
+        if (useFolderStore && isNativeProjectId(project?.id) && isRemovedFolderProject(project.id)) hidden.add(project.id);
         if (!project || !isNativeProjectId(project.id) || entries.has(project.id) || !['standalone', 'series'].includes(project.kind)
           || typeof project.name !== 'string' || !project.name.trim()
           || ![project.createdAt, project.updatedAt, project.epoch].every((value) => Number.isSafeInteger(value) && value >= 0)
@@ -675,13 +835,44 @@ async function scanNativeProjectIdentities(options: NativeProjectOptions, isolat
       // 损坏记录的实际主键可能占用别类对象的身份，关联作品也必须停用。
       for (const [id, value] of entries) {
         const ids = [id, ...value.episodeIds, ...value.canvasIds];
+        // 移除登记后保留旧库占用的身份，防止通过旧画布 ID 重新激活兜底副本。
+        if (hidden.has(id) && !folderIds.has(id)) unavailableIds.add(id);
         if (!ids.some((key) => unavailableIds.has(key))) continue;
         ids.forEach((key) => unavailableIds.add(key));
         entries.delete(id);
       }
-      return { entries: [...entries.values()], unavailableIds };
-    }, [ROOTS, EPISODES, CANVASES]);
+      if (invalidUpgrades) {
+        // 升级按作品隔离损坏记录。待续导入与用户已移除的兜底副本不在升级范围内。
+        const names = new Map(projects.map(project => [project.id, project.name]));
+        for (const id of unavailableIds) {
+          if (!isNativeProjectId(id) || hidden.has(id) || pendingImports.has(id) || folderIds.has(id)) continue;
+          const name = names.get(id);
+          invalidUpgrades.set(id, typeof name === 'string' && name.trim() ? name : id);
+        }
+      }
+      return { entries: [...entries.values()], pendingImports };
+    }, [ROOTS, EPISODES, CANVASES, TRANSFER, EXCHANGE]);
+    const visibleFolders = folderEntries.filter((entry) => {
+      if (!idbCatalog.pendingImports.has(entry.project.id)) return true;
+      for (const id of [...entry.episodeIds, ...entry.canvasIds]) unavailableIds.add(id);
+      return false;
+    });
+    // 已升级为 FolderV1 的项目以目录工程库为权威，合并时去重并覆盖原 IDB 兜底记录。
+    return {
+      entries: [...visibleFolders, ...idbCatalog.entries.filter((entry) => !folderIds.has(entry.project.id))],
+      unavailableIds,
+    };
   } finally { database.close(); }
+}
+
+/** 盘点待升级项目时保留损坏项用于逐项报告，不能把不完整目录视为全部完成。 */
+export async function listNativeProjectUpgradeCandidates() {
+  const invalid = new Map<string, string>();
+  const { entries } = await scanNativeProjectIdentities({}, true, invalid);
+  return [
+    ...entries.map(({ project }) => ({ id: project.id, name: project.name, invalid: false })),
+    ...Array.from(invalid, ([id, name]) => ({ id, name, invalid: true })),
+  ];
 }
 
 /** 全量核对与清理需要完整目录；任一成员损坏时停止。 */
@@ -697,6 +888,10 @@ export function readNativeProjectIdentityCatalog(options: NativeProjectOptions =
 /** 未找到返回 null；不创建缺失库，不查询或回退到旧库。 */
 export async function readNativeProject(projectId: string, options: NativeProjectOptions = {}): Promise<NativeProjectAggregate | null> {
   if (!isNativeProjectId(projectId)) return fail('invalid-project-id');
+  if (shouldUseFolderStore(options)) {
+    await ensureFolderRegistryLoaded();
+    if (isRegisteredFolderProject(projectId)) return readFolderProjectAggregate(projectId);
+  }
   const database = await openNativeProjectDatabase(false, options);
   if (!database) return null;
   try { return await transact(database, 'readonly', options, (tx) => readInTransaction(tx, projectId)); }
@@ -707,6 +902,10 @@ export async function readNativeProject(projectId: string, options: NativeProjec
 export async function readNativeProjectCapture(projectId: string, options: NativeProjectOptions = {}):
 Promise<{ aggregate: NativeProjectAggregate; changeRevision: number; exchange: ProjectModelTransferExchange | null; includesHistory: false } | null> {
   if (!isNativeProjectId(projectId)) return fail('invalid-project-id');
+  if (shouldUseFolderStore(options)) {
+    await ensureFolderRegistryLoaded();
+    if (isRegisteredFolderProject(projectId)) return readFolderProjectCapture(projectId);
+  }
   const database = await openNativeProjectDatabase(false, options);
   if (!database) return null;
   try {
@@ -733,6 +932,14 @@ Promise<{ aggregate: NativeProjectAggregate; changeRevision: number; exchange: P
 /** 助手附件展示只读取主根与归档文件绑定，无需加载整剧画布和正文。 */
 export async function readNativeProjectChatImagePaths(projectId: string, options: NativeProjectOptions = {}): Promise<Map<string, string>> {
   if (!isNativeProjectId(projectId)) return fail('invalid-project-id');
+  if (shouldUseFolderStore(options)) {
+    await ensureFolderRegistryLoaded();
+    if (isRegisteredFolderProject(projectId)) {
+      const paths = await readFolderProjectChatImagePaths(projectId);
+      if (!paths) return fail('project-not-found');
+      return paths;
+    }
+  }
   const database = await openNativeProjectDatabase(false, options);
   if (!database) return fail('project-not-found');
   try {
@@ -774,6 +981,10 @@ export function validateContentSlice(project: ProjectRecord, content: ProjectCon
 export async function readNativeProjectSelection(projectId: string, requestedCanvasId?: string,
   options: NativeProjectOptions = {}): Promise<NativeProjectSelection | null> {
   if (!isNativeProjectId(projectId) || requestedCanvasId !== undefined && !isNativeCanvasId(requestedCanvasId)) return fail('invalid-identity');
+  if (shouldUseFolderStore(options)) {
+    await ensureFolderRegistryLoaded();
+    if (isRegisteredFolderProject(projectId)) return readFolderProjectSelection(projectId, requestedCanvasId);
+  }
   const database = await openNativeProjectDatabase(false, options);
   if (!database) return null;
   try {
@@ -828,6 +1039,10 @@ export async function readNativeProjectSelection(projectId: string, requestedCan
 export async function readNativeProjectContent(projectId: string, options: NativeProjectOptions = {}):
 Promise<{ project: ProjectRecord; content: ProjectContent; changeRevision: number } | null> {
   if (!isNativeProjectId(projectId)) return fail('invalid-project-id');
+  if (shouldUseFolderStore(options)) {
+    await ensureFolderRegistryLoaded();
+    if (isRegisteredFolderProject(projectId)) return readFolderProjectContent(projectId);
+  }
   const database = await openNativeProjectDatabase(false, options);
   if (!database) return null;
   try {
@@ -867,6 +1082,10 @@ function nativeCanvasBelongsToProject(index: IDBIndex, projectId: string, canvas
 export async function readNativeEpisodeContent(projectId: string, episodeId: string, options: NativeProjectOptions = {}):
 Promise<{ project: ProjectRecord; episode: EpisodeRecord; content: EpisodeContent; changeRevision: number } | null> {
   if (!isNativeProjectId(projectId) || !isNativeEpisodeId(episodeId)) return fail('invalid-identity');
+  if (shouldUseFolderStore(options)) {
+    await ensureFolderRegistryLoaded();
+    if (isRegisteredFolderProject(projectId)) return readFolderEpisodeContent(projectId, episodeId);
+  }
   const database = await openNativeProjectDatabase(false, options);
   if (!database) return null;
   try {
@@ -913,6 +1132,10 @@ export async function saveNativeProjectContent(input: {
     || Object.keys(fixed.expectedRevisions).some((key) => !Object.values(fields).includes(key as keyof ProjectContent['revisions']))) {
     return fail('invalid-project-content');
   }
+  if (shouldUseFolderStore(options)) {
+    await ensureFolderRegistryLoaded();
+    if (isRegisteredFolderProject(fixed.projectId)) return saveFolderProjectContent(fixed);
+  }
   await retrySettledNativeImageMove(fixed.projectId, options);
   const database = await openNativeProjectDatabase(false, options);
   if (!database) return fail('project-not-found');
@@ -953,6 +1176,11 @@ interface NativeOutputHistoryTarget {
 /** 生成记录只依赖当前画布身份及素材绑定，按主键核对其所属分集。 */
 export async function readNativeOutputHistoryTarget(canvasId: string, options: NativeProjectOptions = {}): Promise<NativeOutputHistoryTarget | null> {
   if (!isNativeCanvasId(canvasId)) return fail('invalid-canvas-id');
+  if (shouldUseFolderStore(options)) {
+    await ensureFolderRegistryLoaded();
+    const owner = resolveFolderProjectOwner(canvasId);
+    if (owner) return readFolderOutputHistoryTarget(owner, canvasId);
+  }
   const database = await openNativeProjectDatabase(false, options);
   if (!database) return null;
   try {
@@ -980,22 +1208,35 @@ export async function readNativeOutputHistoryTarget(canvasId: string, options: N
 
 /** 列表只读取根记录；打开时仍须用 readNativeProject 核验完整聚合。 */
 export async function listNativeProjects(options: NativeProjectOptions = {}): Promise<ProjectRecord[]> {
+  const folderProjects: ProjectRecord[] = shouldUseFolderStore(options)
+    ? (await listFolderProjectIdentities()).map((item) => item.project)
+    : [];
+  const folderIds = new Set(folderProjects.map((project) => project.id));
   const database = await openNativeProjectDatabase(false, options);
-  if (!database) return [];
+  if (!database) return folderProjects;
   try {
-    return await transact(database, 'readonly', options, async (tx) => {
-      const projects = await request(tx.objectStore(ROOTS).getAll()) as ProjectRecord[];
+    const idbProjects = await transact(database, 'readonly', options, async (tx) => {
+      const [projects, hidden] = await Promise.all([
+        request(tx.objectStore(ROOTS).getAll()) as Promise<ProjectRecord[]>,
+        hiddenLegacyFolderIds(tx),
+      ]);
       if (projects.length > 200_000 || projects.some((project) => !project || !isNativeProjectId(project.id)
         || !['standalone', 'series'].includes(project.kind)
         || project.lastOpenedCanvasId !== undefined && !isNativeCanvasId(project.lastOpenedCanvasId))) return fail('invalid-project-list');
-      return projects;
+      return projects.filter((project) => !hidden.has(project.id));
     });
+    if (!shouldUseFolderStore(options)) return idbProjects;
+    return [...folderProjects, ...idbProjects.filter(({ id }) => !folderIds.has(id) && !isRemovedFolderProject(id))];
   } finally { database.close(); }
 }
 
 /** 只读取已删除画布身份，用于防止导出时遗漏仍归属于旧画布的历史。 */
 export async function listNativeRetiredCanvasIds(projectId: string, options: NativeProjectOptions = {}): Promise<string[]> {
   if (!isNativeProjectId(projectId)) return fail('invalid-project-id');
+  if (shouldUseFolderStore(options)) {
+    await ensureFolderRegistryLoaded();
+    if (isRegisteredFolderProject(projectId)) return listFolderRetiredIds(projectId, 'canvas');
+  }
   const database = await openNativeProjectDatabase(false, options);
   if (!database) return [];
   try {
@@ -1011,6 +1252,10 @@ export async function listNativeRetiredCanvasIds(projectId: string, options: Nat
 /** 已退役身份不能复活；恢复导入必须为同一逻辑对象分配新本机 ID。 */
 export async function listNativeRetiredIdentityIds(projectId: string, options: NativeProjectOptions = {}): Promise<string[]> {
   if (!isNativeProjectId(projectId)) return fail('invalid-project-id');
+  if (shouldUseFolderStore(options)) {
+    await ensureFolderRegistryLoaded();
+    if (isRegisteredFolderProject(projectId)) return listFolderRetiredIds(projectId);
+  }
   const database = await openNativeProjectDatabase(false, options); if (!database) return [];
   try { return await transact(database, 'readonly', options, async (tx) => {
     const rows = await request(tx.objectStore(RETIRED).getAll()) as Array<{ id?: unknown; projectId?: unknown; kind?: unknown }>;
@@ -1110,6 +1355,12 @@ export async function updateNativeProjectMetadata(input: { projectId: string; ex
   const fixed = structuredClone(input), now = timestamp(fixed.now);
   if (fixed.name === undefined && fixed.defaultSettings === undefined) return fail('empty-project-mutation');
   const name = fixed.name === undefined ? undefined : nameValue(fixed.name);
+  if (shouldUseFolderStore(options)) {
+    await ensureFolderRegistryLoaded();
+    if (isRegisteredFolderProject(fixed.projectId)) {
+      return updateFolderProjectMetadata({ ...fixed, ...(name === undefined ? {} : { name }), now });
+    }
+  }
   return mutate(fixed.projectId, fixed.expectedProjectEpoch, options, async (tx, current) => {
     const project: ProjectRecord = { ...current.project, ...(name === undefined ? {} : { name }),
       ...(fixed.defaultSettings === undefined ? {} : { defaultSettings: fixed.defaultSettings }),
@@ -1128,6 +1379,10 @@ Promise<{ project: ProjectRecord; changeRevision: number }> {
   if (!isNativeProjectId(projectId) || !Number.isSafeInteger(expectedProjectEpoch) || expectedProjectEpoch < 0
     || modelId !== undefined && (typeof modelId !== 'string' || !modelId.trim() || modelId !== modelId.trim() || hasControlCharacters(modelId))) {
     return fail('invalid-project-text-model');
+  }
+  if (shouldUseFolderStore(options)) {
+    await ensureFolderRegistryLoaded();
+    if (isRegisteredFolderProject(projectId)) return saveFolderProjectTextModel(input);
   }
   const database = await openNativeProjectDatabase(false, options);
   if (!database) return fail('project-not-found');
@@ -1160,6 +1415,12 @@ options: NativeProjectOptions = {}): Promise<NativeProjectAggregate> {
   if (!isNativeEpisodeId(fixed.episodeId) || !Number.isSafeInteger(fixed.expectedEpisodeRevision) || fixed.expectedEpisodeRevision < 0
     || fixed.name === undefined && fixed.settingsPolicy === undefined) return fail('invalid-episode-mutation');
   const name = fixed.name === undefined ? undefined : nameValue(fixed.name);
+  if (shouldUseFolderStore(options)) {
+    await ensureFolderRegistryLoaded();
+    if (isRegisteredFolderProject(fixed.projectId)) {
+      return updateFolderEpisodeMetadata({ ...fixed, ...(name === undefined ? {} : { name }), now });
+    }
+  }
   return mutate(fixed.projectId, fixed.expectedProjectEpoch, options, async (tx, current) => {
     const episode = current.episodes.find((item) => item.id === fixed.episodeId);
     if (!episode || episode.revision !== fixed.expectedEpisodeRevision) return fail('episode-version-conflict');
@@ -1188,6 +1449,10 @@ options: NativeProjectOptions = {}): Promise<{ episode: EpisodeRecord; content: 
     || fixed.contentPatch !== undefined && (!fixed.contentPatch || typeof fixed.contentPatch !== 'object' || Array.isArray(fixed.contentPatch)
       || Object.keys(fixed.contentPatch).some((key) => !['outline', 'script', 'scriptFile', 'creative', 'assetRoster'].includes(key)))
     || !Object.keys(fixed.contentPatch ?? {}).length && fixed.creationProfile === undefined && fixed.teamProfileOverride === undefined) return fail('invalid-episode-mutation');
+  if (shouldUseFolderStore(options)) {
+    await ensureFolderRegistryLoaded();
+    if (isRegisteredFolderProject(fixed.projectId)) return updateFolderEpisodeComposite({ ...fixed, now });
+  }
   const database = await openNativeProjectDatabase(false, options);
   if (!database) return fail('project-not-found');
   try {
@@ -1308,6 +1573,12 @@ export async function convertNativeProjectToSeries(input: { projectId: string; e
   const fixed = structuredClone(input), episodeId = fixed.episodeId ?? `e2-${crypto.randomUUID()}`;
   const name = nameValue(fixed.name), now = timestamp(fixed.now);
   if (!isNativeEpisodeId(episodeId)) return fail('invalid-identity');
+  if (shouldUseFolderStore(options)) {
+    await ensureFolderRegistryLoaded();
+    if (isRegisteredFolderProject(fixed.projectId)) {
+      return convertFolderProjectToSeries({ ...fixed, episodeId, name, now });
+    }
+  }
   return mutate(fixed.projectId, fixed.expectedProjectEpoch, options, async (tx, current) => {
     const canvas = current.canvas;
     if (current.project.kind !== 'standalone' || !canvas || canvas.id !== fixed.expectedCanvasId || canvas.epoch !== fixed.expectedCanvasEpoch
@@ -1342,6 +1613,12 @@ export async function convertNativeProjectToSeries(input: { projectId: string; e
 export async function createNativeEpisode(input: NativeEpisodeSeed & { projectId: string; expectedProjectEpoch: number; now?: number },
   options: NativeProjectOptions = {}): Promise<NativeProjectAggregate> {
   const fixed = structuredClone(input), now = timestamp(fixed.now);
+  if (shouldUseFolderStore(options)) {
+    await ensureFolderRegistryLoaded();
+    if (isRegisteredFolderProject(fixed.projectId)) {
+      return createFolderEpisode({ ...fixed, now });
+    }
+  }
   return mutate(fixed.projectId, fixed.expectedProjectEpoch, options, async (tx, current) => {
     if (current.project.kind !== 'series') return fail('not-series');
     const rank = current.episodes.length ? increment(current.episodes.reduce((max, episode) => Math.max(max, episode.orderRank), 0)) : 0;
@@ -1379,6 +1656,24 @@ export async function* appendNativeEpisodesInOrder(input: { projectId: string; e
   if (episodes.length === 1) return;
   const last = initial.episodes.at(-1);
   if (!last) return fail('incomplete-project');
+  if (shouldUseFolderStore(options)) {
+    await ensureFolderRegistryLoaded();
+    if (isRegisteredFolderProject(projectId)) {
+      let nextEpoch = initial.project.epoch;
+      for (const planned of episodes.slice(1)) {
+        const next = seed(planned);
+        const created = await createFolderEpisode({
+          ...next,
+          projectId,
+          expectedProjectEpoch: nextEpoch,
+          now,
+        });
+        nextEpoch = created.project.epoch;
+        yield next.canvasId;
+      }
+      return;
+    }
+  }
   let checkpoint = { projectEpoch: initial.project.epoch, episode: last };
   const database = await openNativeProjectDatabase(false, options);
   if (!database) return fail('project-not-found');
@@ -1423,9 +1718,13 @@ export async function saveNativeProjectView(input: {
   episode?: { expectedEpisodeRevision: number; expectedContentRevision: number;
     patch: Partial<Pick<EpisodeContent, 'outline' | 'script' | 'scriptFile' | 'creative' | 'assetRoster'>> };
   now?: number;
-}, options: NativeProjectOptions & { imageMove?: NativeImageMovePermit } = {}): Promise<{ canvas: CanvasDocument; content: ProjectContent | null;
-  episodeContent: EpisodeContent | null; changeRevision: number }> {
-  const fixed = structuredClone(input), now = timestamp(fixed.now);
+}, options: NativeProjectOptions & { imageMove?: NativeImageMovePermit; allowReconnect?: boolean } = {}): Promise<{ canvas: CanvasDocument; content: ProjectContent | null;
+  episodeContent: EpisodeContent | null; changeRevision: number; manifestSyncPending?: boolean }> {
+  // 已登记目录由 saveFolderProjectView 在第一次 await 前同步捕获行级快照。
+  // 注册表尚未就绪和旧库路径仍先完整隔离输入，避免跨等待读取外部可变对象。
+  const useFolder = shouldUseFolderStore(options);
+  const registered = useFolder && isRegisteredFolderProject(input.projectId);
+  const fixed = registered ? input : structuredClone(input), now = timestamp(fixed.now);
   if (!isNativeProjectId(fixed.projectId) || !isNativeCanvasId(fixed.canvasId)
     || fixed.episodeId !== null && !isNativeEpisodeId(fixed.episodeId)
     || !Number.isSafeInteger(fixed.expectedProjectEpoch) || fixed.expectedProjectEpoch < 0
@@ -1444,6 +1743,13 @@ export async function saveNativeProjectView(input: {
     || Array.isArray(episodeUpdate.patch) || !Object.keys(episodeUpdate.patch).length
     || Object.keys(episodeUpdate.patch).some((key) => !['outline', 'script', 'scriptFile', 'creative', 'assetRoster'].includes(key)))) {
     return fail('invalid-episode-content');
+  }
+  if (useFolder) {
+    const { allowReconnect, imageMove } = options;
+    if (!registered) await ensureFolderRegistryLoaded();
+    if (registered || isRegisteredFolderProject(fixed.projectId)) {
+      return saveFolderProjectView({ ...fixed, now, allowReconnect, imageMove });
+    }
   }
   if (!options.imageMove) await retrySettledNativeImageMove(fixed.projectId, options);
   const database = await openNativeProjectDatabase(false, options);
@@ -1500,6 +1806,10 @@ export async function saveNativeEpisodeContent(input: { projectId: string; expec
   if (!isNativeEpisodeId(fixed.episodeId) || !fixed.patch || Object.keys(fixed.patch).some((key) =>
     !['outline', 'script', 'scriptFile', 'creative', 'assetRoster'].includes(key)) || !isNativeProjectId(fixed.projectId)
     || !isNativeCanvasId(fixed.expectedCanvasId)) return fail('invalid-episode-content');
+  if (shouldUseFolderStore(options)) {
+    await ensureFolderRegistryLoaded();
+    if (isRegisteredFolderProject(fixed.projectId)) return saveFolderEpisodeContent({ ...fixed, now });
+  }
   const database = await openNativeProjectDatabase(false, options);
   if (!database) return fail('project-not-found');
   try {
@@ -1528,6 +1838,10 @@ export async function reorderNativeEpisodes(input: { projectId: string; expected
 options: NativeProjectOptions = {}): Promise<EpisodeRecord[]> {
   const fixed = structuredClone(input), now = timestamp(fixed.now);
   if (!Array.isArray(fixed.expectedEpisodes) || !Array.isArray(fixed.orderedEpisodeIds)) return fail('invalid-order');
+  if (shouldUseFolderStore(options)) {
+    await ensureFolderRegistryLoaded();
+    if (isRegisteredFolderProject(fixed.projectId)) return reorderFolderEpisodes({ ...fixed, now });
+  }
   return mutate(fixed.projectId, fixed.expectedProjectEpoch, options, async (tx, current) => {
     if (current.project.kind !== 'series' || fixed.expectedEpisodes.length !== current.episodes.length
       || fixed.orderedEpisodeIds.length !== current.episodes.length) return fail('episode-version-conflict');
@@ -1554,6 +1868,10 @@ export async function deleteNativeEpisode(input: { projectId: string; expectedPr
 options: NativeProjectOptions = {}): Promise<NativeProjectAggregate> {
   const fixed = structuredClone(input), now = timestamp(fixed.now);
   if (!isNativeEpisodeId(fixed.episodeId)) return fail('invalid-identity');
+  if (shouldUseFolderStore(options)) {
+    await ensureFolderRegistryLoaded();
+    if (isRegisteredFolderProject(fixed.projectId)) return deleteFolderEpisode({ ...fixed, now });
+  }
   return mutate(fixed.projectId, fixed.expectedProjectEpoch, options, async (tx, current) => {
     const episode = current.episodes.find((item) => item.id === fixed.episodeId);
     const canvas = episode && current.canvases.find((item) => item.id === episode.canvasId);

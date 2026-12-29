@@ -6,6 +6,8 @@ import { createPresetNode, executeToolbarPreset, resolveEffectiveModel, resolveP
 import type { BaseNodeData, UserPreset } from '../../src/types';
 import { useAppStore } from '../../src/store/useAppStore';
 import * as generationService from '../../src/services/generationService';
+import { saveModelPreference } from '../../src/services/modelPreferenceService';
+import { createAutodlH3WorkflowManifest } from '../../src/services/workflowApi/autodlWorkflowManifest';
 
 const source = (data: Partial<BaseNodeData>) => ({
   id: 'node-src',
@@ -59,6 +61,154 @@ it('双面部特写预设沿用原快捷指令 ID，并将横版源图切换为 
   });
   expect(edge.source).toBe('node-src');
   expect(edge.target).toBe(node.id);
+});
+
+describe('基本指令读取通用模型偏好', () => {
+  const original = useAppStore.getState();
+  afterEach(() => {
+    localStorage.removeItem('canvas-model-prefs');
+    useAppStore.setState(original, true);
+  });
+
+  it.each([
+    ['source-text', 'ai-text', 'text'],
+    ['source-image', 'ai-image', 'image'],
+    ['source-video', 'ai-video', 'video'],
+    ['source-audio', 'ai-audio', 'audio'],
+  ] as const)('%s 以完整引用区分同名型号和不同连接', (type, generationType, category) => {
+    const providers = { a: { name: '甲', apiKey: 'a', baseUrl: 'https://a.test' },
+      b: { name: '乙', apiKey: 'b', baseUrl: 'https://b.test' } };
+    const generalModels = ['a', 'b'].map((id) => ({ id, providerConfigId: id, category, name: '同名', modelId: 'vendor/model' }));
+    useAppStore.setState({ config: { ...original.config, providers, generalModels } });
+    saveModelPreference(generationType, 'general/b');
+    const first = { model: 'general/a', provider: 'general' };
+    const second = { model: 'general/b', provider: 'general' };
+    expect(createPresetNode(source({ type }), resolved).node.data).toMatchObject(second);
+    expect(createPresetNode(source({ type, ...first }), resolved).node.data).toMatchObject(first);
+    expect(createPresetNode(source({ type }), { ...resolved, override: first }).node.data).toMatchObject(first);
+    expect(JSON.parse(localStorage.getItem('canvas-model-prefs')!)[generationType]).toBe(second.model);
+  });
+
+  it.each(['unchecked', 'reclassified', 'hidden', 'no-key', 'removed'] as const)('内置型号 %s 后只从当前菜单恢复，显式绑定不变', (reason) => {
+    const choice = { id: 'gemini-3.8-flash', name: '内置', provider: 'apimart', category: 'text' as const };
+    const connection = { name: 'APIMart', apiKey: 'key', selectedModels: [choice] };
+    const preferred = { model: 'apimart/' + choice.id, provider: 'apimart' };
+    const backup = { id: 'second', name: '备用', category: 'text' as const, modelId: 'other', providerConfigId: 'second' };
+    const config = { ...original.config, providers: { apimart: connection, second: { name: '备用', apiKey: 'key' } }, generalModels: [backup] };
+    useAppStore.setState({ config });
+    saveModelPreference('ai-text', preferred.model);
+    expect(resolveEffectiveModel('ai-text')).toEqual(preferred);
+
+    useAppStore.setState({ config: { ...config, providers: {
+      second: config.providers.second,
+      ...(reason !== 'removed' && { apimart: {
+        ...connection,
+        apiKey: reason === 'no-key' ? '' : 'key',
+        visibleModelCategories: reason === 'hidden' ? [] : undefined,
+        selectedModels: reason === 'unchecked' ? [] : reason === 'reclassified'
+          ? [{ ...choice, category: 'image' as const, categoryManual: true }] : [choice],
+      } }),
+    } } });
+    expect(resolveEffectiveModel('ai-text')).toEqual({ model: 'general/second', provider: 'general' });
+    expect(createPresetNode(source({ type: 'source-text', ...preferred }), resolved).node.data).toMatchObject(preferred);
+    useAppStore.setState({ config });
+    expect(resolveEffectiveModel('ai-text')).toEqual(preferred);
+  });
+
+  it.each(['text', 'image', 'video', 'audio'] as const)('没有偏好时按原顺序跳过不可选的 %s 连接，没有候选则不自动选', (category) => {
+    const generalModels = ['removed', 'hidden', 'first', 'second'].map((id) => ({
+      id, name: id, modelId: id, providerConfigId: id, category,
+    }));
+    const hidden = { name: '隐藏', apiKey: 'key', visibleModelCategories: [] };
+    const visible = { name: '显示', apiKey: 'key' };
+    const config = { ...original.config, providers: { hidden, first: visible, second: visible }, generalModels };
+    useAppStore.setState({ config });
+    expect(resolveEffectiveModel('source-' + category)).toEqual({ model: 'general/first', provider: 'general' });
+    useAppStore.setState({ config: { ...config, providers: { hidden } } });
+    expect(resolveEffectiveModel('source-' + category)).toBeNull();
+  });
+
+  it.each(['missing', 'wrong-kind', 'hidden', 'removed'] as const)('%s 偏好不可用时保留原有回退', (reason) => {
+    const provider = { name: '连接', apiKey: 'test', baseUrl: 'https://provider.test' };
+    const first = { id: 'a', providerConfigId: 'a', name: '默认', modelId: 'first', category: 'text' as const };
+    useAppStore.setState({ config: {
+      ...original.config,
+      providers: { a: provider, ...(reason !== 'removed' && { b: {
+        ...provider, visibleModelCategories: reason === 'hidden' ? [] : undefined,
+      } }) },
+      generalModels: [first, { ...first, id: 'b', providerConfigId: 'b', category: reason === 'wrong-kind' ? 'image' : 'text' }],
+    } });
+    saveModelPreference('ai-text', reason === 'missing' ? 'general/missing' : 'general/b');
+    expect(resolveEffectiveModel('ai-text')).toEqual({ model: 'general/a', provider: 'general' });
+  });
+});
+
+describe('基本指令读取厂商新增型号', () => {
+  const original = useAppStore.getState();
+  afterEach(() => {
+    useAppStore.setState(original, true);
+    localStorage.removeItem('canvas-model-prefs');
+  });
+
+  it.each([
+    ['source-text', 'ai-text', 'text'],
+    ['source-image', 'ai-image', 'image'],
+    ['source-video', 'ai-video', 'video'],
+    ['source-audio', 'ai-audio', 'audio'],
+  ] as const)('%s 按当前目录解析带斜杠的型号', (type, generationType, category) => {
+    const id = 'vendor/new-' + category;
+    const provider = 'apimart';
+    const model = provider + '/' + id;
+    const entry = { id, name: '新增型号', provider, category };
+    const connection = { name: 'APIMart', apiKey: 'key', baseUrl: 'https://gateway.test', selectedModels: [entry] };
+    const config = { ...original.config, providers: { apimart: connection }, generalModels: [] };
+    useAppStore.setState({ config });
+    saveModelPreference(generationType, model);
+    expect(createPresetNode(source({ type }), resolved).node.data).toMatchObject({ model, provider });
+
+    useAppStore.setState({ config: { ...config, providers: { apimart: { ...connection, selectedModels: [] } } } });
+    expect(resolveEffectiveModel(type)).toBeNull();
+  });
+});
+
+describe('基本指令沿用已选择的云工作流', () => {
+  const original = useAppStore.getState().workflows;
+  beforeEach(() => {
+    useAppStore.setState({ workflows: [
+      { id: 'a', name: '配音', category: 'ai-audio', fileName: '', fileContent: '', createdAt: 1,
+        adapterType: 'runninghub', runninghub: {
+          version: 1, kind: 'app', connectionId: 'runninghub', remoteId: '101', parameters: [],
+        } },
+      { id: 'v', name: '视频', category: 'ai-video', fileName: '', fileContent: '', createdAt: 1,
+        adapterType: 'workflow-api', workflowApi: createAutodlH3WorkflowManifest('test') },
+    ] });
+  });
+  afterEach(() => { useAppStore.setState({ workflows: original }); });
+
+  it.each([
+    ['source-audio', 'runninghubwf', 'a'],
+    ['ai-video', 'workflow-api', 'v'],
+  ] as const)('%s 保留执行标识，旧参数和上次结果不复制', (type, provider, workflowId) => {
+    const selection = { model: provider + '/' + workflowId, provider, workflowId };
+    const originalNode = source({ type, ...selection, workflowInputs: { '1': '旧输入' }, output: '旧输出' });
+    const { node } = createPresetNode(originalNode, resolved);
+    expect(node.data).toMatchObject(selection);
+    expect(node.data.workflowInputs).toBeUndefined();
+    expect(node.data.output).toBeUndefined();
+    expect(createPresetNode(originalNode, { ...resolved, override: { aspectRatio: '1:1' } }).node.data)
+      .toMatchObject(selection);
+  });
+
+  it('模型缺失、冲突或预设改用其他模型时不拼接旧绑定', () => {
+    const selection = { type: 'ai-video' as const, provider: 'workflow-api', workflowId: 'v', model: 'workflow-api/v' };
+    for (const data of [{ ...selection, workflowId: undefined }, { ...selection, model: 'workflow-api/a' },
+      { ...selection, provider: undefined }, { ...selection, type: 'ai-image' as const }]) {
+      expect(createPresetNode(source(data), resolved).node.data.workflowId).toBeUndefined();
+    }
+    for (const override of [{ model: 'general/video', provider: 'general' }, { model: 'workflow-api/other' }]) {
+      expect(createPresetNode(source(selection), { ...resolved, override }).node.data.workflowId).toBeUndefined();
+    }
+  });
 });
 
 describe('createPresetNode 派生 ComfyUI 工作流节点', () => {

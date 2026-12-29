@@ -8,14 +8,17 @@ import { open, save } from '@tauri-apps/plugin-dialog';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { APIMART_BASE_URL, CCCAPI_BASE_URL } from '../constants/api';
+import { MODEL_LIMITS } from '../types/cinemaLibrary';
 import { isLocalMediaUrl, isRemoteMediaUrl, localMediaUrlToPath } from '../utils/mediaUrl';
 import { isNativeProjectBindingFile } from '../utils/nativeProjectBindingFile';
 import { shouldLoadNativeComfyImage } from './comfyWorkflow/comfyImageSource';
 import type { MediaDownloadRequest } from './ai/mediaDownloadAccess';
+import { nextVideoDownloadRequest, readVideoResultDirectory } from './ai/videoDownloadRecovery';
 import { downloadGithubBytes, githubMirrorUrl } from './githubDownloadService';
 import { identifyAsset, getRelativeAssetPath } from './fs/assetIndex';
 import { readAssetTextFile } from './fs/assetTextFiles';
 import { canReuseProjectFile, type ProjectFileStaging } from './fs/projectFileStaging';
+import { verifyGeneratedImage } from './fs/generatedImageValidation';
 import { originalDirectory, withManagedOriginal } from './fs/managedOriginal';
 import { walkDirectoryFiles, type AssetScanOptions } from './fs/assetLibrary';
 import { isNativeNamedImagePath, isNativeNamedVideoPath, isNativeProjectMediaContentPath } from './ai/nativeMedia/nativeMediaContentPath';
@@ -113,10 +116,17 @@ export interface FileTransferOptions {
   assertCurrent?: () => void | Promise<void>;
   /** 仅本次生成交付使用；原任务恢复时从当前连接重建鉴权，不保存 Key。 */
   mediaDownloadAccess?: import('../types/aiTypes').MediaDownloadAccess;
+  /** 默认只为带原连接的视频续取。同步工作流可单独提供续取守卫，避免放弃首次响应中的字节。 */
+  retryVideoDownload?: boolean | Pick<FileTransferOptions, 'signal' | 'assertCurrent'>;
   namedRootImage?: boolean;
   namedRootVideo?: boolean;
   /** 由任务、画布、受管根与候选序号导出的摘要，不含媒体 URL。 */
   nativePublicationKey?: string;
+  /** 仅本轮原生图片交付使用。原工程已关闭时接收摘要产物证明，不传输或持久化回调。 */
+  detachedImage?: {
+    ownerProjectId: string;
+    onPublished: (proof: { ownerProjectId: string; canvasId: string; publicationKey: string; file: NativeMediaLocalResult }) => void;
+  };
   nativeResultStaging?: NativeMediaResultStaging;
   /** 创作资产集中放到项目的 Library 文件夹。 */
   projectSubdirectory?: 'Library';
@@ -176,6 +186,7 @@ async function runNativeFileTransfer<T = NativeFileTransferResult>(
   command: 'copy_file_streamed' | 'download_file_streamed' | 'copy_asset_folder' | 'copy_asset_file_to_folder',
   args: Record<string, unknown>,
   options?: FileTransferOptions,
+  onTransferRejected?: () => void,
 ): Promise<T> {
   const taskId = createTransferTaskId();
   let unlisten: UnlistenFn | undefined;
@@ -203,7 +214,9 @@ async function runNativeFileTransfer<T = NativeFileTransferResult>(
     if (options?.signal?.aborted) throw new DOMException('File transfer aborted', 'AbortError');
     await options?.assertCurrent?.();
     if (options?.signal?.aborted) throw new DOMException('File transfer aborted', 'AbortError');
-    const result = await invoke<T>(command, { taskId, ...args });
+    let result: T;
+    try { result = await invoke<T>(command, { taskId, ...args }); }
+    catch (error) { onTransferRejected?.(); throw error; }
     if (options?.nativeResultStaging && typeof args.destinationPath === 'string') {
       await options.nativeResultStaging.rememberFile(args.destinationPath);
     }
@@ -249,6 +262,32 @@ export async function copyAssetFileToFolder(sourcePath: string, destinationDirec
   return runNativeFileTransfer<AssetFileCopyResult>('copy_asset_file_to_folder', { sourcePath, destinationDirectory: destination }, options);
 }
 
+/**
+ * Stage exactly one unsigned-by-us GLB in the current project. Rust checks every HTTPS hop,
+ * file type and length. Never send the connection key or retain the signed link.
+ */
+export async function downloadModelGlb(projectId: string, url: string, options: Pick<FileTransferOptions,
+  'signal' | 'assertCurrent' | 'onProgress'>): Promise<Uint8Array> {
+  if (!isTauriEnv() || !url.startsWith('https://')) throw new Error('三维模型下载地址不可用');
+  await options.assertCurrent?.();
+  const { prepareModelDownload, readBoundedProjectFile } = await import('./fs/projectFiles');
+  const { relativePath, destinationPath } = await prepareModelDownload(projectId);
+  await options.assertCurrent?.();
+  const result = await runNativeFileTransfer('download_file_streamed', { url, destinationPath, expectedMediaKind: 'glb' },
+    { signal: options.signal, onProgress: options.onProgress });
+  try {
+    await options.assertCurrent?.();
+    options.signal?.throwIfAborted();
+    if (result.contentType !== 'model/gltf-binary') throw new Error('三维模型下载校验失败');
+    const data = await readBoundedProjectFile({ projectId, relativePath, maxBytes: MODEL_LIMITS.glb });
+    if (data.length !== result.totalBytes) throw new Error('三维模型下载长度不符');
+    return data;
+  } finally {
+    // Only this successful transfer owns this random path. Failed transfers clean up in Rust.
+    await remove(destinationPath).catch(() => undefined);
+  }
+}
+
 /** 资产包暂存使用已有原生下载边界；调用方只提供本轮专属目录中的目标文件。 */
 export async function downloadAssetArchiveMedia(url: string, destinationPath: string, kind: 'image' | 'audio' | 'video', options?: FileTransferOptions): Promise<string> {
   if (!isTauriEnv()) throw new Error('资产包媒体下载仅支持桌面应用');
@@ -273,10 +312,11 @@ function downloadRemoteMediaToPath(
   destinationPath: string,
   expectedMediaKind: 'image' | 'video' | undefined,
   options?: FileTransferOptions,
+  onTransferRejected?: () => void,
 ): Promise<NativeFileTransferResult> {
   return runNativeFileTransfer('download_file_streamed', {
     ...request, destinationPath, ...(expectedMediaKind ? { expectedMediaKind } : {}),
-  }, options);
+  }, options, onTransferRejected);
 }
 
 /** 引用迁移成功后再次验证两份内容，才允许将源文件放入回收站。 */
@@ -296,10 +336,6 @@ export async function copyAssetImageReference(sourcePath: string, relativePath: 
 
 // ── 统一对外导出：存储、基础设施、删除域、资产库域 ──
 export {
-  saveProject,
-  loadProjectsList,
-  loadProjectData,
-  deleteProjectData,
   saveWorkflow,
   loadWorkflows,
   deleteWorkflow,
@@ -723,7 +759,10 @@ async function readPersistedImageDimensions(path: string, options?: FileTransfer
   throwIfMediaReadAborted(options?.signal);
   const file = await fsOpen(path, { read: true });
   try {
-    const header = new Uint8Array(256 * 1024);
+    const { parseRasterImageDimensions } = await import('./rasterImageDimensions');
+    // 常见位图只需短头。下载地址可能没有真实后缀，解析不到时保留前缀继续读。
+    const maxHeaderBytes = 256 * 1024;
+    let header = new Uint8Array(/\.(?:png|webp|bmp)$/i.test(path) ? 32 : maxHeaderBytes);
     let size = 0;
     while (size < header.length) {
       throwIfMediaReadAborted(options?.signal);
@@ -731,6 +770,11 @@ async function readPersistedImageDimensions(path: string, options?: FileTransfer
       if (count === null || count === 0) break;
       if (!Number.isSafeInteger(count) || count < 0 || count > header.length - size) throw new Error('图片文件头读取失败');
       size += count;
+      if (size === header.length && size < maxHeaderBytes && !parseRasterImageDimensions(header)) {
+        const prefix = header;
+        header = new Uint8Array(maxHeaderBytes);
+        header.set(prefix);
+      }
     }
     throwIfMediaReadAborted(options?.signal);
     const bytes = header.subarray(0, size);
@@ -739,13 +783,22 @@ async function readPersistedImageDimensions(path: string, options?: FileTransfer
       ? new TextEncoder().encode(new TextDecoder().decode(bytes).trimStart()
         .replace(/^(?:(?:<\?xml\b[^>]*\?>|<!--[\s\S]*?-->)\s*)+/, ''))
       : bytes;
-    const { parseRasterImageDimensions } = await import('./rasterImageDimensions');
     const dimensions = parseRasterImageDimensions(metadataBytes);
     if (!dimensions || dimensions.width * dimensions.height > 64 * 1024 * 1024) throw new Error('图片文件头或实际尺寸无效');
     await options?.assertCurrent?.();
     throwIfMediaReadAborted(options?.signal);
     return dimensions;
   } finally { await file.close(); }
+}
+
+/** 角标只依赖原件。元数据不可用不应让已保存的图片交付失败。 */
+export async function tryReadImageDimensions(path: string, signal?: AbortSignal) {
+  try {
+    return await readPersistedImageDimensions(path, { signal });
+  } catch (error) {
+    if (isAbortError(error) || signal?.aborted) throw error;
+    return undefined;
+  }
 }
 
 const STORAGE_FAILURE_MESSAGES = {
@@ -785,7 +838,7 @@ function describeMediaPersistenceFailure(error: unknown): MediaPersistenceFailur
   const message = typeof error === 'string' ? error : error instanceof Error ? error.message : '';
   if (/视频下载返回空文件/.test(message)) return { kind: 'invalid_media', message: '视频下载返回空文件，可重试下载原任务' };
   if (/下载结果不是有效视频/.test(message)) return { kind: 'invalid_media', message: '下载结果不是有效视频，请检查输出格式或下载服务' };
-  if (/下载结果不是受支持的图片|图片文件头或实际尺寸无效|图片文件头读取失败/.test(message)) {
+  if (/下载结果不是受支持的图片|图片文件头或实际尺寸无效|图片文件头读取失败|图片原件无法解码/.test(message)) {
     return { kind: 'invalid_media', message: '图片原件格式或实际尺寸无效，请检查输出格式或下载服务' };
   }
   if (/下载返回不完整的分段内容/.test(message)) return { kind: 'invalid_media', message: '下载返回了不完整的视频或媒体，可重试下载原任务' };
@@ -882,8 +935,19 @@ export async function persistMediaUrlToProjectData(
   let dimensions: { width: number; height: number } | undefined;
   try {
     saved = await downloadUrlAndSave(url, projectId, fallbackPrefix, baseName, { ...options, throwOnError: true });
+    // 具名候选在预留文件名之前校验。其余入口在把本地文件交给画布或历史之前统一校验。
+    if (saved?.filePath && !options?.nativePublicationKey && /image|panorama|animation/.test(fallbackPrefix)) {
+      await verifyGeneratedImage(saved.filePath, options?.signal);
+      await options?.assertCurrent?.();
+      throwIfMediaReadAborted(options?.signal);
+    }
     if (saved?.filePath && /\.(?:gif|svg)$/i.test(saved.filePath)) {
       dimensions = await readPersistedImageDimensions(saved.filePath, options);
+    } else if (saved?.filePath && fallbackPrefix === 'ai-image' && !options?.nativeResultStaging && !options?.namedRootImage) {
+      // 原生回执在恢复最终文件时取尺寸，普通生图在这里把实际尺寸交给节点。
+      dimensions = await tryReadImageDimensions(saved.filePath, options?.signal);
+      await options?.assertCurrent?.();
+      throwIfMediaReadAborted(options?.signal);
     }
   } catch (error) {
     if (isAbortError(error) || options?.signal?.aborted) {
@@ -985,7 +1049,11 @@ export async function downloadUrlAndSave(
     const fileName = options?.namedRootImage ? buildRootImageFileName(baseName, extension, fallbackPrefix)
       : baseName && baseName.trim() ? buildNodeFileName(baseName, extension, fallbackPrefix)
         : sourceName ? sanitizeFileName(sourceName) : extractFileNameFromUrl(url, fallbackPrefix);
-    const dataDir = await mediaWriteDirectory(projectId, options);
+    const retryVideo = !sourcePath && fallbackPrefix === 'ai-video'
+      && (options?.retryVideoDownload ?? Boolean(options?.mediaDownloadAccess));
+    const dataDir = retryVideo && !options?.nativeResultStaging
+      ? await readVideoResultDirectory(() => mediaWriteDirectory(projectId, options), options)
+      : await mediaWriteDirectory(projectId, options);
     if (!dataDir) return null;
     // Start with the built-in raster contracts. A signed CDN result still
     // belongs to its bound provider, while unrelated AVIF imports stay unchanged.
@@ -1003,20 +1071,18 @@ export async function downloadUrlAndSave(
       async () => {
         const destPath = await resolveUniqueDestPath(dataDir, fileName, true);
         const expectedMediaKind = generatedImage ? 'image' : fallbackPrefix.includes('video') ? 'video' : undefined;
+        // 只接受原生取件命令本身拒绝的情况，防止暂存登记或写后守卫失败导致二次落盘。
+        let transferRejected = false;
         const downloaded = sourcePath
           ? await runNativeFileTransfer('copy_file_streamed', { sourcePath, destinationPath: destPath }, options)
-          : await downloadRemoteMediaToPath(remoteRequest, destPath, expectedMediaKind, options).catch(async (error: unknown) => {
-            const failure = describeMediaPersistenceFailure(error);
-            if (fallbackPrefix !== 'ai-video' || !options?.mediaDownloadAccess || options.signal?.aborted || isAbortError(error)
-              || !['http', 'network', 'timeout'].includes(failure.kind)) throw error;
-            const alternate = (await import('./ai/modelProtocolPoll')).getVideoDownloadAlternate(options.mediaDownloadAccess, url);
-            if (!alternate) throw error;
-            await options.assertCurrent?.();
-            throwIfMediaReadAborted(options.signal);
-            const result = await downloadRemoteMediaToPath({ url: alternate }, destPath, expectedMediaKind, options);
-            usedAlternate = true;
-            return result;
-          });
+          : await downloadRemoteMediaToPath(remoteRequest, destPath, expectedMediaKind, options, () => { transferRejected = true; })
+            .catch(async (error: unknown) => {
+              if (!retryVideo || !transferRejected || options?.signal?.aborted || isAbortError(error)) throw error;
+              const retryOptions = typeof options?.retryVideoDownload === 'object' ? { ...options, ...options.retryVideoDownload } : options;
+              const next = await nextVideoDownloadRequest(error, url, remoteRequest, retryOptions);
+              usedAlternate = next !== remoteRequest;
+              return downloadRemoteMediaToPath(next, destPath, expectedMediaKind, retryOptions);
+            });
         // 普通保存沿用既有下载合同，使用容器校验结果或服务端 MIME 修正已知图片扩展名。
         const actualExtension = resolveImageExtension && downloaded.contentType
           ? options?.namedRootImage ? namedRootImageExtension(extension, downloaded.contentType) : MIME_TO_EXT[downloaded.contentType]
@@ -1075,7 +1141,8 @@ export async function renameProjectFileToLabel(
   filePath: string,
   newLabel: string,
   projectId: string,
-): Promise<{ filePath: string; assetUrl: string; fileName: string } | null> {
+  options?: { assetId?: string; onRelocated: (move: MediaRelocation) => unknown; assertCurrent?: () => void },
+): Promise<{ filePath: string; assetUrl: string; fileName: string; warning?: string } | null> {
   if (!isTauriEnv() || !filePath || isNativeProjectBindingFile(filePath)) return null;
   const projectDir = await getProjectDataDir(projectId);
   if (!projectDir) return null;
@@ -1097,21 +1164,44 @@ export async function renameProjectFileToLabel(
   const newName = buildNodeFileName(baseLabel, ext, 'file');
   if (newName === oldName || isNativeProjectBindingFile(newName)) return null;
 
+  const lockKey = mediaFileAllocationKey(normPath);
+  if (assetRenameLocks.has(lockKey)) throw new Error('此文件正在改名，请稍候');
+  assetRenameLocks.add(lockKey);
   try {
     // 就地改名：分组内的文件留在自己的子文件夹，否则会被搬回项目根目录
     const currentDir = normPath.slice(0, normPath.length - oldName.length - 1);
     const destPath = await resolveUniqueDestPath(currentDir, newName, true);
-    if (native && isNativeProjectMediaContentPath(getRelativeAssetPath(destPath, projectDir))) return null;
-    await rename(filePath, destPath);
+    const target = getRelativeAssetPath(destPath, projectDir);
+    if (native && (!target || isNativeProjectMediaContentPath(target))) return null;
+    const fileName = destPath.replace(/\\/g, '/').split('/').pop() || newName;
+    if (native && options && target) {
+      const info = await lstat(filePath);
+      if (!info.isFile || info.isSymlink) throw new Error('仅支持普通文件');
+      const { getAssetIndexById, getAssetIndexByPath } = await import('./indexedDbService');
+      const indexed = options.assetId ? await getAssetIndexById(options.assetId) : await getAssetIndexByPath(normPath);
+      if (indexed && (indexed.assetId.startsWith('na2-') || assetRenameKey(indexed.path) !== assetRenameKey(normPath))) {
+        throw new Error('文件位置已变化或归属受保护，不能改名');
+      }
+      const identity = await identifyAsset(normPath, { assetId: options.assetId, source: 'project', rootPath: projectDir, projectId });
+      const [oldAssetUrl, assetUrl] = await Promise.all([getAssetUrlFromPath(filePath), getAssetUrlFromPath(destPath)]);
+      if (!assetUrl) throw new Error('无法解析改名后的文件位置');
+      const move = { oldPath: normPath, newPath: stripVerbatimPrefix(destPath).replace(/\\/g, '/'),
+        oldAssetUrl, assetUrl, relativePath: target, renamedFileName: fileName, projectId };
+      const { prepareFolderRelocation } = await import('./projectStore/folderMediaRelocations');
+      await prepareFolderRelocation(move, { oldRelativePath: relativePath, assetId: identity.assetId });
+      const warning = await commitAssetRename(move, options.onRelocated, options.assertCurrent);
+      return { filePath: move.newPath, assetUrl, fileName, ...(warning ? { warning } : {}) };
+    }
+    await withRenameDestination(destPath, () => rename(filePath, destPath));
     notifyProjectDiskChanged();
     const convertFileSrc = await getConvertFileSrc();
     const assetUrl = convertFileSrc ? convertFileSrc(destPath) : '';
-    const fileName = destPath.replace(/\\/g, '/').split('/').pop() || newName;
     return { filePath: destPath, assetUrl, fileName };
   } catch (err) {
+    if (options) throw err;
     console.warn('[fileService] renameProjectFileToLabel failed:', filePath, err);
     return null;
-  }
+  } finally { assetRenameLocks.delete(lockKey); }
 }
 
 /** 磁盘改名结果；部分完成时同时返回最新位置和提醒。 */
@@ -1121,11 +1211,61 @@ export interface AssetFileRenameResult {
 }
 
 const assetRenameLocks = new Set<string>();
+function assetRenameKey(path: string) {
+  const normalized = stripVerbatimPrefix(path).replace(/\\/g, '/');
+  return /^[a-z]:\//i.test(normalized) || normalized.startsWith('//') ? normalized.toLowerCase() : normalized;
+}
+
+// 节点和资源库共用源、目标占位，直到引用同步或回滚结束才允许下一次改名。
+async function withRenameDestination<T>(path: string, operation: () => Promise<T>): Promise<T> {
+  const key = mediaFileAllocationKey(path);
+  if (assetRenameLocks.has(key)) throw new Error('目标文件正在改名，请稍候');
+  assetRenameLocks.add(key);
+  try { return await operation(); }
+  finally { assetRenameLocks.delete(key); }
+}
+
+function commitAssetRename(move: MediaRelocation, onRelocated: (move: MediaRelocation) => unknown,
+  assertCurrent?: () => void): Promise<string | undefined> {
+  return withRenameDestination(move.newPath, () => renameAndSyncReferences(move, onRelocated, assertCurrent));
+}
+
+async function renameAndSyncReferences(move: MediaRelocation, onRelocated: (move: MediaRelocation) => unknown,
+  assertCurrent?: () => void): Promise<string | undefined> {
+  const { oldPath: path, newPath } = move;
+  if (await exists(newPath)) throw new Error('已有同名文件，请换一个名称');
+  assertCurrent?.();
+  await rename(path, newPath);
+  try {
+    await persistMediaRelocation(move);
+  } catch {
+    try {
+      if (await exists(path)) throw new Error('原位置已被占用');
+      await rename(newPath, path);
+    } catch {
+      notifyProjectDiskChanged();
+      const oldName = path.split('/').at(-1);
+      const newName = newPath.split('/').at(-1);
+      return `引用同步和磁盘回滚均失败。请核对“${newName}”，确认原名未被占用后手动恢复为“${oldName}”。`;
+    }
+    throw new Error('引用同步失败，已恢复磁盘原文件名');
+  }
+  try { await onRelocated(move); }
+  catch {
+    // 索引与持久日志已经提交，不能单独回滚物理名称。重新打开作品时从当前版本续接。
+    notifyProjectDiskChanged();
+    return '文件已改名，画布引用更新待核对，请重新打开项目。';
+  }
+  notifyProjectDiskChanged();
+  try { await completeMediaRelocation(move); }
+  catch { return '文件已改名，引用已同步，但操作记录尚未完成清理。'; }
+}
 
 /** 就地改名图片或文档；保留资产身份，引用同步失败时恢复磁盘原名。 */
 export async function renameAssetFile(
   file: AssetFileEntry, label: string, projectId: string | undefined, roots: readonly string[],
-  onRelocated: (move: MediaRelocation) => void,
+  // 同步回调的返回值不参与改名结果，异步回调必须在清理日志之前结束。
+  onRelocated: (move: MediaRelocation) => unknown,
 ): Promise<AssetFileRenameResult> {
   if (!isTauriEnv() || !['image', 'text'].includes(file.category) || file.availability === 'offline') throw new Error('仅支持重命名可访问的本地图片或文本文件');
   const path = stripVerbatimPrefix(file.path).replace(/\\/g, '/');
@@ -1142,7 +1282,7 @@ export async function renameAssetFile(
   if (isNativeProjectBindingFile(path) || isNativeProjectBindingFile(name)) throw new Error('项目归属标记由应用管理，不能改名');
   if (name === oldName) return { file };
   const newPath = `${path.slice(0, path.lastIndexOf('/') + 1)}${name}`;
-  const lockKey = /^[a-z]:\//i.test(path) ? path.toLowerCase() : path;
+  const lockKey = mediaFileAllocationKey(path);
   if (assetRenameLocks.has(lockKey)) throw new Error('此文件正在改名，请稍候');
   assetRenameLocks.add(lockKey);
   try {
@@ -1151,8 +1291,7 @@ export async function renameAssetFile(
     const { fingerprintAssetImage } = await import('./fs/assetImageMetadata');
     const indexed = file.assetId ? await getAssetIndexById(file.assetId) : await getAssetIndexByPath(path);
     if (indexed?.assetId.startsWith('na2-')) throw new Error('此文件属于项目恢复点的固定素材副本，请先复制为普通素材再改名');
-    const samePath = (value: string) => /^[a-z]:\//i.test(value) ? value.toLowerCase() : value;
-    if (indexed && samePath(indexed.path.replace(/\\/g, '/')) !== samePath(path)) throw new Error('文件位置已变化，请刷新后重试');
+    if (indexed && assetRenameKey(indexed.path) !== assetRenameKey(path)) throw new Error('文件位置已变化，请刷新后重试');
     const source = indexed?.source ?? file.source;
     const ownerId = projectId ?? indexed?.projectId;
     const root = source === 'project' && ownerId ? await getProjectDataDir(ownerId)
@@ -1183,27 +1322,10 @@ export async function renameAssetFile(
       ...(source !== 'project' ? { assetMove: { assetId: identity.assetId, rootPath: root, source: source as 'global' | 'folder',
         digest: content.digest, totalBytes: 'bytes' in content ? content.bytes : content.size, mtimeMs: info.mtime?.getTime() ?? 0 } } : {}) };
     const next: AssetFileEntry = { ...file, assetId: identity.assetId, name, path: newPath, assetUrl, relativePath };
-    // 再次检查目标，名称冲突时不使用自动加序号或覆盖路径。
-    if (await exists(newPath)) throw new Error('已有同名文件，请换一个名称');
-    await rename(path, newPath);
-    try {
-      await persistMediaRelocation(move);
-    } catch {
-      try {
-        if (await exists(path)) throw new Error('原位置已被占用');
-        await rename(newPath, path);
-      } catch {
-        onRelocated(move);
-        notifyProjectDiskChanged();
-        return { file: next, warning: '磁盘文件已改名，但引用同步失败且无法恢复原名，请重新打开资源库检查。' };
-      }
-      throw new Error('引用同步失败，已恢复磁盘原文件名');
-    }
-    onRelocated(move);
-    notifyProjectDiskChanged();
-    try { await completeMediaRelocation(move); }
-    catch { return { file: next, warning: '文件已改名，引用已同步，但操作记录尚未完成清理。' }; }
-    return { file: next };
+    const { prepareFolderRelocation } = await import('./projectStore/folderMediaRelocations');
+    await prepareFolderRelocation(move, source === 'project' ? { oldRelativePath, assetId: identity.assetId } : undefined);
+    const warning = await commitAssetRename(move, onRelocated);
+    return { file: next, ...(warning ? { warning } : {}) };
   } finally { assetRenameLocks.delete(lockKey); }
 }
 

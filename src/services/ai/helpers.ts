@@ -2,7 +2,7 @@
  * ai/helpers — 模型解析、尺寸格式化、响应解析
  */
 import { useAppStore } from '../../store/useAppStore';
-import type { ApiProviderConfig, GeneralModelConfig } from '../../types';
+import type { ApiProviderConfig, AppConfig, GeneralModelConfig } from '../../types';
 import { getProviderDefinition, isRetiredProviderConnection, type ProviderDefinition } from './providerCatalogService';
 
 /** 去掉 model value 中的 provider/ 前缀，得到实际的模型名 */
@@ -95,26 +95,35 @@ export interface ResolvedGeneralModelConnection {
   baseUrl: string;
 }
 
+/** 菜单与提交按各自的连接快照解析地址，不读取密钥。 */
+export function resolveGeneralModelEndpoint(
+  providerConfigId: string,
+  provider: Pick<ApiProviderConfig, 'catalogId' | 'baseUrl'> | undefined,
+  { forRecovery = false }: { forRecovery?: boolean } = {},
+): Pick<ResolvedGeneralModelConnection, 'definition' | 'baseUrl'> | undefined {
+  if (!providerConfigId || !provider || (!forRecovery && isRetiredProviderConnection(providerConfigId, provider))) return undefined;
+  const definition = getProviderDefinition(providerConfigId, provider);
+  return { definition, baseUrl: provider.baseUrl?.trim() || definition?.defaultBaseUrl || '' };
+}
+
 /** 通过模型引用解析当前连接；地址缺省时沿用内置厂商定义，密钥只取该连接。 */
 export function resolveGeneralModelConnection(
   modelValue: string,
-  { forRecovery = false }: { forRecovery?: boolean } = {},
+  { forRecovery = false, config = useAppStore.getState().config }: { forRecovery?: boolean; config?: AppConfig } = {},
 ): ResolvedGeneralModelConnection | undefined {
-  const config = useAppStore.getState().config;
   const gmId = modelValue.replace(/^general\//, '');
   const model = config.generalModels?.find((item) => item.id === gmId);
   if (!model?.providerConfigId) return undefined;
   const provider = config.providers[model.providerConfigId];
-  if (!provider) return undefined;
-  if (!forRecovery && isRetiredProviderConnection(model.providerConfigId, provider)) return undefined;
-  const definition = getProviderDefinition(model.providerConfigId, provider);
+  const endpoint = resolveGeneralModelEndpoint(model.providerConfigId, provider, { forRecovery });
+  if (!endpoint) return undefined;
   return {
     model,
     providerConfigId: model.providerConfigId,
     provider,
-    definition,
+    definition: endpoint.definition,
     apiKey: provider.apiKey || '',
-    baseUrl: provider.baseUrl?.trim() || definition?.defaultBaseUrl || '',
+    baseUrl: endpoint.baseUrl,
   };
 }
 

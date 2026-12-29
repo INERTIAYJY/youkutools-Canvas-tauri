@@ -61,6 +61,17 @@ const WORKFLOW_MEDIA_KIND: Partial<Record<WorkflowCategory, MediaModelKind>> = {
 };
 
 const APIMART_TEXT_UPDATES = [
+  ['gpt-6.3-astra', 'GPT-6.3 Astra'],
+  ['claude-sonnet-5-5', 'Claude Sonnet 5.5'],
+  ['claude-haiku-5-5', 'Claude Haiku 5.5'],
+  ['claude-fable-5.1', 'Claude Fable 5.1'],
+  ['claude-fable-5.2', 'Claude Fable 5.2'],
+  ['gemini-helium', 'Gemini Helium'],
+  ['gemini-3.7-flash', 'Gemini 3.7 Flash'],
+  ['MiniMax-M4', 'MiniMax M4'],
+  ['qwen4-max', 'Qwen 4 Max'],
+  ['kimi-k3', 'Kimi K3'],
+  ['step-3.7-flash', 'Step 3.7 Flash'],
   ['gpt-6.2-astra', 'GPT-6.2 Astra'],
   ['gpt-6.2-sol', 'GPT-6.2 Sol'],
   ['gpt-6.1-terra', 'GPT-6.1 Terra'],
@@ -77,6 +88,7 @@ const APIMART_TEXT_UPDATES = [
 ];
 
 const APIMART_IMAGE_UPDATES = [
+  ['flux-3.1-image', 'FLUX 3.1 Image', '1–16 MP，支持最多 10 张参考图'],
   ['kling-v4-image', 'Kling Image 4.0', '2K/4K/8K，支持参考图'],
   ['kling-v4-long-image', 'Kling Image 4.0 网页长图', '1K/2K，当前支持文生网页长图'],
   ['gemini-nano-banana-3', 'Nano Banana 3', '1K/2K/4K/8K，支持参考图'],
@@ -92,7 +104,8 @@ const APIMART_IMAGE_UPDATES = [
 ];
 
 // 没有勾选记录的旧连接沿用原有默认模型。新增候选需要明确勾选。
-const APIMART_OPT_IN_MODEL_REFS = new Set([
+const OPT_IN_MODEL_REFS = new Set([
+  'grsai/gpt-6.3-astra', 'grsai/happywan',
   ...APIMART_TEXT_UPDATES.map(([id]) => `apimart/${id}`),
   ...APIMART_IMAGE_UPDATES.map(([id]) => `apimart/${id}`),
   ...APIMART_OMNI_12_MODELS.map(({ id }) => `apimart/${id}`),
@@ -728,6 +741,39 @@ export const defaultModelGroups: ModelGroup[] = [
   },
 ];
 
+/** 仅给已有节点的按钮补名称，菜单、选择和提交仍使用各自的原始目录。 */
+export function getHiddenNodeModelLabel(
+  config: ProviderModelVisibilityConfig & Pick<AppConfig, 'generalModels'>,
+  nodeType: NodeType,
+  value: string,
+): string | undefined {
+  const category = modelCategoryForNodeType(nodeType);
+  if (!category) return undefined;
+  const [source] = value.split('/', 1);
+  const general = source === 'general'
+    ? config.generalModels?.find((model) => `general/${model.id}` === value)
+    : undefined;
+  const id = general?.providerConfigId ?? providerConfigIdForGroup(source);
+  const provider = config.providers[id];
+  if (!provider?.visibleModelCategories || provider.visibleModelCategories.includes(category)
+    || isRetiredProviderConnection(id, provider)) return undefined;
+  if (general) {
+    if (general.category !== category || !provider.apiKey?.trim()) return undefined;
+    const selected = provider.selectedModels;
+    if (selected && !selected.some((item) => item.id === general.modelId && item.category === category)) return undefined;
+    return generalModelLabel(general, config);
+  }
+
+  const group = defaultModelGroups.find((entry) => entry.id === source);
+  if (!group) return undefined;
+  // 只对这个连接临时忽略分类可见性，保留勾选、手动分类和专用型号过滤。
+  const [visible] = getConfiguredModelGroups({
+    providers: { [id]: { ...provider, visibleModelCategories: undefined } },
+    dreaminaAuth: config.dreaminaAuth,
+  }, nodeType, [group]);
+  return visible?.models.find((model) => model.value === value)?.label;
+}
+
 function modelCategoryForNodeType(nodeType: NodeType): GeneralModelCategory | null {
   if (nodeType === 'ai-text') return 'text';
   if (nodeType === 'ai-image' || nodeType === 'ai-animation' || nodeType === 'ai-panorama') return 'image';
@@ -736,15 +782,74 @@ function modelCategoryForNodeType(nodeType: NodeType): GeneralModelCategory | nu
   return null;
 }
 
+/** 只去掉厂商前缀，保留型号内的大小写、分隔符和路径。 */
+export function rawCatalogModelId(value: string, provider: string): string {
+  if (provider === 'runninghub') return normalizeRunningHubModelId(value);
+  const prefix = `${provider}/`;
+  return value.startsWith(prefix) ? value.slice(prefix.length) : value;
+}
+
 function normalizedCatalogModelId(value: string, provider: string): string {
-  if (provider === 'runninghub') return normalizeRunningHubModelId(value).toLowerCase();
-  const providerPrefix = `${provider}/`;
-  const modelId = value.startsWith(providerPrefix) ? value.slice(providerPrefix.length) : value;
-  return modelId.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const raw = rawCatalogModelId(value, provider).toLowerCase();
+  return provider === 'runninghub' ? raw : raw.replace(/[^a-z0-9]/g, '');
+}
+
+/** 仅在同一份目录或勾选清单确实列出了不同 ID 时拆分别名。旧配置的单个别名仍能命中内置项。 */
+function configuredModelKey(
+  provider: string,
+  catalog: readonly ProviderModelSelection[] | undefined,
+  selections: readonly ProviderModelSelection[],
+) {
+  const ambiguous = new Set<string>();
+  for (const list of [catalog, selections]) {
+    if (!list) continue;
+    const firstId = new Map<string, string>();
+    for (const { id } of list) {
+      const normalized = normalizedCatalogModelId(id, provider);
+      const raw = rawCatalogModelId(id, provider);
+      const prior = firstId.get(normalized);
+      if (prior === undefined) firstId.set(normalized, raw);
+      else if (prior !== raw) ambiguous.add(normalized);
+    }
+  }
+  return (value: string) => {
+    const normalized = normalizedCatalogModelId(value, provider);
+    return !normalized || ambiguous.has(normalized) ? 'exact:' + rawCatalogModelId(value, provider) : normalized;
+  };
+}
+
+/** 节点和助手拿到的是去掉厂商前缀的请求 ID。手填 ID 还可能保留前缀或使用目录别名。 */
+export function findSelectedTextModel(
+  models: readonly ProviderModelSelection[] | undefined,
+  provider: string,
+  modelId: string,
+): ProviderModelSelection | undefined {
+  if (!models?.length) return undefined;
+  const exact = models.find((item) => item.id === modelId)
+    ?? models.find((item) => item.id === `${provider}/${modelId}`);
+  if (exact) return exact;
+  const normalized = normalizedCatalogModelId(modelId, provider);
+  if (!normalized) return undefined;
+  return models.find((item) => item.category === 'text'
+    && normalizedCatalogModelId(item.id, provider) === normalized);
+}
+
+export function selectedTextInputModalities(
+  models: readonly ProviderModelSelection[] | undefined,
+  provider: string,
+  modelId: string,
+): ProviderModelSelection['inputModalities'] {
+  return findSelectedTextModel(models, provider, modelId)?.inputModalities;
 }
 
 function providerConfigIdForGroup(groupId: string): string {
   return groupId === 'runninghub' ? 'runninghub-model' : groupId;
+}
+
+function selectedTextContext(model: ProviderModelSelection): Pick<ModelOption, 'contextWindow'> {
+  return model.category === 'text' && model.contextWindow !== undefined
+    ? { contextWindow: model.contextWindow }
+    : {};
 }
 
 function createConfiguredModelOption(
@@ -761,6 +866,7 @@ function createConfiguredModelOption(
     label: model.name,
     description: model.description || `ID: ${model.id}`,
     inputModalities: model.inputModalities,
+    ...selectedTextContext(model),
     icon: group.icon,
     iconType: group.iconType,
     badgeText: group.badgeText,
@@ -772,17 +878,21 @@ export function isProviderCategoryVisible(
   config: ProviderModelVisibilityConfig,
   providerConfigId: string | undefined,
   category: GeneralModelCategory,
+  surface: 'node' | 'assistant' = 'node',
 ): boolean {
   if (!providerConfigId) return true;
   const provider = config.providers[providerConfigId];
   if (!provider || isRetiredProviderConnection(providerConfigId, provider)) return false;
-  return provider.visibleModelCategories === undefined
+  // 连接的分类开关只隐藏节点选项，不停用已勾选的助手文本模型。
+  return (surface === 'assistant' && category === 'text')
+    || provider.visibleModelCategories === undefined
     || provider.visibleModelCategories.includes(category);
 }
 
 interface ConfiguredModelGroupOptions {
   /** Special-purpose model groups may use adapter-specific IDs that are not catalog IDs. */
   filterSelectedModels?: boolean;
+  surface?: 'node' | 'assistant';
 }
 
 /**
@@ -814,40 +924,45 @@ export function getConfiguredModelGroups(
     const seedlingLegacyConnection = group.id === 'seedling' && !!config.seedlingAuth?.loggedIn;
     if (!provider && !dreaminaLegacyConnection && !seedlingLegacyConnection) return [];
     if (group.id !== 'dreamina' && group.id !== 'seedling' && group.id !== 'muse' && !provider?.apiKey) return [];
-    if (provider && !isProviderCategoryVisible(config, providerConfigId, category)) return [];
+    if (provider && !isProviderCategoryVisible(config, providerConfigId, category, options.surface)) return [];
 
     const modelProvider = group.models[0]?.provider || group.id;
-    const selectedModels = group.id === 'apimart'
+    const selections = group.id === 'apimart'
       ? replaceLegacyApimartOmni(provider?.selectedModels)
       : provider?.selectedModels;
-    const selectedIds = selectedModels === undefined
-      ? null
-      : new Set(selectedModels.map((model) => normalizedCatalogModelId(model.id, modelProvider)));
+    // 用户改过分类时不能再按内置 ID 把同一模型加回旧分类。自动目录及专用选择器保留旧规则。
+    const selectedModels = filterSelectedModels
+      ? selections?.filter((model) => !model.categoryManual || model.category === category)
+      : selections;
+    const key = filterSelectedModels && selections?.length
+      ? configuredModelKey(modelProvider, provider?.catalogModels, selections)
+      : (value: string) => normalizedCatalogModelId(value, modelProvider);
+    const selectedById = new Map<string, ProviderModelSelection>();
+    for (const selected of selectedModels ?? []) {
+      const id = key(selected.id);
+      if (!selectedById.has(id)) selectedById.set(id, selected);
+    }
     const models = group.models.filter((model) => {
-      if (group.id === 'runninghub' && filterSelectedModels && selectedIds === null && !isLegacyRunningHubModel(model.value)) return false;
+      if (group.id === 'runninghub' && filterSelectedModels && selectedModels === undefined && !isLegacyRunningHubModel(model.value)) return false;
       if (!model.nodeTypes.includes(modelNodeType)) return false;
       if (!filterSelectedModels) return true;
-      if (selectedIds === null) return group.id !== 'apimart' || !APIMART_OPT_IN_MODEL_REFS.has(model.value);
-      return selectedIds.has(normalizedCatalogModelId(model.value, modelProvider));
+      if (selectedModels === undefined) return !OPT_IN_MODEL_REFS.has(model.value);
+      return selectedById.has(key(model.value));
     }).map((model) => {
-      const selected = selectedModels?.find(
-        (candidate) => normalizedCatalogModelId(candidate.id, modelProvider)
-          === normalizedCatalogModelId(model.value, modelProvider),
-      );
+      const selected = selectedById.get(key(model.value));
       return selected
         ? {
             ...model,
             description: selected.description || model.description,
             inputModalities: selected.inputModalities,
+            ...(category === 'text' ? selectedTextContext(selected) : {}),
           }
         : model;
     });
     if (filterSelectedModels && selectedModels) {
-      const configuredIds = new Set(
-        models.map((model) => normalizedCatalogModelId(model.value, modelProvider)),
-      );
+      const configuredIds = new Set(models.map((model) => key(model.value)));
       for (const selectedModel of selectedModels) {
-        const normalizedId = normalizedCatalogModelId(selectedModel.id, modelProvider);
+        const normalizedId = key(selectedModel.id);
         if (selectedModel.category !== category || configuredIds.has(normalizedId)) continue;
         if (group.id === 'runninghub' && !getRunningHubModel(selectedModel.id)) continue;
         models.push(createConfiguredModelOption(group, selectedModel));
@@ -923,16 +1038,21 @@ export function getGeneralModelGroups(
   generalModels: GeneralModelConfig[],
   config: ProviderModelVisibilityConfig,
   nodeType: NodeType,
-  labels: { genericName?: string; genericDescription?: string } = {},
+  options: { genericName?: string; genericDescription?: string; surface?: 'node' | 'assistant' } = {},
 ): ModelGroup[] {
   const dedicatedGroups = new Map<string, ModelGroup>();
   const genericModels: ModelOption[] = [];
   for (const model of generalModels) {
     if (
       !CATEGORY_TO_NODE_TYPES[model.category].includes(nodeType)
-      || !isProviderCategoryVisible(config, model.providerConfigId, model.category)
+      || !isProviderCategoryVisible(config, model.providerConfigId, model.category, options.surface)
     ) continue;
     const option = createGeneralModelOption(model, config);
+    // 自定义文本节点允许非流式协议，助手须与发送前的 SSE 声明检查一致。
+    if (options.surface === 'assistant' && model.category === 'text'
+      && model.executionProfile?.preset === 'custom' && model.executionProfile.protocol?.streamFormat !== 'openai-sse') {
+      option.assistantProtocolUnsupported = true;
+    }
     const presentation = dedicatedGeneralModelGroup(model, config);
     if (!presentation) {
       genericModels.push(option);
@@ -946,13 +1066,22 @@ export function getGeneralModelGroups(
   if (genericModels.length > 0) {
     groups.push({
       id: 'general-models',
-      name: labels.genericName || '通用模型',
-      description: labels.genericDescription || '用户自定义的兼容接口模型',
+      name: options.genericName || '通用模型',
+      description: options.genericDescription || '用户自定义的兼容接口模型',
       iconType: 'badge',
       badgeText: 'GM',
       models: genericModels,
     });
   }
+  return groups;
+}
+
+/** 请求和预算单独解析通用模型；窗口传入通用项以获得同一规则下的完整目录。 */
+export function getAssistantTextModelGroups(
+  config: ProviderModelVisibilityConfig, generalModels?: GeneralModelConfig[],
+): ModelGroup[] {
+  const groups = getConfiguredModelGroups(config, 'ai-text', defaultModelGroups, { surface: 'assistant' });
+  if (generalModels) groups.push(...getGeneralModelGroups(generalModels, config, 'ai-text', { surface: 'assistant' }));
   return groups;
 }
 

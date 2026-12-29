@@ -71,6 +71,8 @@ import {
 import {
   CATEGORY_ORDER,
   buildRelayAssistantPrompt,
+  openExternal,
+  resolveProviderConnectionSite,
   type CatalogStatus,
   type ProviderConnectionDialogProps,
 } from './providerConnection/providerConnectionShared';
@@ -159,6 +161,7 @@ export default function ProviderConnectionDialog({
   const [chatApiProtocol, setChatApiProtocol] = useState<ChatApiProtocol>(
     () => resolveChatApiProtocol(initialConfig?.chatApiProtocol),
   );
+  const [mergeSystemMessages, setMergeSystemMessages] = useState(initialConfig?.mergeSystemMessages === true);
   const [genericApiKey, setGenericApiKey] = useState(initialConfig?.apiKey || '');
   const [museCredentialReady, setMuseCredentialReady] = useState(false);
   const [baseUrl, setBaseUrl] = useState(initialBaseUrl);
@@ -199,10 +202,19 @@ export default function ProviderConnectionDialog({
       // 副本以保存的启用模型为准，避免旧目录中的参数或协议覆盖它们。
       const copiedSelections = creatingCopy ? new Map(initialSelectedModels.map((model) => [model.id, model])) : undefined;
       // Kling 的目录保留官方默认值，已启用模型保存用户收紧的限制。
-      return mergeModels(catalog, initialSelectedModels, {
+      const merged = mergeModels(catalog, initialSelectedModels, {
         preferIncomingConfiguration: options.preferIncomingConfiguration || initialDefinition?.id === 'kling',
-      })
-        .map((model) => copiedSelections?.get(model.id) ?? applyKnownVideoTemplateDefaults(model, initialBaseUrl));
+        preferIncomingManualMetadata: editing,
+      });
+      // 自定义图片的已选协议和参考图格式优先于同名缓存，未配置的型号沿用目录默认值。
+      const configuredImages = editing && initialDefinition?.id === 'custom-openai'
+        ? initialSelectedModels.filter((model) => model.category === 'image'
+          && (model.executionProfile || model.imageReferenceRequestMode))
+        : [];
+      const restored = configuredImages.length
+        ? mergeModels(merged, configuredImages, { preferIncomingConfiguration: true })
+        : merged;
+      return restored.map((model) => copiedSelections?.get(model.id) ?? applyKnownVideoTemplateDefaults(model, initialBaseUrl));
     },
   );
   const [magpieSnapshot, setMagpieSnapshot] = useState(() => initialDefinition?.id === 'magpie' && initialConfig?.catalogModels !== undefined
@@ -243,6 +255,7 @@ export default function ProviderConnectionDialog({
   const [protocolValid, setProtocolValid] = useState(true);
   const [categoryEditModelId, setCategoryEditModelId] = useState<string | null>(null);
   const [testSessionScope] = useState(() => connectionId || createConnectionId('custom-openai'));
+  const newConnectionIdRef = useRef<string | null>(null);
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
   const protocolDraftInvalidRef = useRef(false);
@@ -255,13 +268,17 @@ export default function ProviderConnectionDialog({
   const [draftBaseline, setDraftBaseline] = useState(() => ({
     snapshot: serializeConnectionDraft(currentConnectionDraft()),
     apiKey,
+    mergeSystemMessages,
   }));
 
   const definition = getProviderDefinition(definitionId);
+  const externalUrl = definition && resolveProviderConnectionSite(definition, baseUrl).externalUrl;
   const definitions = getProviderDefinitions();
   const webSearchDefinitions = getWebSearchProviderDefinitions();
   const isWebSearchProvider = definition?.kind === 'web-search';
   const isWorkflowApi = definition?.kind === 'workflow-api';
+  const isModel3D = definition?.kind === 'model3d';
+  const usesModelPicker = !isWebSearchProvider && !isWorkflowApi && !isModel3D;
   const hasWebSearchConnection = webSearchDefinitions.some((item) =>
     Boolean(providerConfigs[item.id]?.apiKey?.trim()),
   );
@@ -335,13 +352,14 @@ export default function ProviderConnectionDialog({
     if (!target) return '';
     if (creatingCopy && target === normalizeBaseUrl(initialConfig.baseUrl, chatApiProtocol)
       && chatApiProtocol === resolveChatApiProtocol(initialConfig.chatApiProtocol)) return '';
-    const match = Object.values(providerConfigs).find((item) => (
-      item.catalogId === 'custom-openai'
+    const match = Object.entries(providerConfigs).find(([id, item]) => (
+      id !== testSessionScope
+      && item.catalogId === 'custom-openai'
       && resolveChatApiProtocol(item.chatApiProtocol) === chatApiProtocol
       && normalizeBaseUrl(item.baseUrl, chatApiProtocol) === target
     ));
-    return match?.name?.trim() || '';
-  }, [baseUrl, chatApiProtocol, creatingCopy, definition, editing, initialConfig, providerConfigs]);
+    return match?.[1].name?.trim() || '';
+  }, [baseUrl, chatApiProtocol, creatingCopy, definition, editing, initialConfig, providerConfigs, testSessionScope]);
 
   const missingCredentials = useMemo(() => {
     if (!definition) return true;
@@ -364,6 +382,7 @@ export default function ProviderConnectionDialog({
   const workflowOnlyConnection = definition?.id === 'runninghub-model' && !apiKey.trim();
 
   const hasConnectionChanges = () => (showSandConnections && hasSandKeys)
+    || (!!definition && mergeSystemMessages !== draftBaseline.mergeSystemMessages)
     || ((definition?.id === 'custom-openai' || definition?.id === 'volcengine')
       && (apiKey !== draftBaseline.apiKey
         || !!imageHostingApiKey
@@ -403,9 +422,11 @@ export default function ProviderConnectionDialog({
       const savedConfig = nextDefinition.kind === 'web-search'
         ? providerConfigs[nextDefinition.id]
         : undefined;
+      newConnectionIdRef.current = null;
       setDefinitionId(nextDefinition.id);
       setConnectionName(savedConfig?.name || nextDefinition.name);
       setChatApiProtocol(resolveChatApiProtocol(savedConfig?.chatApiProtocol));
+      setMergeSystemMessages(savedConfig?.mergeSystemMessages === true);
       setGenericApiKey(savedConfig?.apiKey || '');
       setBaseUrl(savedConfig?.baseUrl || nextDefinition.defaultBaseUrl || '');
       setImageHosting(savedConfig?.imageHosting);
@@ -446,6 +467,7 @@ export default function ProviderConnectionDialog({
           tosUpload: savedConfig?.tosUpload,
         }),
         apiKey: savedConfig?.apiKey || '',
+        mergeSystemMessages: savedConfig?.mergeSystemMessages === true,
       });
     }, true);
   };
@@ -878,7 +900,7 @@ export default function ProviderConnectionDialog({
       || navigationPendingRef.current
       || protocolDraftInvalidRef.current
       || missingCredentials
-      || (!isWebSearchProvider && !isWorkflowApi && !workflowOnlyConnection && selectedModels.length === 0)
+      || (usesModelPicker && !workflowOnlyConnection && selectedModels.length === 0)
       || !protocolValid
     ) return;
     try {
@@ -896,10 +918,13 @@ export default function ProviderConnectionDialog({
       setCatalogMessage(error instanceof Error ? error.message : t('视频能力配置无效'));
       return;
     }
-    const nextConnectionId = isWebSearchProvider
-      ? definition.id
-      : connectionId || (definition.id === 'custom-openai' ? testSessionScope : createConnectionId(definition.id));
-    const modelConfig = isWebSearchProvider || isWorkflowApi
+    // 配置可能已经写入，凭据或工作流保存仍会报错。同一草稿重试时沿用原连接。
+    let nextConnectionId = isWebSearchProvider ? definition.id : connectionId;
+    if (!nextConnectionId) {
+      newConnectionIdRef.current ??= definition.id === 'custom-openai' ? testSessionScope : createConnectionId(definition.id);
+      nextConnectionId = newConnectionIdRef.current;
+    }
+    const modelConfig = !usesModelPicker
       ? {}
       : {
           selectedModels: selectedModels.map(({ catalogTextLimits, ...model }) => ({
@@ -939,7 +964,9 @@ export default function ProviderConnectionDialog({
           baseUrl: isWorkflowApi ? normalizeWorkflowApiBaseUrl(baseUrl, true)
             : (definition.id === 'magpie' ? normalizeMagpieBaseUrl(baseUrl) : normalizeBaseUrl(baseUrl, chatApiProtocol)) || undefined,
           catalogId: definition.id,
-          ...(definition.id === 'custom-openai' ? { chatApiProtocol, imageHosting: savedImageHosting } : {}),
+          ...(mergeSystemMessages || draftBaseline.mergeSystemMessages ? { mergeSystemMessages } : {}),
+          ...(definition.id === 'custom-openai' || definition.id === 'magpie' ? { chatApiProtocol } : {}),
+          ...(definition.id === 'custom-openai' ? { imageHosting: savedImageHosting } : {}),
           ...(definition.id === 'volcengine' ? { tosUpload: savedTosUpload } : {}),
           ...modelConfig,
           ...(definition.id === 'volcengine' && assetLibraryConfig ? { assetLibrary: { ...assetLibraryConfig, projectName: assetLibraryConfig.projectName || 'default' } } : {}),
@@ -948,7 +975,7 @@ export default function ProviderConnectionDialog({
           ? { runninghubWorkflowApiKey: workflowApiKey.trim(), ...(activeRunningHubSite ? { runninghubSiteKeys: siteKeys } : {}) }
           : isWorkflowApi ? { workflowApiDrafts: workflowDrafts } : undefined,
       );
-      setDraftBaseline({ snapshot: serializeConnectionDraft({ ...currentConnectionDraft(), imageHosting: savedImageHosting, tosUpload: savedTosUpload }), apiKey });
+      setDraftBaseline({ snapshot: serializeConnectionDraft({ ...currentConnectionDraft(), imageHosting: savedImageHosting, tosUpload: savedTosUpload }), apiKey, mergeSystemMessages });
       if (definition.id === 'volcengine') {
         if (savedTosUpload?.credentialRef) tosCleanupRefs.current.delete(savedTosUpload.credentialRef);
         // 持久化过的旧引用由配置事务清理，这里只管前次保存失败留下的草稿。
@@ -979,11 +1006,19 @@ export default function ProviderConnectionDialog({
       zIndex={260}
     >
       <header className="provider-dialog-header">
-        <div>
+        <div className="min-w-0">
           <span className="provider-dialog-kicker">{editing ? t('编辑连接') : t('新建连接')}</span>
-          <h3>{isWebSearchProvider ? t('联网搜索') : definition ? isWorkflowApi ? t(definition.name) : definition.name : showSandConnections ? 'Sand AI' : t('选择 API 厂商')}</h3>
+          <div className="flex flex-wrap items-center gap-x-3">
+            <h3>{isWebSearchProvider ? t('联网搜索') : definition ? isWorkflowApi ? t(definition.name) : definition.name : showSandConnections ? 'Sand AI' : t('选择 API 厂商')}</h3>
+            {externalUrl && (
+              <button type="button" className="provider-external-link" disabled={saving} onClick={() => void openExternal(externalUrl)}>
+                <Icon icon="mdi:open-in-new" width="13" />
+                {definition?.id === 'grsai' ? t('前往 API Key 页面') : t('前往厂商控制台')}
+              </button>
+            )}
+          </div>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2">
           {definition?.id === 'custom-openai' && (
             <AnimatedButton
               type="button"
@@ -1048,6 +1083,9 @@ export default function ProviderConnectionDialog({
               connectionName={connectionName}
               setConnectionName={setConnectionName}
               chatApiProtocol={chatApiProtocol}
+              mergeSystemMessages={mergeSystemMessages}
+              setMergeSystemMessages={setMergeSystemMessages}
+              hasTextModels={configuredModels.some((model) => model.category === 'text')}
               setChatApiProtocol={(next) => {
                 if (definition.id === 'magpie' && next !== chatApiProtocol) invalidateMagpieCatalog();
                 setChatApiProtocol(next);
@@ -1109,9 +1147,11 @@ export default function ProviderConnectionDialog({
             )}
 
             {isWorkflowApi && <ProviderWorkflowSection drafts={workflowDrafts} onChange={setWorkflowDrafts} onValidityChange={setWorkflowValid} />}
-            {!isWebSearchProvider && !isWorkflowApi && (
+            {isModel3D && <p className="ui-hint p-3">{t('仅保存连接，在 3D 模型节点选择操作并确认计费。')}</p>}
+            {usesModelPicker && (
               <ProviderModelSection
                 definition={definition}
+                mergeSystemMessages={mergeSystemMessages}
                 models={configuredModels}
                 preferMultipartDraft={isNewCustomConnection}
                 filteredModels={filteredModels}
@@ -1167,7 +1207,7 @@ export default function ProviderConnectionDialog({
 
           <footer className="provider-dialog-footer">
             <span>
-              {isWebSearchProvider
+              {isModel3D ? t('3D 模型') : isWebSearchProvider
                 ? t('当前使用 {name}', { name: definition.name })
                 : isWorkflowApi ? t('将配置 {count} 个工作流', { count: workflowDrafts.length }) : selectedModels.length > 0
                   ? t('将启用 {count} 个模型', { count: selectedModels.length })
@@ -1184,7 +1224,7 @@ export default function ProviderConnectionDialog({
                   saving
                   || missingCredentials
                   || (isWorkflowApi && !workflowValid)
-                  || (!isWebSearchProvider && !isWorkflowApi && !workflowOnlyConnection && selectedModels.length === 0)
+                  || (usesModelPicker && !workflowOnlyConnection && selectedModels.length === 0)
                   || !protocolValid
                 }
                 onClick={() => void handleSave(Date.now())}

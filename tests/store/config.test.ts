@@ -4,9 +4,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AppConfig, ProviderModelSelection } from '../../src/types';
 import type { ConfigSaveOptions, LoadedConfig } from '../../src/services/storageService';
-import { ConfigConflictError, configWithoutSecrets } from '../../src/services/configPatch';
+import { applyConfigPatch, ConfigConflictError, configWithoutSecrets } from '../../src/services/configPatch';
 import { cloneAppearanceTheme, getBuiltinAppearanceTheme } from '../../src/services/appearance/appearanceDefaults';
 import { buildPluginModelCatalog } from '../../src/services/plugins/pluginModelCatalog';
+import { nativeCanvasMediaInputMaterial } from '../../src/services/ai/nativeMedia/nativeMediaInput';
+import { resolveAssistantContextSpec } from '../../src/services/chat/contextManager';
 
 const fileMocks = vi.hoisted(() => {
   const loadConfig = vi.fn();
@@ -28,18 +30,33 @@ const fileMocks = vi.hoisted(() => {
 });
 
 vi.mock('../../src/services/fileService', () => fileMocks);
-const storageMocks = vi.hoisted(() => ({ invoke: vi.fn(), listProjects: vi.fn() }));
+const storageMocks = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  listProjects: vi.fn(),
+  listProjectCatalog: vi.fn(async () => [] as Array<Record<string, unknown>>),
+  readNativeProjectCapture: vi.fn(async () => null as Record<string, unknown> | null),
+  saveNativeProjectView: vi.fn(async () => ({})),
+  updateNativeProjectMetadata: vi.fn(async () => ({})),
+}));
 vi.mock('@tauri-apps/api/core', async (importOriginal) => ({
   ...await importOriginal<typeof import('@tauri-apps/api/core')>(), invoke: storageMocks.invoke,
+}));
+vi.mock('../../src/services/projectModelRouter', () => ({
+  listProjectCatalog: storageMocks.listProjectCatalog,
 }));
 vi.mock('../../src/services/indexedDb/nativeProjectRepository', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../src/services/indexedDb/nativeProjectRepository')>(),
   listNativeProjects: storageMocks.listProjects,
+  readNativeProjectCapture: storageMocks.readNativeProjectCapture,
+  saveNativeProjectView: storageMocks.saveNativeProjectView,
+  updateNativeProjectMetadata: storageMocks.updateNativeProjectMetadata,
 }));
 
 import { useAppStore } from '../../src/store/useAppStore';
+import { setLocale } from '../../src/i18n';
 
 beforeEach(() => {
+  setLocale('zh-CN');
   useAppStore.setState(useAppStore.getInitialState(), true);
   fileMocks.loadConfig.mockReset();
   fileMocks.loadConfigWithSecrets.mockReset();
@@ -58,11 +75,83 @@ beforeEach(() => {
   fileMocks.isTauriEnv.mockReset().mockReturnValue(false);
   storageMocks.invoke.mockReset();
   storageMocks.listProjects.mockReset().mockResolvedValue([]);
+  storageMocks.listProjectCatalog.mockReset().mockResolvedValue([]);
+  storageMocks.readNativeProjectCapture.mockReset().mockResolvedValue(null);
+  storageMocks.saveNativeProjectView.mockReset().mockResolvedValue({});
+  storageMocks.updateNativeProjectMetadata.mockReset().mockResolvedValue({});
   fileMocks.syncAuthorizedDirectories.mockReset();
   fileMocks.syncAuthorizedDirectories.mockResolvedValue(undefined);
 });
 
 describe('config hydration guard', () => {
+  it('根目录账本同名时在持久化和目录切换前拒绝，仅撤回冲突的根目录', async () => {
+    const billing = await import('../../src/services/billing/volcengineBillingService');
+    fileMocks.isTauriEnv.mockReturnValue(true);
+    fileMocks.loadConfig.mockResolvedValue({ providers: {}, baseDataDir: '/old', language: 'zh-CN' });
+    await useAppStore.getState().loadConfig();
+    fileMocks.setBaseDataDir.mockClear();
+    fileMocks.syncAuthorizedDirectories.mockClear();
+    const reason = '目标目录中已存在火山方舟账本，请先选择其他目录';
+    const probe = vi.spyOn(billing, 'verifyBillingStorageRoot').mockRejectedValueOnce(new Error(reason));
+    const sync = vi.spyOn(billing, 'syncBillingStoragePath');
+    try {
+      useAppStore.getState().updateConfig({ baseDataDir: '/occupied', performanceMode: true });
+      await expect(useAppStore.getState().saveConfig({ silent: true, throwOnError: true })).rejects.toThrow(reason);
+      expect(probe).toHaveBeenCalledWith({ baseDataDir: '/occupied', volcengineBillingPath: undefined });
+      expect(storageMocks.invoke).toHaveBeenCalledWith('verify_native_project_storage_root',
+        { baseDataDir: '/occupied', projectIds: [] });
+      expect(fileMocks.saveConfig).not.toHaveBeenCalled();
+      expect(fileMocks.setBaseDataDir).not.toHaveBeenCalled();
+      expect(fileMocks.syncAuthorizedDirectories).not.toHaveBeenCalled();
+      expect(sync).not.toHaveBeenCalled();
+      expect(useAppStore.getState()).toMatchObject({ configSaveStatus: 'error', configDirty: true,
+        configSaveError: expect.stringContaining('已保留原保存根目录'), configEditBaseline: { baseDataDir: '/old' },
+        config: { baseDataDir: '/old', performanceMode: true } });
+      await useAppStore.getState().saveConfig({ silent: true });
+      expect(probe).toHaveBeenCalledOnce();
+      expect(fileMocks.saveConfig).toHaveBeenCalledOnce();
+      expect(useAppStore.getState().configDirty).toBe(false);
+    } finally { probe.mockRestore(); sync.mockRestore(); }
+  });
+
+  it('根目录账本探测使用本次提交的路径，清空根目录时也先检查', async () => {
+    const billing = await import('../../src/services/billing/volcengineBillingService');
+    fileMocks.isTauriEnv.mockReturnValue(true);
+    fileMocks.loadConfig.mockResolvedValue({ providers: {}, baseDataDir: '/old', volcengineBillingPath: '/separate' });
+    await useAppStore.getState().loadConfig();
+    const probe = vi.spyOn(billing, 'verifyBillingStorageRoot').mockResolvedValue(undefined);
+    try {
+      useAppStore.getState().updateConfig({ baseDataDir: '/new' });
+      await useAppStore.getState().saveConfig({ silent: true });
+      expect(probe).toHaveBeenNthCalledWith(1, { baseDataDir: '/new', volcengineBillingPath: '/separate' });
+      expect(probe.mock.invocationCallOrder[0]).toBeLessThan(fileMocks.saveConfig.mock.invocationCallOrder[0]);
+      useAppStore.getState().updateConfig({ baseDataDir: '', volcengineBillingPath: '' });
+      await useAppStore.getState().saveConfig({ silent: true });
+      expect(probe).toHaveBeenNthCalledWith(2, { baseDataDir: '', volcengineBillingPath: '' });
+      expect(fileMocks.saveConfig).toHaveBeenCalledTimes(2);
+      expect(fileMocks.setBaseDataDir).toHaveBeenLastCalledWith('');
+    } finally { probe.mockRestore(); }
+  });
+
+  it('根目录账本检查失败保留等待期间的新选择，错误不带本机路径', async () => {
+    const billing = await import('../../src/services/billing/volcengineBillingService');
+    fileMocks.isTauriEnv.mockReturnValue(true);
+    fileMocks.loadConfig.mockResolvedValue({ providers: {}, baseDataDir: '/old', language: 'zh-CN' });
+    await useAppStore.getState().loadConfig();
+    const probe = vi.spyOn(billing, 'verifyBillingStorageRoot').mockImplementationOnce(async () => {
+      useAppStore.getState().updateConfig({ baseDataDir: '/later' });
+      throw new Error('permission denied /private/billing/data');
+    });
+    try {
+      useAppStore.getState().updateConfig({ baseDataDir: '/blocked' });
+      await expect(useAppStore.getState().saveConfig()).rejects.toThrow('账本目录没有读写权限');
+      expect(useAppStore.getState().configSaveError).not.toContain('/private');
+      expect(useAppStore.getState().config.baseDataDir).toBe('/later');
+      expect(useAppStore.getState().configEditBaseline.baseDataDir).toBe('/old');
+      expect(fileMocks.saveConfig).not.toHaveBeenCalled();
+    } finally { probe.mockRestore(); }
+  });
+
   it('rejects a storage root that cannot resolve existing native projects before publishing settings', async () => {
     const projectId = 'p2-11111111-1111-4111-8111-111111111111';
     fileMocks.isTauriEnv.mockReturnValue(true);
@@ -74,12 +163,30 @@ describe('config hydration guard', () => {
     fileMocks.syncAuthorizedDirectories.mockClear();
 
     useAppStore.getState().updateConfig({ baseDataDir: '/other', language: 'en-US' });
-    await expect(useAppStore.getState().saveConfig()).rejects.toThrow('已保留原保存根目录');
+    await expect(useAppStore.getState().saveConfig()).rejects.toThrow(
+      'Selected save root cannot be used: different storage root. The previous save root was kept.',
+    );
     expect(storageMocks.invoke).toHaveBeenCalledWith('verify_native_project_storage_root', { baseDataDir: '/other', projectIds: [projectId] });
     expect(fileMocks.saveConfig).not.toHaveBeenCalled();
     expect(fileMocks.setBaseDataDir).not.toHaveBeenCalled();
     expect(fileMocks.syncAuthorizedDirectories).not.toHaveBeenCalled();
     expect(useAppStore.getState().config).toMatchObject({ baseDataDir: '/original', language: 'en-US' });
+  });
+
+  it('validates a custom storage root even when there are no existing projects and surfaces the specific reason', async () => {
+    fileMocks.isTauriEnv.mockReturnValue(true);
+    fileMocks.loadConfig.mockResolvedValue({ providers: {} });
+    storageMocks.listProjects.mockResolvedValue([]);
+    storageMocks.invoke.mockRejectedValueOnce(new Error('不能将操作系统保留目录作为项目目录'));
+    await useAppStore.getState().loadConfig();
+
+    useAppStore.getState().updateConfig({ baseDataDir: 'D:\\Program Files\\AI Canvas\\mydata' });
+    await expect(useAppStore.getState().saveConfig()).rejects.toThrow('不能将操作系统保留目录作为项目目录');
+    expect(storageMocks.invoke).toHaveBeenCalledWith('verify_native_project_storage_root', {
+      baseDataDir: 'D:\\Program Files\\AI Canvas\\mydata',
+      projectIds: [],
+    });
+    expect(fileMocks.saveConfig).not.toHaveBeenCalled();
   });
   it('Magpie 独立按连接投影目录与手动窗口，恢复自动时不会复用旧投影', () => {
     const save = useAppStore.getState().saveProviderConfig;
@@ -148,6 +255,91 @@ describe('config hydration guard', () => {
       expect(useAppStore.getState().config.generalModels).toEqual([existing]);
     },
   );
+
+  it.each(['新增', '编辑', '配置更新', '连接保存'])('%s通用模型后，保存并重开不会让相同视频输入失效', async (action) => {
+    const provider = { name: '本机测试', catalogId: 'custom-openai', apiKey: '', baseUrl: 'https://fixture.example' };
+    const model = { name: '测试视频', category: 'video' as const, modelId: 'video-a', providerConfigId: 'fixture' };
+    fileMocks.loadConfig.mockResolvedValue({ providers: { fixture: provider }, generalModels: [] });
+    await useAppStore.getState().loadConfig();
+    const store = useAppStore.getState();
+    if (action === '新增') store.addGeneralModel(model);
+    if (action === '编辑') {
+      store.updateConfig({ generalModels: [{
+        id: 'video-1', name: model.name, modelId: model.modelId, category: model.category, providerConfigId: 'fixture',
+      }] });
+      store.updateGeneralModel('video-1', { description: '生成短片' });
+    }
+    if (action === '配置更新') store.updateConfig({ generalModels: [{ id: 'video-1', ...model }] });
+    if (action === '连接保存') store.saveProviderConfig('fixture', {
+      ...provider,
+      selectedModels: [{ id: model.modelId, name: model.name, provider: 'general', category: model.category }],
+    });
+    const id = useAppStore.getState().config.generalModels![0].id;
+    const material = (prompt = '河湾清晨') => nativeCanvasMediaInputMaterial({
+      id: 'clip', type: 'ai-video', position: { x: 0, y: 0 },
+      data: { type: 'ai-video', label: '视频', model: `general/${id}`, provider: 'general', prompt },
+    }, useAppStore.getState(), 'media-input-v3');
+    const submitted = material();
+    const models = useAppStore.getState().config.generalModels;
+    store.updateConfig({ uiScale: 1 });
+    expect(useAppStore.getState().config.generalModels).toBe(models);
+    await store.saveConfig({ silent: true });
+    const saved = fileMocks.saveConfig.mock.calls.at(-1)?.[0] as AppConfig;
+    fileMocks.loadConfig.mockResolvedValue(saved);
+    useAppStore.setState(useAppStore.getInitialState(), true);
+    await useAppStore.getState().loadConfig();
+    expect(material()).toBe(submitted);
+    expect(material('手动补写')).not.toBe(submitted);
+    useAppStore.getState().updateGeneralModel(id, { modelId: 'video-b' });
+    expect(material()).not.toBe(submitted);
+  });
+
+  it.each(['edits-multipart', 'generation-json-image-data-urls'] as const)(
+    '切换图片预设时显式清空 %s，恢复默认的 image_urls 传参', async (previous) => {
+      fileMocks.loadConfig.mockResolvedValue({ providers: {} });
+      await useAppStore.getState().loadConfig();
+      const image: ProviderModelSelection = { id: 'image-a', name: '图片', category: 'image', provider: 'custom-images' };
+      const save = (model: ProviderModelSelection) => useAppStore.getState().saveProviderConfig(image.provider, {
+        name: 'Images', apiKey: '', catalogId: 'custom-openai', selectedModels: [model],
+      });
+      const current = () => useAppStore.getState().config.generalModels!.find((item) => item.providerConfigId === image.provider)!;
+      save({ ...image, imageReferenceRequestMode: previous });
+      const id = current().id;
+      save(image);
+      expect(current().imageReferenceRequestMode).toBe(previous);
+      save({ ...image, imageReferenceRequestMode: undefined });
+      expect(current().id).toBe(id);
+      expect(current().imageReferenceRequestMode).toBeUndefined();
+      await useAppStore.getState().saveConfig({ silent: true });
+      fileMocks.loadConfig.mockResolvedValue(fileMocks.saveConfig.mock.calls.at(-1)?.[0]);
+      useAppStore.setState(useAppStore.getInitialState(), true);
+      await useAppStore.getState().loadConfig();
+      expect(current().imageReferenceRequestMode).toBeUndefined();
+    },
+  );
+
+  it('切换模型分类时清空旧图片限制，兼容未提供能力字段的旧配置', async () => {
+    fileMocks.loadConfig.mockResolvedValue({ providers: {} });
+    await useAppStore.getState().loadConfig();
+    const image: ProviderModelSelection = { id: 'art', name: '图片', category: 'image', provider: 'custom-art' };
+    const save = (model: ProviderModelSelection) => useAppStore.getState().saveProviderConfig(image.provider, {
+      name: '图片测试', apiKey: '', catalogId: 'custom-openai', selectedModels: [model],
+    });
+    const current = () => useAppStore.getState().config.generalModels!.find((model) => model.providerConfigId === image.provider)!;
+    const imageCapability = { resolutions: ['1K'], defaultResolution: '1K', ratios: ['1:1'], supportsImageReference: false };
+    save({ ...image, imageCapability });
+    const id = current().id;
+    save(image);
+    expect(current().imageCapability).toEqual(imageCapability);
+    save({ ...image, categoryManual: true, imageCapability: undefined });
+    expect(current().id).toBe(id);
+    expect(current().imageCapability).toBeUndefined();
+    await useAppStore.getState().saveConfig({ silent: true });
+    fileMocks.loadConfig.mockResolvedValue(fileMocks.saveConfig.mock.calls.at(-1)?.[0]);
+    useAppStore.setState(useAppStore.getInitialState(), true);
+    await useAppStore.getState().loadConfig();
+    expect(current().imageCapability).toBeUndefined();
+  });
 
   it('keeps each image model capability through provider synchronization and reload', async () => {
     fileMocks.loadConfig.mockResolvedValue({ providers: {} });
@@ -238,7 +430,8 @@ describe('config hydration guard', () => {
     useAppStore.getState().saveProviderConfig('cccapi-stable', useAppStore.getState().config.providers['cccapi-stable']);
     expect(useAppStore.getState().config.generalModels!.find((model) => model.providerConfigId === 'cccapi-stable')!.id).toBe(stable.id);
     useAppStore.getState().updateConfig({ assistantImageModelId: `general/${stable.id}` });
-    useAppStore.setState({ projectLoadStatus: 'ready', nodes: [
+    const saveSpy = vi.fn(async () => 'default');
+    useAppStore.setState({ projectLoadStatus: 'ready', saveCurrentProjectSilent: saveSpy, nodes: [
       { id: 'legacy', type: 'ai-image', position: { x: 0, y: 0 }, data: { label: 'Image', type: 'ai-image', provider: 'cccapi', model: 'cccapi/gpt-image-2' } },
       { id: 'stable', type: 'ai-image', position: { x: 0, y: 0 }, data: { label: 'Image', type: 'ai-image', provider: 'general', model: `general/${stable.id}` } },
       { id: 'free', type: 'ai-image', position: { x: 0, y: 0 }, data: { label: 'Image', type: 'ai-image', provider: 'general', model: `general/${free.id}` } },
@@ -249,7 +442,7 @@ describe('config hydration guard', () => {
     expect(state.config.providers['cccapi-stable'].apiKey).toBe('cccapi-stable-fixture');
     expect(state.config.assistantImageModelId).toBe(`general/${stable.id}`);
     expect(state.nodes.map((node) => node.data.model)).toEqual(['cccapi/gpt-image-2', `general/${stable.id}`, undefined]);
-    expect(fileMocks.saveProject).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: 'default', nodes: state.nodes }));
+    expect(saveSpy).toHaveBeenCalledOnce();
   });
   it('removes only the chosen Relay group and reserves legacy aliases for the root connection', async () => {
     useAppStore.setState((state) => ({ config: { ...state.config, providers: {}, generalModels: [] } }));
@@ -262,7 +455,8 @@ describe('config hydration guard', () => {
     const image = models.find((model) => model.providerConfigId === 'relay-image')!;
     const video = models.find((model) => model.providerConfigId === 'relay-video')!;
     useAppStore.getState().updateConfig({ assistantImageModelId: `general/${video.id}` });
-    useAppStore.setState({ projectLoadStatus: 'ready', nodes: [
+    const saveSpy = vi.fn(async () => 'default');
+    useAppStore.setState({ projectLoadStatus: 'ready', saveCurrentProjectSilent: saveSpy, nodes: [
       { id: 'legacy', type: 'ai-image', position: { x: 0, y: 0 }, data: { label: 'Image', type: 'ai-image', provider: 'relayonapi', model: 'relayonapi/image-2.5-flare' } },
       { id: 'image', type: 'ai-image', position: { x: 0, y: 0 }, data: { label: 'Image', type: 'ai-image', provider: 'general', model: `general/${image.id}` } },
       { id: 'video', type: 'ai-image', position: { x: 0, y: 0 }, data: { label: 'Image', type: 'ai-image', provider: 'general', model: `general/${video.id}` } },
@@ -277,9 +471,92 @@ describe('config hydration guard', () => {
     expect(state.config.generalModels!.map((model) => model.providerConfigId)).toEqual(['relay-video']);
     expect(state.config.assistantImageModelId).toBe(`general/${video.id}`);
     expect(state.nodes.map((node) => node.data.model)).toEqual([undefined, undefined, `general/${video.id}`]);
-    expect(fileMocks.saveProject).toHaveBeenCalledTimes(2);
-    expect(fileMocks.saveProject).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'default', nodes: state.nodes }));
+    expect(saveSpy).toHaveBeenCalledTimes(2);
   });
+  describe('旧外观首次保存和残缺记录恢复', () => {
+    const image = 'theme-asset:' + 'a'.repeat(64) + '.png';
+    const old = { providers: {}, theme: 'light', canvasBackground: 'custom',
+      customBackgroundUrl: 'data:image/png;base64,AAAA', customBackgroundOpacity: 0.37 };
+    const tone = { providers: {}, theme: 'light', canvasBackground: 'off-white', offWhiteBackgroundColor: '#e6dfca' };
+    const load = async (raw: unknown) => {
+      fileMocks.loadConfig.mockResolvedValue(raw);
+      await useAppStore.getState().loadConfig();
+      return useAppStore.getState().config.appearance!;
+    };
+
+    it('将内嵌图片换为主题引用时一次写入完整外观，重读保留浅色、图片和透明度', async () => {
+      const current = await load(old);
+      await useAppStore.getState().activateAppearanceTheme({ ...current, canvas: { ...current.canvas, imageDataUrl: image } });
+      const expected = { mode: 'light', canvas: { kind: 'image', imageDataUrl: image, imageOpacity: 0.37 } };
+      const persisted = useAppStore.getState().configPersistedBaseline;
+      expect(persisted).toMatchObject({ theme: 'light', customBackgroundUrl: image, appearance: expected });
+      expect(useAppStore.getState().config.appearance).toMatchObject(expected);
+      expect(await load(persisted)).toMatchObject(expected);
+      expect(useAppStore.getState().configDirty).toBe(false);
+    });
+
+    it('首次只改网格也写完整外观，后续仍按单个字段合并，不覆盖其他窗口', async () => {
+      const current = await load(tone);
+      await useAppStore.getState().activateAppearanceTheme({ ...current, canvas: { ...current.canvas, gridSize: 15 } });
+      const first = fileMocks.saveConfig.mock.calls[0]![1]!;
+      const persisted = applyConfigPatch(tone, first.changes);
+      expect(persisted.appearance).toMatchObject({ mode: 'light', canvas: { kind: 'color', color: '#e6dfca', gridSize: 15 } });
+      const external = getBuiltinAppearanceTheme('standard-dark');
+      expect(() => applyConfigPatch({ ...tone, appearance: external }, first.changes)).toThrow(ConfigConflictError);
+      const next = await load(persisted);
+      await useAppStore.getState().activateAppearanceTheme({ ...next, canvas: { ...next.canvas, gridSize: 23 } });
+      const second = fileMocks.saveConfig.mock.calls[1]![1]!;
+      expect(second.changes.map((c) => c.path)).toEqual([['appearance', 'canvas', 'gridSize']]);
+      const concurrent = { ...persisted, appearance: { ...next, canvas: { ...next.canvas, gridVisible: false } } };
+      expect(applyConfigPatch(concurrent, second.changes)).toMatchObject({
+        appearance: { canvas: { gridSize: 23, gridVisible: false } },
+      });
+    });
+
+    it('只保存性能开关不把旧版跟随系统的太阳系背景重置成默认深色，也不主动迁移图片', async () => {
+      await load({ providers: {}, theme: 'system', canvasBackground: 'solar-system' });
+      useAppStore.getState().updateConfig({ performanceMode: true });
+      await useAppStore.getState().saveConfig();
+      expect(useAppStore.getState().config.appearance).toMatchObject({ mode: 'system', canvas: { kind: 'solar-system' } });
+      expect(useAppStore.getState().configPersistedBaseline).not.toHaveProperty('appearance');
+      expect(fileMocks.saveConfig.mock.calls[0]?.[1]?.changes.map((c) => c.path)).toEqual([['performanceMode']]);
+    });
+
+    it('从残留图片和透明度补缺时保留新引用、明确的零与用户改过的控件', async () => {
+      const partial = { ...old, appearance: { ui: { accent: '#008866' }, canvas: { imageDataUrl: image, imageOpacity: 0 } } };
+      const current = await load(partial);
+      expect(current).toMatchObject({ mode: 'light', ui: { accent: '#008866' },
+        canvas: { kind: 'image', imageDataUrl: image, imageOpacity: 0 } });
+      expect(fileMocks.saveConfig).not.toHaveBeenCalled();
+      expect(useAppStore.getState().configPersistedBaseline).toEqual(partial);
+      await useAppStore.getState().activateAppearanceTheme({ ...current, canvas: { ...current.canvas, gridSize: 13 } });
+      expect(useAppStore.getState().configPersistedBaseline).toMatchObject({ appearance: {
+        mode: 'light', ui: { accent: '#008866' }, canvas: { kind: 'image', imageDataUrl: image, imageOpacity: 0, gridSize: 13 },
+      } });
+    });
+
+    it('原来只剩网格大小时恢复旧配色，其他设置保存前后一致', async () => {
+      const partial = { ...tone, appearance: { canvas: { gridSize: 15 } } };
+      const expected = { mode: 'light', canvas: { kind: 'color', color: '#e6dfca', gridSize: 15 } };
+      expect(await load(partial)).toMatchObject(expected);
+      useAppStore.getState().updateConfig({ nodeLabelVisible: false });
+      await useAppStore.getState().saveConfig();
+      expect(useAppStore.getState().config.appearance).toMatchObject(expected);
+      expect(useAppStore.getState().configPersistedBaseline).toMatchObject(partial);
+    });
+
+    it('完整新版、已改背景类型和没有来源的局部记录都不恢复旧图片', async () => {
+      const full = getBuiltinAppearanceTheme('standard-dark');
+      for (const appearance of [full, { mode: 'dark', canvas: { kind: 'color' } }]) {
+        const result = await load({ ...old, appearance });
+        expect(result).toMatchObject({ mode: 'dark', canvas: { kind: 'color' } });
+        expect(result.canvas.imageDataUrl).toBeUndefined();
+      }
+      const unknown = await load({ providers: {}, appearance: { canvas: { imageDataUrl: image, gridSize: 17 } } });
+      expect(unknown.canvas).toMatchObject({ kind: 'color', gridSize: 17 });
+    });
+  });
+
   it('persists an activated appearance before reporting the save as complete', async () => {
     fileMocks.loadConfig.mockResolvedValue({ providers: {} });
     await useAppStore.getState().loadConfig();
@@ -809,6 +1086,28 @@ describe('config hydration guard', () => {
     expect(model).not.toHaveProperty('anthropicUrl');
   });
 
+  it('清空自定义文本模型的手动窗口后，助手恢复模型推断值，其他连接不受影响', async () => {
+    const save = useAppStore.getState().saveProviderConfig;
+    const selected: ProviderModelSelection = { id: 'gpt-4o', name: '文本', category: 'text', provider: 'custom-a' };
+    const config = { name: '连接', catalogId: 'custom-openai', apiKey: '', baseUrl: 'http://localhost:1234/v1' };
+    save('custom-a', { ...config, selectedModels: [{ ...selected, contextWindow: 9_600 }] });
+    save('custom-b', { ...config, selectedModels: [{ ...selected, provider: 'custom-b', contextWindow: 16_000 }] });
+    const id = (key: string) => useAppStore.getState().config.generalModels!.find((m) => m.providerConfigId === key)!.id;
+    const first = id('custom-a');
+    const spec = () => resolveAssistantContextSpec(undefined, `general/${first}`);
+    expect(spec()).toMatchObject({ source: 'declared', contextWindow: 9_600 });
+    // 旧目录没有这一字段时保留已有手动设置，设置界面清空时则显式传入 undefined。
+    save('custom-a', { ...config, selectedModels: [selected] });
+    expect(spec().contextWindow).toBe(9_600);
+    save('custom-a', { ...config, selectedModels: [{ ...selected, contextWindow: undefined }] });
+    expect(id('custom-a')).toBe(first);
+    expect(spec()).toMatchObject({ source: 'catalog', contextWindow: 128_000 });
+    fileMocks.loadConfig.mockResolvedValue(JSON.parse(JSON.stringify(useAppStore.getState().config)));
+    await useAppStore.getState().loadConfig();
+    expect(spec()).toMatchObject({ source: 'catalog', contextWindow: 128_000 });
+    expect(resolveAssistantContextSpec(undefined, `general/${id('custom-b')}`).contextWindow).toBe(16_000);
+  });
+
   it('keeps each image model protocol independent in a custom connection', () => {
     useAppStore.getState().saveProviderConfig('image-gateway', {
       name: '图片网关', apiKey: 'fixture-key', baseUrl: 'https://gateway.example/v1',
@@ -1191,6 +1490,7 @@ describe('config hydration guard', () => {
       currentProjectId: 'current-project',
       projectName: '当前项目',
       projectLoadStatus: 'ready',
+      saveCurrentProjectSilent: vi.fn(async () => 'current-project'),
       nodes: [
         {
           id: 'general-node',
@@ -1216,6 +1516,36 @@ describe('config hydration guard', () => {
       history: [],
       historyIndex: -1,
     });
+    const otherNativeRoot = {
+      id: 'other-project',
+      name: '其他项目',
+      epoch: 1,
+      defaultSettings: { defaultModels: { video: 'apimart/video-model', audio: 'other/audio-model' } },
+    };
+    const otherNativeCanvas = {
+      id: 'other-canvas',
+      episodeId: null,
+      epoch: 1,
+      revision: 0,
+      nodes: [{
+        id: 'other-provider-node',
+        type: 'ai-video',
+        position: { x: 0, y: 0 },
+        data: { label: '其他项目节点', type: 'ai-video', model: 'apimart/video-model', provider: 'apimart' },
+      }],
+      edges: [],
+      groups: [],
+    };
+    storageMocks.listProjectCatalog.mockResolvedValueOnce([{
+      dataModel: 'native',
+      project: otherNativeRoot,
+      episodes: [],
+      episodeIds: [],
+      canvasIds: ['other-canvas'],
+    }]);
+    storageMocks.readNativeProjectCapture.mockResolvedValueOnce({
+      aggregate: { project: otherNativeRoot, canvases: [otherNativeCanvas] },
+    });
 
     await useAppStore.getState().removeProviderConfig('apimart');
 
@@ -1236,26 +1566,23 @@ describe('config hydration guard', () => {
     expect(JSON.parse(localStorage.getItem('canvas-model-prefs') || '{}')).toEqual({
       'ai-video': 'other/video-model',
     });
-    expect(fileMocks.saveProject).toHaveBeenCalledWith(expect.objectContaining({
-      id: 'current-project',
-      nodes: expect.arrayContaining([
-        expect.objectContaining({
-          id: 'general-node',
-          data: expect.objectContaining({ model: undefined, provider: undefined }),
-        }),
-      ]),
+    expect(state.saveCurrentProjectSilent).toHaveBeenCalledOnce();
+    expect(storageMocks.updateNativeProjectMetadata).toHaveBeenCalledWith(expect.objectContaining({
+      projectId: 'other-project',
+      defaultSettings: { defaultModels: { audio: 'other/audio-model' } },
     }));
-    expect(fileMocks.saveProject).toHaveBeenCalledWith(expect.objectContaining({
-      id: 'other-project',
-      settings: { defaultModels: { audio: 'other/audio-model' } },
-      nodes: expect.arrayContaining([
-        expect.objectContaining({
-          id: 'other-provider-node',
-          data: expect.objectContaining({ model: undefined, provider: undefined }),
-        }),
-      ]),
+    expect(storageMocks.saveNativeProjectView).toHaveBeenCalledWith(expect.objectContaining({
+      projectId: 'other-project',
+      canvasId: 'other-canvas',
+      document: expect.objectContaining({
+        nodes: expect.arrayContaining([
+          expect.objectContaining({
+            id: 'other-provider-node',
+            data: expect.objectContaining({ model: undefined, provider: undefined }),
+          }),
+        ]),
+      }),
     }));
-    expect(fileMocks.loadProjectData).toHaveBeenCalledWith('other-project');
   });
 
   it('keeps RunningHub standard model references when only workflow credentials are removed', async () => {

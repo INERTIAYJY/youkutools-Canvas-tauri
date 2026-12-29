@@ -91,6 +91,20 @@ describe('provider approval round parity', () => {
     expect(onResult).toHaveBeenCalledWith(expect.objectContaining({ summary: expect.stringContaining('失效') }));
   });
 
+  it.each(['music', 'speech'] as const)('passes only the requested %s purpose to the audio model picker', (audioPurpose) => {
+    const execute = arrangeMedia('audio');
+    const context = { taskId: 'task-round', projectId: 'project-1', conversationId: 'conversation-1', mode: 'collaborative' as const };
+    const call = { callId: 'choose-audio', toolId: 'media_generate', input: {
+      kind: 'audio', audioPurpose, prompt: 'private prompt', deliveryMode: 'chat',
+    } };
+    const result = prepareAgentToolCall(call, context);
+    if (!result.ok) throw new Error('media preparation failed');
+    const approval = prepareApprovalInput(result.prepared, 'generate', 'collaborative');
+    expect(approval.inputRequest).toEqual({ kind: 'media_model', mediaKind: 'audio', audioPurpose });
+    expect(approval.prepared.input).not.toHaveProperty('modelRef');
+    expect(execute).not.toHaveBeenCalled();
+  });
+
   it.each([undefined, '', 42, { model: 'x' }])('rejects missing or malformed media selections: %j', (value) => {
     const execute = arrangeMedia();
     const context = { taskId: 'task-round', projectId: 'project-1', conversationId: 'conversation-1', mode: 'collaborative' as const };
@@ -211,6 +225,53 @@ it('does not call the model when the execution persistence barrier fails', async
     await Promise.resolve();
   } finally { saving.mockRestore(); warning.mockRestore(); }
 });
+
+it.each(['saved', 'other-tool', 'failed', 'wrong-effect', 'no-session', 'other-chat', 'after-capture', 'after-event'])(
+  'limits native settings delivery to the successful MCP call and its own saved version (%s)', async (scenario) => {
+    const before = { kind: 'canvas', schemaVersion: 2, modelGeneration: 1, runtimeEpoch: 'before',
+      projectId: 'owner', projectEpoch: 2, canvasId: 'project-1', episodeId: null, canvasEpoch: 1, canvasRevision: 0 } as const;
+    const saved = { ...before, runtimeEpoch: 'after', projectEpoch: 3 };
+    const task = { ...createTask(), projectScope: before, status: 'running' as const,
+      conversationId: scenario === 'other-chat' ? 'conversation-1' : 'mcp-control-project-1' };
+    useAppStore.setState({ agentTasks: [task], projectExecutionContext: before });
+    const id = scenario === 'other-tool' ? 'project_other_settings' : 'project_update_settings';
+    const execute = vi.fn(async () => {
+      useAppStore.setState({ projectExecutionContext: saved });
+      return { status: scenario === 'failed' ? 'error' as const : 'success' as const, summary: '设置回执',
+        modelContent: '仅限本次请求的设置内容', projectSettingsDeliveryCanvas: saved };
+    });
+    registerAgentTool({ id, title: '设置', description: '设置', effect: scenario === 'wrong-effect' ? 'file_write' : 'config_write',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false }, execute });
+    const advance = () => useAppStore.setState({ projectExecutionContext: { ...saved, runtimeEpoch: 'again' } });
+    const capture = resultService.captureAgentResult;
+    if (scenario === 'after-capture') vi.spyOn(resultService, 'captureAgentResult').mockImplementation(async (request) => {
+      const result = await capture(request);
+      advance();
+      return result;
+    });
+    const unsubscribe = subscribeAgentLifecycle((event) => {
+      if (scenario === 'after-event' && event.type === 'tool.execution' && event.phase === 'end') advance();
+    });
+    try {
+      const result = await executeRegisteredAgentToolCall({ taskId: task.id, call: { callId: 'settings', toolId: id, input: {} },
+        mcpSessionId: scenario === 'no-session' ? undefined : 'session', policyMode: 'autonomous',
+        signal: new AbortController().signal, transitionTask: transitionAgentTask, waitForApproval: async () => ({ approved: true }) });
+      expect(execute).toHaveBeenCalledOnce();
+      const live = useAppStore.getState().agentTasks[0];
+      expect(live.projectScope).toEqual(before);
+      expect(live.dispatches).toMatchObject([{ phase: 'settled', outcome: scenario === 'failed' ? 'failed' : 'succeeded' }]);
+      if (scenario === 'saved') {
+        expect(result.summary.status).toBe('success');
+        expect(result.mcpContent).toEqual([{ type: 'text', text: '仅限本次请求的设置内容' }]);
+      } else {
+        expect(result.summary.status).toBe('error');
+        expect(result.mcpContent).toBeUndefined();
+        expect(result.modelContent).not.toContain('仅限本次请求的设置内容');
+        expect(live.status).toBe('paused');
+      }
+    } finally { unsubscribe(); }
+  },
+);
 
 it.each(['success', 'error'] as const)('先耐久保存真实%s步骤，再进入大结果交付；交付失败不改写effect结论', async (returnedStatus) => {
   const execute = vi.fn(async () => ({ status: returnedStatus, summary: '原工具执行结论', modelContent: '大结果'.repeat(4000) }));
@@ -1193,6 +1254,34 @@ describe('agent round executor', () => {
     expect(execute).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ modelRef: 'general/audit-style' }));
   });
 
+  it.each(['selected', 'rejected', 'empty', 'unavailable'] as const)('rechecks the native model after approval: %s', async (choice) => {
+    const execute = arrangeMedia();
+    const state = useAppStore.getState();
+    state.updateConversation('conversation-1', { agentMode: 'collaborative' });
+    const projectScope = { kind: 'canvas', schemaVersion: 2, modelGeneration: 1, runtimeEpoch: 'active-canvas',
+      projectId: 'owner', projectEpoch: 1, canvasId: 'project-1', episodeId: null, canvasEpoch: 1,
+      canvasRevision: state.getCurrentRevision() } as const;
+    useAppStore.setState({ projectExecutionContext: projectScope });
+    state.updateAgentTask('task-round', { projectScope });
+    arrangeCalls([{ callId: 'choose-native', toolId: 'media_generate',
+      input: { kind: 'image', prompt: 'a cat', deliveryMode: 'chat' } }]);
+    const waitForApproval = vi.fn(async () => {
+      expect(execute).not.toHaveBeenCalled();
+      return { approved: choice !== 'rejected',
+        inputValues: { modelRef: choice === 'empty' ? '' : choice === 'unavailable' ? 'general/missing' : 'general/audit-style' } };
+    });
+    const onApprovalRequired = vi.fn();
+    await runRound(undefined, { onApprovalRequired }, waitForApproval);
+    expect(onApprovalRequired).toHaveBeenCalledWith(expect.objectContaining({
+      approval: expect.objectContaining({ inputRequest: { kind: 'media_model', mediaKind: 'image' } }),
+    }));
+    expect(waitForApproval).toHaveBeenCalledTimes(1);
+    if (choice === 'selected') {
+      expect(execute).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ mode: 'collaborative' }),
+        expect.objectContaining({ modelRef: 'general/audit-style' }));
+    } else expect(execute).not.toHaveBeenCalled();
+  });
+
   it('still requires the user to choose a media model in collaborative mode', async () => {
     const execute = arrangeMedia();
     useAppStore.getState().updateConversation('conversation-1', { agentMode: 'collaborative' });
@@ -1207,6 +1296,61 @@ describe('agent round executor', () => {
     expect(execute).toHaveBeenCalledWith(expect.objectContaining({ mode: 'collaborative' }), expect.objectContaining({ modelRef: 'general/audit-style' }));
   });
 
+  it.each([
+    { entry: 'round', fields: {} },
+    { entry: 'round', fields: { aspectRatio: '16:9', duration: 7 } },
+    { entry: 'registered', fields: { resolution: '720p', generateAudio: false } },
+  ])('omits only inherited video fields when approving a custom model via $entry with $fields', async ({ entry, fields }) => {
+    const execute = arrangeMedia('video');
+    useAppStore.getState().updateConversation('conversation-1', { agentMode: 'collaborative' });
+    useAppStore.setState((state) => ({
+      projects: state.projects.map((project) => ({ ...project, settings: {
+        generation: { videoAspectRatio: '16:9', videoResolution: '1080p', videoDuration: 10 },
+      } })),
+    }));
+    const input = { kind: 'video', prompt: 'a cat', deliveryMode: 'chat', ...fields };
+    const call = { callId: 'video-approval', toolId: 'media_generate', input };
+    const modelRef = 'general/audit-style';
+    const waitForApproval = vi.fn(async () => ({ approved: true, inputValues: { modelRef } }));
+    if (entry === 'round') {
+      arrangeCalls([call]);
+      await runRound(undefined, {}, waitForApproval);
+    } else {
+      transitionAgentTask('task-round', 'planning');
+      await executeRegisteredAgentToolCall({ taskId: 'task-round', call, signal: new AbortController().signal,
+        transitionTask: transitionAgentTask, waitForApproval });
+    }
+    expect(waitForApproval).toHaveBeenCalledOnce();
+    expect(execute).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ mode: 'collaborative' }), { ...input, modelRef });
+  });
+
+  it('keeps the approved built-in video defaults even if project preferences change during approval', async () => {
+    const execute = arrangeMedia('video');
+    useAppStore.getState().updateConversation('conversation-1', { agentMode: 'collaborative' });
+    useAppStore.setState((state) => ({
+      config: { ...state.config, providers: { ...state.config.providers,
+        volcengine: { name: 'Volcengine', apiKey: 'test-only-key', baseUrl: 'https://example.invalid' },
+      } },
+      projects: state.projects.map((project) => ({ ...project, settings: {
+        generation: { videoAspectRatio: '16:9', videoResolution: '720p', videoDuration: 10 },
+      } })),
+    }));
+    const input = { kind: 'video', prompt: 'a cat', deliveryMode: 'chat' };
+    const modelRef = 'volcengine/doubao-seedance-2-5-260628';
+    arrangeCalls([{ callId: 'video-builtin', toolId: 'media_generate', input }]);
+    await runRound(undefined, {}, async () => {
+      useAppStore.setState((state) => ({
+        projects: state.projects.map((project) => ({ ...project, settings: {
+          generation: { videoAspectRatio: '9:16', videoResolution: '480p', videoDuration: 5 },
+        } })),
+      }));
+      return { approved: true, inputValues: { modelRef } };
+    });
+    expect(execute).toHaveBeenCalledExactlyOnceWith(expect.anything(), {
+      ...input, modelRef, aspectRatio: '16:9', resolution: '720p', duration: 10,
+    });
+  });
+
   it('does not replace an unavailable default model with an arbitrary model', async () => {
     const execute = arrangeMedia();
     useAppStore.setState((state) => ({ projects: state.projects.map((project) => ({
@@ -1217,6 +1361,69 @@ describe('agent round executor', () => {
     await runRound(undefined, { onToolResult });
     expect(execute).not.toHaveBeenCalled();
     expect(onToolResult).toHaveBeenCalledWith(expect.objectContaining({ status: 'denied' }));
+  });
+
+  it.each(['image', 'video', 'audio'] as const)('uses the user mention before the project %s default when the tool omits modelRef', async (kind) => {
+    const execute = arrangeMedia(kind);
+    useAppStore.getState().updateAgentTask('task-round', { goal: 'Generate @model{general/audit-style|Style}' });
+    arrangeCalls([{
+      callId: 'media-mentioned', toolId: 'media_generate',
+      input: { kind, prompt: 'a cat', deliveryMode: 'chat', ...(kind === 'audio' ? { audioPurpose: 'speech' } : {}) },
+    }]);
+    await runRound();
+    expect(execute).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ mode: 'autonomous' }),
+      expect.objectContaining({ modelRef: 'general/audit-style', kind }));
+  });
+
+  it('does not auto-route an omitted modelRef away from the explicit model mention', async () => {
+    const execute = arrangeMedia();
+    useAppStore.getState().updateAgentTask('task-round', { goal: '@model{general/audit-image|Default} cinematic' });
+    useAppStore.setState((state) => ({
+      projects: state.projects.map((project) => ({ ...project, settings: { modelAutoRouting: true } })),
+    }));
+    arrangeCalls([{ callId: 'media-ranked', toolId: 'media_generate', input: { kind: 'image', prompt: 'cinematic', deliveryMode: 'chat' } }]);
+    await runRound();
+    expect(execute).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ modelRef: 'general/audit-image' }));
+  });
+
+  it('keeps collaborative approval for the mentioned model without asking for a replacement', async () => {
+    const execute = arrangeMedia('video');
+    useAppStore.getState().updateConversation('conversation-1', { agentMode: 'collaborative' });
+    useAppStore.getState().updateAgentTask('task-round', { goal: 'Generate @model{general/audit-style|Style}' });
+    arrangeCalls([{ callId: 'media-approval', toolId: 'media_generate', input: { kind: 'video', prompt: 'a cat', deliveryMode: 'chat' } }]);
+    const waitForApproval = vi.fn(async () => ({ approved: true }));
+    await runRound(undefined, {}, waitForApproval);
+    expect(waitForApproval).toHaveBeenCalledOnce();
+    expect(execute).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ mode: 'collaborative' }),
+      expect.objectContaining({ modelRef: 'general/audit-style' }));
+  });
+
+  it('resolves a mentioned custom video model before applying any built-in dimensions', () => {
+    arrangeMedia('video');
+    useAppStore.getState().updateAgentTask('task-round', { goal: 'Generate @model{general/audit-style|Style}' });
+    useAppStore.setState((state) => ({
+      projects: state.projects.map((project) => ({ ...project, settings: {
+        generation: { videoAspectRatio: '16:9', videoResolution: '1080p', videoDuration: 10 },
+      } })),
+    }));
+    const result = prepareAgentToolCall({
+      callId: 'custom-video', toolId: 'media_generate', input: { kind: 'video', prompt: 'a cat', deliveryMode: 'chat' },
+    }, { taskId: 'task-round', projectId: 'project-1', conversationId: 'conversation-1', mode: 'autonomous' });
+    expect(result.ok && result.prepared.input).toEqual({
+      kind: 'video', prompt: 'a cat', deliveryMode: 'chat', modelRef: 'general/audit-style',
+    });
+  });
+
+  it.each(['projectId', 'conversationId', 'taskId'] as const)('does not borrow a mention from another %s', (key) => {
+    arrangeMedia();
+    useAppStore.getState().updateAgentTask('task-round', { goal: 'Generate @model{general/audit-style|Style}' });
+    const context = { taskId: 'task-round', projectId: 'project-1', conversationId: 'conversation-1', mode: 'autonomous' as const };
+    const result = prepareAgentToolCall({
+      callId: 'media-scope', toolId: 'media_generate', input: { kind: 'image', prompt: 'a cat', deliveryMode: 'chat' },
+    }, { ...context, [key]: 'another' });
+    expect(result.ok && result.prepared.input).toEqual({
+      kind: 'image', prompt: 'a cat', deliveryMode: 'chat', ...(key === 'projectId' ? {} : { modelRef: 'general/audit-image' }),
+    });
   });
 
   it('rejects a model that conflicts with the explicit model mention', async () => {

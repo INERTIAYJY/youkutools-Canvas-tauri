@@ -1,7 +1,9 @@
 import type { ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
-import ScriptWorkbenchView from '../../src/components/workbench/ScriptWorkbenchView';
+import ScriptWorkbenchView, * as workbenchView from '../../src/components/workbench/ScriptWorkbenchView';
+import ScriptWorkbench from '../../src/components/ScriptWorkbench';
+import * as appStore from '../../src/store/useAppStore';
 import { emptyDramaAssetLibrary } from '../../src/types/dramaAssets';
 import type { ScriptWorkbenchSnapshot } from '../../src/types/scriptWorkbench';
 import { analyzeEpisodeScript } from '../../src/services/seriesCreativeService';
@@ -60,6 +62,57 @@ function snapshot(): ScriptWorkbenchSnapshot {
 function shotlistButton(html: string): string | undefined {
   return html.match(/<button\b[^>]*>[\s\S]*?<\/button>/g)?.find((button) => button.includes('生成本集分镜'));
 }
+
+describe('工作台助手快照', () => {
+  function checkPublishedSelection(projectModel: string, applicationModel: string, hideNodeOptions = false) {
+    const initial = appStore.useAppStore.getInitialState();
+    const provider = { name: '连接', apiKey: 'private-fixture', baseUrl: 'https://fallback.example/v1',
+      ...(hideNodeOptions ? { visibleModelCategories: [] } : {}) };
+    const model = { name: '同名', category: 'text' as const, modelId: 'm' };
+    const selected = { defaultModels: { text: projectModel } };
+    const state: appStore.AppState = {
+      ...initial, currentProjectId: 'a', activeConversationId: 'conversation', projectLoadStatus: 'ready',
+      projects: [
+        { id: 'series', name: '剧集', createdAt: 1, updatedAt: 1 },
+        { id: 'a', parentId: 'series', name: '画布', createdAt: 1, updatedAt: 1, settings: { defaultModels: { text: 'general/canvas' } } },
+        { id: 'b', parentId: 'series', name: '目标', createdAt: 1, updatedAt: 1, settings: selected },
+      ],
+      conversations: [{ id: 'conversation', projectId: 'series', title: '对话', createdAt: 1, updatedAt: 1,
+        messageCount: 0, titleSource: 'auto', pinned: false, archived: false, agentMode: 'collaborative',
+        workbenchTarget: { seriesId: 'series', episodeId: 'b' } }],
+      config: { ...initial.config, providers: { app: provider }, assistantModelId: applicationModel,
+        generalModels: ['app', 'canvas', 'target'].map((id) => ({ ...model, id, providerConfigId: id === 'target' ? 'target' : 'app' })) },
+    };
+    const source = vi.spyOn(appStore, 'useAppStore').mockImplementation(() => state);
+    const view = vi.spyOn(workbenchView, 'default').mockReturnValue(<></>);
+    try {
+      for (const available of [false, true, false]) {
+        state.config = { ...state.config, providers: { app: provider, ...(available ? { target: provider } : {}) } };
+        renderToStaticMarkup(<ScriptWorkbench isOpen onClose={vi.fn()} />);
+        const published = view.mock.calls.at(-1)?.[0].snapshot;
+        expect(published?.assistantModelId).toBe(available ? 'general/target' : 'general/app');
+        expect(published?.assistantModelDisabled).toBe(true);
+        expect(published?.canvasProjectId).toBe('a');
+        expect(published?.modelGroups.flatMap((group) => group.models.map((item) => item.value))).toContain(published?.assistantModelId);
+        expect(selected.defaultModels.text).toBe(projectModel);
+        expect(state.config.assistantModelId).toBe(applicationModel);
+        expect(JSON.stringify(published)).not.toContain('private-fixture');
+      }
+    } finally { source.mockRestore(); view.mockRestore(); }
+  }
+
+  it('只隐藏文本节点分类时，工作台菜单仍显示绑定分集和应用回退的通用模型', () => {
+    checkPublishedSelection('target', 'app', true);
+  });
+
+  it('按绑定分集解析可用模型，回退与恢复均不改画布或已保存设置', () => {
+    checkPublishedSelection('general/target', 'general/app');
+  });
+
+  it.each([['target', 'general/app'], ['general/target', 'app'], ['target', 'app']])(
+    '工作台菜单识别项目 %s 和应用 %s 的通用模型短标识', checkPublishedSelection,
+  );
+});
 
 describe('剧本工作台共享视图', () => {
   it.each([

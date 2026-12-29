@@ -19,7 +19,8 @@ vi.mock('../../../src/services/chat/contextManager', async (original) => ({
 import { useAppStore } from '../../../src/store/useAppStore';
 import { captureAgentProjectScope } from '../../../src/services/chat/agentProjectContext';
 import { createDefaultTeamProfile } from '../../../src/services/chat/teams/teamProfileService';
-import { captureTeamModelFingerprints, executeTeamRun, prepareTeamRun } from '../../../src/services/chat/teams/teamRuntime';
+import { amendTeamRun, captureTeamModelFingerprints, executeTeamRun, prepareTeamRun } from '../../../src/services/chat/teams/teamRuntime';
+import { createTemplateTeamGraph } from '../../../src/services/chat/teams/teamGraphService';
 import { unmaterializedTeamDispatches } from '../../../src/services/chat/agentDurabilityService';
 import { TeamModelReturnedError } from '../../../src/services/chat/teams/teamModelExecutor';
 
@@ -138,6 +139,50 @@ describe('团队读者判定与交付', () => {
 });
 
 describe('团队项目租约与真实调用回执', () => {
+  function writerOverrides() {
+    const graph = createTemplateTeamGraph('script');
+    graph.nodes.find(node => node.id === 'revision')!.modelId = 'revision-model';
+    const profile = { ...createDefaultTeamProfile('default-model'), graph };
+    model.fingerprint.mockImplementation(async (_projectId, id) =>
+      (id === 'revision-model' ? 'b' : 'a').repeat(64));
+    return { taskId: 'team-prepare', projectId: 'project', conversationId: 'conv',
+      templateId: 'script' as const, profile, prompt: '整理本集' };
+  }
+
+  it('修订单独选模型时，提交期间只改修订连接也会在保存材料之前停止', async () => {
+    const input = writerOverrides();
+    const snapshot = await captureTeamModelFingerprints(input.projectId, input.profile, input.templateId);
+    model.fingerprint.mockResolvedValue('a'.repeat(64));
+    await expect(prepareTeamRun({ ...input, modelFingerprints: snapshot })).rejects.toThrow('团队模型配置发生变化');
+    expect(model.saveArtifact).not.toHaveBeenCalled();
+    expect(model.execute).not.toHaveBeenCalled();
+  });
+
+  it.each(['default-model', 'revision-model'])('保存材料期间 %s 的连接变化不能被当作已确认的模型', async (changed) => {
+    const input = writerOverrides();
+    model.saveArtifact.mockImplementationOnce(async () => {
+      model.fingerprint.mockImplementation(async (_projectId, id) =>
+        (id === changed ? 'c' : id === 'revision-model' ? 'b' : 'a').repeat(64));
+      return artifact('input');
+    });
+    await expect(prepareTeamRun(input)).rejects.toThrow('团队模型配置发生变化');
+    expect(model.execute).not.toHaveBeenCalled();
+  });
+
+  it('起草和修订各自冻结模型，补充任务时复核修订连接且旧角色记录保持不变', async () => {
+    const taskId = arrangeTeam();
+    const input = writerOverrides();
+    const teamRun = await prepareTeamRun({ ...input, taskId, projectId: 'episode-b', conversationId: 'conv-team' });
+    expect(teamRun.stages.find(stage => stage.id === 'draft')?.modelFingerprint).toBe('a'.repeat(64));
+    expect(teamRun.stages.find(stage => stage.id === 'revision')?.modelFingerprint).toBe('b'.repeat(64));
+    expect(teamRun.modelFingerprints).toEqual({ ...createDefaultTeamProfile('a'.repeat(64)).roles, architect: '' });
+    useAppStore.getState().updateAgentTask(taskId, { teamRun, status: 'paused' });
+    model.fingerprint.mockResolvedValue('a'.repeat(64));
+    await expect(amendTeamRun(taskId, '保留第二场')).rejects.toThrow('团队成员模型配置已变化');
+    expect(model.saveArtifact).toHaveBeenCalledTimes(1);
+    expect(model.execute).not.toHaveBeenCalled();
+  });
+
   it('旧任务仅复核冻结成员，不按新模板要求导演与分镜模型', async () => {
     const roles = { architect: 'model', writer: 'model', continuity: 'model', dialogue: 'model', editor: 'model' };
     const profile = { ...createDefaultTeamProfile(), roles } as unknown as AgentTeamProfile;
@@ -166,6 +211,36 @@ describe('团队项目租约与真实调用回执', () => {
     await expect(executing).resolves.toBe('paused');
     expect(model.execute).not.toHaveBeenCalled();
     expect(useAppStore.getState().agentTasks.find((item) => item.id === taskId)?.teamRun?.callsUsed).toBe(0);
+  });
+
+  it.each([
+    { inputTokens: 7, outputTokens: 3 }, { inputTokens: 0, outputTokens: 0 },
+    { inputTokens: 7, outputTokens: undefined }, { inputTokens: undefined, outputTokens: 3 },
+  ])('仅收到用量时结算已知字段，保持结果待核实且不重投 %#', async ({ inputTokens, outputTokens }) => {
+    const taskId = arrangeTeam();
+    const live = () => useAppStore.getState().agentTasks.find((item) => item.id === taskId)!;
+    const usageKnown = inputTokens !== undefined && outputTokens !== undefined;
+    let reservation = 0;
+    model.execute.mockImplementationOnce(async () => {
+      reservation = live().teamRun!.budgetTokensUsed;
+      throw new TeamModelReturnedError('未返回正文', { text: '', inputTokens, outputTokens, usageKnown }, undefined);
+    });
+    await expect(executeTeamRun(taskId, new AbortController().signal)).resolves.toBe('paused');
+    expect(reservation).toBeGreaterThan(10);
+    const task = live();
+    expect(task.dispatches?.[0]?.phase).toBe('outcome_unknown');
+    expect(task.dispatches?.[0]?.outcome).toBeUndefined();
+    expect(task.dispatches?.[0]?.materializationBlocked).toBeUndefined();
+    expect(task.teamRun).toMatchObject({ callsUsed: 1, usageKnown, budgetTokensUsed: usageKnown ? inputTokens + outputTokens : reservation,
+      usageReportedCalls: usageKnown ? 1 : 0, unknownUsageCalls: usageKnown ? 0 : 1 });
+    expect(task.teamRun?.inputTokens).toBe(inputTokens);
+    expect(task.teamRun?.outputTokens).toBe(outputTokens);
+    expect(task.teamRun?.stages[0]).toMatchObject({ status: 'failed', usageKnown, inputTokens, outputTokens });
+    expect(task.metrics).toMatchObject({ inputTokens: inputTokens ?? 0, outputTokens: outputTokens ?? 0 });
+    expect(model.saveArtifact).not.toHaveBeenCalled();
+    await expect(executeTeamRun(taskId, new AbortController().signal)).resolves.toBe('paused');
+    expect(model.execute).toHaveBeenCalledTimes(1);
+    expect(live().teamRun?.budgetTokensUsed).toBe(task.teamRun?.budgetTokensUsed);
   });
 
   it('完整返回后本地长度/取消复核失败仍结算已知失败与实际用量，不自动修正重试', async () => {

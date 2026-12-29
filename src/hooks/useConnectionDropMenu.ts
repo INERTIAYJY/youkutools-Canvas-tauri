@@ -10,8 +10,10 @@ import type { BaseNodeData, NodeType } from '../types';
 import { getPreferredNodeModel } from '../services/modelPreferenceService';
 import { createUiNodeData } from '../services/uiNodeCreationData';
 import { getCanvasNodeById } from '../utils/canvasRenderProjection';
+import { isModelImageSource } from '../types/model3d';
 
 const SELECTION_MENU_TYPE = '__selection__';
+const IMAGE_SELECTION_MENU_TYPE = '__image_selection__';
 
 interface ConnectionMenuOption {
   label: string;
@@ -48,6 +50,7 @@ const CONNECTION_MENU_MAP: Record<string, ConnectionMenuOption[]> = {
     { label: '生成音频', type: 'ai-audio' },
     { label: '帧动画', type: 'ai-animation' },
     { label: '生成360全景图', type: 'ai-panorama' },
+    { label: '生成 3D 模型', type: 'ai-3d' },
   ],
   'ai-image': [
     { label: '生成文本', type: 'ai-text' },
@@ -55,6 +58,7 @@ const CONNECTION_MENU_MAP: Record<string, ConnectionMenuOption[]> = {
     { label: '生成视频', type: 'ai-video' },
     { label: '帧动画', type: 'ai-animation' },
     { label: '生成360全景图', type: 'ai-panorama' },
+    { label: '生成 3D 模型', type: 'ai-3d' },
   ],
   // 角色/素材库参考图是 source-image，连线能力与 ai-image 相同
   'source-image': [
@@ -63,6 +67,7 @@ const CONNECTION_MENU_MAP: Record<string, ConnectionMenuOption[]> = {
     { label: '生成视频', type: 'ai-video' },
     { label: '帧动画', type: 'ai-animation' },
     { label: '生成360全景图', type: 'ai-panorama' },
+    { label: '生成 3D 模型', type: 'ai-3d' },
   ],
   'ai-storyboard': [
     { label: '生成文本', type: 'ai-text' },
@@ -94,7 +99,9 @@ const CONNECTION_MENU_MAP: Record<string, ConnectionMenuOption[]> = {
   'ai-panorama': [
     { label: '生成文本', type: 'ai-text' },
     { label: '生成图像', type: 'ai-image' },
+    { label: '生成 3D 模型', type: 'ai-3d' },
   ],
+  'ai-3d': [],
   'ai-markdown': [],
   'ai-shotlist': [
     { label: '生成文本', type: 'ai-text' },
@@ -102,6 +109,10 @@ const CONNECTION_MENU_MAP: Record<string, ConnectionMenuOption[]> = {
     { label: '生成视频', type: 'ai-video' },
   ],
 };
+
+CONNECTION_MENU_MAP[IMAGE_SELECTION_MENU_TYPE] = [
+  ...CONNECTION_MENU_MAP[SELECTION_MENU_TYPE], { label: '生成 3D 模型', type: 'ai-3d' },
+];
 
 const CONNECTION_NODE_LABELS: Partial<Record<NodeType, string>> = {
   'ai-text': '生成文本',
@@ -175,10 +186,11 @@ export function useConnectionDropMenu(smoothLine: boolean) {
     sourcePoints?: { x: number; y: number }[],
   ) => {
     if (sourceNodeIds.length < 2 || useAppStore.getState().currentProjectId !== projectId) return;
+    const types = new Map(useAppStore.getState().nodes.map((node) => [node.id, node.data.type]));
     setMenu({
       visible: true,
       sourceNodeId: '',
-      sourceNodeType: SELECTION_MENU_TYPE,
+      sourceNodeType: sourceNodeIds.every((id) => isModelImageSource(types.get(id))) ? IMAGE_SELECTION_MENU_TYPE : SELECTION_MENU_TYPE,
       sourceHandleId: 'right',
       direction: 'output',
       position,
@@ -293,7 +305,7 @@ export function useConnectionDropMenu(smoothLine: boolean) {
       const nodeY = flowPos.y - newHeight / 2;
 
       const newNodeId = `node-${generateId()}`;
-      const defaultModel = option.type === 'ai-director' ? null : getPreferredNodeModel(option.type, useAppStore.getState());
+      const defaultModel = option.type === 'ai-director' || option.type === 'ai-3d' ? null : getPreferredNodeModel(option.type, useAppStore.getState());
       const newNode: RFNode<BaseNodeData> = {
         id: newNodeId,
         type: option.type,

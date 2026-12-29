@@ -29,6 +29,7 @@ import { prepareAgentTaskResume, runAgentLoop, runAgentTask } from '../../../src
 import { fingerprintToolInput } from '../../../src/services/chat/agentCheckpointService';
 import { clearAgentToolRegistryForTests, registerAgentTool } from '../../../src/services/chat/toolRegistry';
 import { buildLearnedPromptContext } from '../../../src/services/chat/promptLearningService';
+import { subscribeAgentLifecycle } from '../../../src/services/chat/agentLifecycle';
 import * as memoryRetrieval from '../../../src/services/chat/memoryRetrieval';
 import { WORKBENCH_AGENT_READ_TOOLS } from '../../../src/services/episodeWorkspaceScope';
 import { captureLegacyProjectExpectedContext } from '../../../src/services/projectExecutionContext';
@@ -307,7 +308,149 @@ describe('episode conversation compression recovery', () => {
   });
 });
 
+describe('conversation summary input budget', () => {
+  function setWindow(contextWindow: number) {
+    useAppStore.setState(({ config }) => ({ config: {
+      ...config, generalModels: config.generalModels?.map((model) => ({ ...model, contextWindow })),
+    } }));
+  }
+
+  it('隐藏文本节点菜单后，摘要仍服从已选项目模型的输入预算', async () => {
+    const ref = 'apimart/qa-text';
+    useAppStore.setState(({ projects, config }) => ({
+      projects: projects.map((p) => ({ ...p, settings: { defaultModels: { text: ref } } })),
+      config: { ...config, providers: {
+        'test-provider': { name: '应用连接', apiKey: 'fixture', baseUrl: 'https://app.example/v1' },
+        apimart: { name: '项目连接', apiKey: 'fixture', visibleModelCategories: [],
+          selectedModels: [{ id: 'qa-text', name: '项目模型', provider: 'apimart', category: 'text', contextWindow: 2_048 }] },
+      } },
+    }));
+    setWindow(12_700);
+    const messages = Array.from({ length: 16 }, (_, i) => chat(i + 1, i % 2 ? 'assistant' : 'user', '文'.repeat(421)));
+    loadMessages.mockResolvedValue({ messages, total: messages.length });
+    await expect(compressConversationContext('conversation-1')).rejects.toMatchObject({ code: 'CONTEXT_INPUT_TOO_LARGE' });
+    expect(stream).not.toHaveBeenCalled();
+    expect(resolveAssistantContextSpec('project-1')).toMatchObject({ inputBudget: 1_024, modelName: '项目模型' });
+    expect(resolveAssistantContextSpec('project-1', ref).inputBudget).toBe(1_024);
+  });
+
+  it('项目连接失效时以应用模型预算拦截过长摘要，不更新原会话', async () => {
+    const update = vi.fn();
+    useAppStore.setState(({ projects, config }) => ({
+      projects: projects.map((project) => ({ ...project, settings: { defaultModels: { text: 'general/old' } } })),
+      config: { ...config, providers: { 'test-provider': { name: '应用连接', apiKey: 'fixture', baseUrl: 'https://gateway.example/v1' } },
+        generalModels: [
+          { ...config.generalModels![0], contextWindow: 2_048 },
+          { id: 'old', name: '不可用', modelId: 'previous', category: 'text', providerConfigId: 'missing', contextWindow: 6_000 },
+        ] },
+      updateConversation: update,
+    }));
+    const messages = Array.from({ length: 16 }, (_, i) => chat(i + 1, i % 2 ? 'assistant' : 'user', '文'.repeat(421)));
+    loadMessages.mockResolvedValue({ messages, total: messages.length });
+    await expect(compressConversationContext('conversation-1')).rejects.toMatchObject({ code: 'CONTEXT_INPUT_TOO_LARGE' });
+    expect(stream).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(resolveAssistantContextSpec('project-1').inputBudget).toBe(1_024);
+    setWindow(8_192);
+    await compressConversationContext('conversation-1');
+    expect(stream).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledTimes(1);
+  });
+
+  it('counts the prompt, previous summary and task state, allowing an exact fit after increasing the window', async () => {
+    const previous: ConversationContextSummary = {
+      text: summary(), coveredUntilMessageId: 'message-0', coveredUntilTimestamp: 0,
+      coveredMessageCount: 1, estimatedTokens: 100, updatedAt: 1, formatVersion: 2,
+    };
+    const update = vi.fn();
+    useAppStore.setState(({ conversations }) => ({
+      conversations: conversations.map((item) => ({ ...item, contextSummary: previous })),
+      updateConversation: update,
+    }));
+    const messages = Array.from({ length: 12 }, (_, i) => chat(i + 1, i % 2 ? 'assistant' : 'user', '文'.repeat(200)));
+    loadMessages.mockResolvedValue({ messages, total: messages.length });
+    await compressConversationContext('conversation-1');
+    const { systemPrompt, userMessage } = stream.mock.calls[0][0];
+    expect(userMessage).toContain(previous.text);
+    expect(userMessage).toContain('生成分镜');
+    const tokens = estimateModelMessagesTokens([
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userMessage },
+    ]);
+    const { outputBudget } = resolveAssistantContextSpec('project-1');
+    stream.mockClear();
+    update.mockClear();
+
+    setWindow(tokens + outputBudget - 1);
+    expect(resolveAssistantContextSpec('project-1').inputBudget).toBe(tokens - 1);
+    await expect(compressConversationContext('conversation-1')).rejects.toMatchObject({
+      code: 'CONTEXT_INPUT_TOO_LARGE', message: expect.stringContaining('窗口'),
+    });
+    expect(stream).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(useAppStore.getState().conversations[0].contextSummary).toBe(previous);
+
+    setWindow(tokens + outputBudget);
+    await expect(compressConversationContext('conversation-1')).resolves.toMatchObject({ coveredMessageCount: 5 });
+    expect(stream).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops forced compression before calling the selected episode model when only the history is oversized', async () => {
+    await configureEpisodeContext();
+    setWindow(2048);
+    const messages = Array.from({ length: 16 }, (_, i) => chat(i + 1, i % 2 ? 'assistant' : 'user', '长'.repeat(421)));
+    const original = structuredClone(messages);
+    loadMessages.mockResolvedValue({ messages, total: messages.length });
+    await expect(assembleAgentContext({
+      conversationId: 'conversation-1', projectId: 'episode-1', systemPrompt: '规则', userMessage: '继续',
+    })).rejects.toMatchObject({ code: 'CONTEXT_COMPRESSION_FAILED', message: expect.stringContaining('窗口') });
+    expect(stream).not.toHaveBeenCalled();
+    expect(messages).toEqual(original);
+    expect(useAppStore.getState().conversations[0].contextSummary).toBeUndefined();
+  });
+
+  it('skips an oversized background summary without interrupting an in-budget conversation', async () => {
+    setWindow(2048);
+    useAppStore.setState({ agentTasks: [task({ goal: '意'.repeat(500) })] });
+    const messages = Array.from({ length: 12 }, (_, i) => chat(i + 1, i % 2 ? 'assistant' : 'user', '字'.repeat(60)));
+    loadMessages.mockResolvedValue({ messages, total: messages.length });
+    const end = vi.fn();
+    const stop = subscribeAgentLifecycle((event) => {
+      if (event.type === 'context.compression' && event.phase === 'end') end(event.outcome);
+    });
+    try {
+      const result = await assembleAgentContext({
+        conversationId: 'conversation-1', projectId: 'project-1', systemPrompt: '规则', userMessage: '继续',
+      });
+      expect(result.forcedCompression).toBe(false);
+      expect(result.messages.at(-1)?.content).toBe('继续');
+      await vi.waitFor(() => expect(end).toHaveBeenCalledTimes(1));
+      expect(end).toHaveBeenCalledWith('failed');
+      expect(stream).not.toHaveBeenCalled();
+      expect(useAppStore.getState().conversations[0].contextSummary).toBeUndefined();
+    } finally {
+      stop();
+    }
+  });
+});
+
 describe('conversation continuity', () => {
+  it.each(['user', 'system'])('rejects oversized %s input before spending a request on history compression', async (role) => {
+    const history = Array.from({ length: 12 }, (_, i) => chat(i + 1, i % 2 ? 'assistant' : 'user', '保留原文'));
+    loadMessages.mockResolvedValue({ messages: history, total: history.length });
+    const { inputBudget } = resolveAssistantContextSpec('project-1');
+    const oversized = '长'.repeat(inputBudget);
+
+    await expect(assembleAgentContext({
+      conversationId: 'conversation-1', projectId: 'project-1',
+      systemPrompt: role === 'system' ? oversized : '规则',
+      userMessage: role === 'user' ? oversized : '继续',
+    })).rejects.toMatchObject({ code: 'CONTEXT_INPUT_TOO_LARGE' });
+    expect(stream).not.toHaveBeenCalled();
+    expect(useAppStore.getState().conversations[0].contextSummary).toBeUndefined();
+  });
+
   it('keeps this conversation history while skipping all project memory and prompt learning work', async () => {
     const memoryRank = vi.spyOn(memoryRetrieval, 'rankProjectMemories');
     vi.mocked(buildLearnedPromptContext).mockClear();

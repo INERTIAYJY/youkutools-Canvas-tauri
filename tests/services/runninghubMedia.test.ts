@@ -7,7 +7,8 @@ import { buildRunningHubModelRequest, executeRunningHubModel, parseRunningHubMod
 import { RUNNINGHUB_MODEL_MANIFEST, getRunningHubModel } from '../../src/services/ai/providers/runninghubModelManifest';
 import { generateVideo } from '../../src/services/ai/generateVideo';
 import { cancelRunningHubNodeTask, completeRunningHubNodeTask } from '../../src/services/ai/providers/runninghubWorkflow';
-import { cancelNodePolling, getPendingTasksForProject, resumeRunningHubNodeTask, resumePendingTasks } from '../../src/services/pollManager';
+import * as chatHistory from '../../src/services/chat/chatHistoryService';
+import { cancelNodePolling, getPendingTasksForProject, resumeRunningHubNodeTask, resumePendingTasks, savePendingTask, resumeMediaNodeTask } from '../../src/services/pollManager';
 import type { RunningHubMediaKind } from '../../src/types/runninghub';
 
 const mocks = vi.hoisted(() => ({ fetch: vi.fn(), persist: vi.fn(), upload: vi.fn() }));
@@ -50,6 +51,161 @@ beforeEach(() => {
 afterEach(() => { cancelNodePolling('n1'); cancelNodePolling('runninghub-message-m1'); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe('RunningHub 标准媒体执行', () => {
+  it('新项目隔离损坏的旧队列，缺少原生守卫仍在提交前拒绝', async () => {
+    useAppStore.setState({ projectExecutionContext: { kind: 'canvas', schemaVersion: 2, modelGeneration: 1,
+      runtimeEpoch: 'new', projectId: 'owner', projectEpoch: 1, canvasId: 'p1', canvasEpoch: 1, canvasRevision: 0, episodeId: null } });
+    localStorage.setItem('ai_canvas_pending_tasks', '{invalid-json');
+    try {
+      await expect(generate()).rejects.toThrow('工作流缺少原生画布提交守卫');
+      expect(submitted()).toHaveLength(0);
+      expect(localStorage.getItem('ai_canvas_pending_tasks')).toBe('{invalid-json');
+    } finally { localStorage.removeItem('ai_canvas_pending_tasks'); }
+  });
+
+  it('视频查询瞬断后只读同站同任务，上传和提交各一次', async () => {
+    setup('video');
+    const original = mocks.fetch.getMockImplementation()!;
+    mocks.fetch.mockImplementationOnce(original)
+      .mockRejectedValueOnce(new Error('请求失败：无法建立网络连接。未收到有效 HTTP 响应，提交结果尚未确认，请先检查服务商任务记录。'));
+    const result = generate().catch((error) => error);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(await result).toMatchObject([{ kind: 'video' }]);
+    expect(submitted()).toHaveLength(1);
+    expect(mocks.upload).toHaveBeenCalledOnce();
+    expect(mocks.fetch.mock.calls.slice(1).map(([url, init]) => [url, init.method, JSON.parse(init.body)])).toEqual(
+      Array(2).fill([`${connection.baseUrl}/openapi/v2/query`, 'POST', { taskId }]),
+    );
+  });
+
+  it.each(['SUCCESS', 'FAILED'])('视频重开与二次断连自动续查原模型任务到 %s，只上传、生成一次', async (status) => {
+    setup('video');
+    const original = mocks.fetch.getMockImplementation()!;
+    mocks.fetch.mockImplementationOnce(original).mockResolvedValueOnce(json({}, 503)).mockResolvedValueOnce(json({}, 503));
+    await expect(generate()).rejects.toThrow('503');
+    state = status;
+    await resumePendingTasks('p1');
+    await vi.advanceTimersByTimeAsync(5000);
+    await vi.waitFor(() => expect(mocks.fetch).toHaveBeenCalledTimes(3));
+    expect(useAppStore.getState().nodes[0].data).toMatchObject({ status: 'idle', mediaTaskState: 'paused' });
+    await vi.advanceTimersByTimeAsync(15000);
+    await vi.waitFor(() => expect(pending()).toEqual([]));
+    expect(useAppStore.getState().nodes[0].data).toMatchObject(status === 'SUCCESS'
+      ? { status: 'success', videoUrl: `asset://localhost/${taskId}.mp4` }
+      : { status: 'error', error: expect.stringContaining('生成失败') });
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(mocks.fetch.mock.calls.slice(1).map(([url, init]) => [url, JSON.parse(init.body)])).toEqual(
+      Array(3).fill([`${connection.baseUrl}/openapi/v2/query`, { taskId }]),
+    );
+    expect(mocks.upload).toHaveBeenCalledOnce();
+    expect(submitted()).toHaveLength(1);
+  });
+
+  it('RunningHub 视频人工诊断仅保留查询鉴权状态，不重复提交和上传', async () => {
+    setup('video');
+    const original = mocks.fetch.getMockImplementation()!;
+    mocks.fetch.mockImplementationOnce(original).mockResolvedValueOnce(json({}, 503))
+      .mockResolvedValueOnce(json({ message: 'signed-private-url' }, 403));
+    await expect(generate()).rejects.toThrow('503');
+    await resumeRunningHubNodeTask('n1');
+    expect(pending()[0]?.mediaFailureDiagnostic).toEqual({ kind: 'http', httpStatus: 403 });
+    expect(JSON.stringify([pending(), useAppStore.getState().nodes])).not.toContain('signed-private-url');
+    expect(mocks.upload).toHaveBeenCalledOnce();
+    expect(submitted()).toHaveLength(1);
+  });
+
+  it('提交时原生断连不重试，保留脱敏提示', async () => {
+    setup('video');
+    mocks.fetch.mockRejectedValueOnce(new Error('请求失败：无法建立网络连接。未收到有效 HTTP 响应，提交结果尚未确认，请先检查服务商任务记录。'));
+    await expect(generate()).rejects.toThrow('连接中断');
+    expect(mocks.fetch).toHaveBeenCalledOnce();
+    expect(mocks.upload).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['rhart-image-flux-3.1/text-to-image', 'image', { resolution: '16MP' }, { resolution: '16MP', aspectRatio: 'auto' }],
+    ['rhart-image-flux-3.1-fast/text-to-image', 'image', {}, { outputFormat: 'jpeg' }],
+    ['minimax/h3-image/text-to-image', 'image', { n: '10' }, { n: 10, size: 'auto' }],
+    ['minimax/h3-image-highspeed/text-to-image', 'image', {}, { n: 1, outputFormat: 'jpeg' }],
+    ['kling-v4/image', 'image', {}, { resolution: '2k', sequentialImageGeneration: 'disabled' }],
+    ['sand-ai/magi-2/text-to-video', 'video', {}, { duration: 10, resolution: '1080p' }],
+    ['bytedance/seedance-2.5-flash-token/text-to-video', 'video', {}, { duration: '5', resolution: '720p' }],
+    ['alibaba/qwen-audio-3.1-tts-next', 'audio', {}, { format: 'wav' }],
+    ['alibaba/qwen-audio-3.1-tts-plus', 'audio', {}, { voice: 'longanhuan_v3.1' }],
+    ['alibaba/qwen-audio-3.1-tts-flash', 'audio', {}, { voice: 'yuxiaoyun_v3.1' }],
+    ['bytedance/doubao-seed-tts-3.0', 'audio', {}, { voiceId: 'multi_female_tuanzi_v3_uranus_bigtts' }],
+  ] as const)('%s 按官方路径发送并保留字段类型', async (model, type, parameters, expected) => {
+    setup(type);
+    const prompt = process.env.RELAY_PROBE || '星光透过树林';
+    expect(getRunningHubModel(model)?.kind).toBe(type);
+    await executeRunningHubModel({ provider: 'runninghub', model, prompt, runninghubModelParameters: { ...parameters } }, type, prompt, {});
+    const [url, init] = submitted()[0];
+    expect(url).toBe(connection.baseUrl + '/openapi/v2/' + model);
+    const body = JSON.parse(String(init?.body));
+    expect(body).toMatchObject({ ...expected, [type === 'audio' ? 'text' : 'prompt']: prompt });
+  });
+
+  it.each(['w1.2', 'w1.2-fast', 'w1.2-ultrafast', 'w1.2-auto'])('Vivix %s 保留显式尾帧，混用和越界在上传前失败', async (version) => {
+    const model = getRunningHubModel('vivix/' + version + '/video');
+    expect(model?.kind).toBe('video');
+    const tail = 'https://input.test/end.png';
+    const refs = { image: [tail], imageRoles: ['last_frame'] as ['last_frame'] };
+    await expect(buildRunningHubModelRequest(connection, model!, '循环', {}, { ...refs, audio: ['https://input.test/a.wav'] }))
+      .rejects.toThrow(/混用/);
+    await expect(buildRunningHubModelRequest(connection, model!, '循环', { duration: '16' }, refs)).rejects.toThrow(/时长/);
+    expect(mocks.upload).not.toHaveBeenCalled();
+    await expect(buildRunningHubModelRequest(connection, model!, '循环', {}, refs))
+      .resolves.toMatchObject({ lastImageUrl: uploadedUrl(tail), duration: 8, resolution: '720p' });
+  });
+
+  it('MiniMax H3 Image 非法尺寸在上传前拒绝', async () => {
+    const model = getRunningHubModel('minimax/h3-image/image-edit')!;
+    await expect(buildRunningHubModelRequest(connection, model, '调整尺寸', { size: '8000x2000' },
+      { image: ['https://input.test/test.png'] })).rejects.toThrow(/尺寸/);
+    expect(mocks.upload).not.toHaveBeenCalled();
+  });
+
+  it('Qwen TTS 语速按 0.1 递增，Plus 与 Flash 各自校验音色', async () => {
+    const plus = getRunningHubModel('alibaba/qwen-audio-3.1-tts-plus')!;
+    await expect(buildRunningHubModelRequest(connection, plus, '试音', { rate: '1.05' })).rejects.toThrow(/步长/);
+    await expect(buildRunningHubModelRequest(connection, plus, '试音', { voice: 'yuxiaoyun_v3.1' })).rejects.toThrow(/选项/);
+    await expect(buildRunningHubModelRequest(connection, plus, '试音', { rate: '1.2' })).resolves.toMatchObject({ rate: 1.2 });
+  });
+
+  it('Vivix 参数指定的同图首尾帧不重复作为普通图片提交', async () => {
+    const model = getRunningHubModel('vivix/w1.2/video')!;
+    const url = 'https://input.test/loop.png';
+    const body = await buildRunningHubModelRequest(connection, model, '循环', { firstImageUrl: url, lastImageUrl: url }, { image: [url] });
+    expect(body).toMatchObject({ firstImageUrl: uploadedUrl(url), lastImageUrl: uploadedUrl(url) });
+    expect(body).not.toHaveProperty('imageUrls');
+    expect(mocks.upload).toHaveBeenCalledTimes(1);
+  });
+
+  it('MAGI-2 与 Seedance 2.5 Flash 不串用关键帧、参考字段和数量', async () => {
+    const url = 'https://input.test/a.png';
+    const magi = 'sand-ai/magi-2/';
+    const flash = 'bytedance/seedance-2.5-flash-token/';
+    const model = (id: string) => getRunningHubModel(id)!;
+    expect(model(magi + 'reference-to-video')?.kind).toBe('video');
+    await expect(buildRunningHubModelRequest(connection, model(magi + 'reference-to-video'), '测试')).rejects.toThrow(/参考/);
+    await expect(buildRunningHubModelRequest(connection, model(flash + 'multimodal-video'), '测试', {}, { image: Array(11).fill(url) })).rejects.toThrow(/数量/);
+    await expect(buildRunningHubModelRequest(connection, model(flash + 'image-to-video'), '', {}, { image: [url], imageRoles: ['last_frame'] })).rejects.toThrow(/首帧/);
+    expect(mocks.upload).not.toHaveBeenCalled();
+    for (const [id, field] of [[magi, 'imageUrl'], [flash, 'firstFrameUrl']]) {
+      const body = await buildRunningHubModelRequest(connection, model(id + 'image-to-video'), '', {}, { image: [url], imageRoles: ['first_frame'] });
+      expect(body[field]).toBe(uploadedUrl(url));
+    }
+  });
+
+  it.each(['minimax/h3-image/image-edit', 'minimax/h3-image-highspeed/image-edit',
+    'rhart-image-flux-3.1/image-to-image', 'rhart-image-flux-3.1-fast/image-to-image'])('%s 拒绝空图和超量，不上传素材', async (id) => {
+    const model = getRunningHubModel(id);
+    expect(model?.kind).toBe('image');
+    await expect(buildRunningHubModelRequest(connection, model!, '改图', { imageUrls: '[]' })).rejects.toThrow(/请填写/);
+    const count = id.startsWith('minimax') ? 17 : 11;
+    await expect(buildRunningHubModelRequest(connection, model!, '改图', {}, { image: Array(count).fill('https://input.test/a.png') })).rejects.toThrow(/数量/);
+    expect(mocks.upload).not.toHaveBeenCalled();
+  });
+
   it.each(['standard', 'prime'] as const)('HappyWan %s 文生、单尾帧及多模态走各自真实端点', async (tier) => {
     setup('video');
     const family = `alibaba/happywan-${tier}`;
@@ -209,7 +365,7 @@ describe('RunningHub 标准媒体执行', () => {
     if (value === 'video') expect(body).toMatchObject({ firstFrameUrl: uploadedUrl('https://input.test/first.png'), duration: '5', resolution: '768p' });
     expect(pending()[0]).toMatchObject({ taskId, taskType: 'runninghub-model', runninghubModelId: ids[value], runninghubRecoveryState: 'save_pending' });
     expect(JSON.stringify(pending())).not.toContain(connection.apiKey);
-    completeRunningHubNodeTask('n1'); expect(pending()).toEqual([]);
+    completeRunningHubNodeTask('n1', result.taskReceipt); expect(pending()).toEqual([]);
   });
   it('全部目录操作通过类型转换与 RH 上传边界，不发送任务请求', async () => {
     for (const model of RUNNINGHUB_MODEL_MANIFEST) {
@@ -228,6 +384,11 @@ describe('RunningHub 标准媒体执行', () => {
       if (model.id.includes('doubao-seed-audio')) {
         delete values.image_url;
         delete values.imageUrl;
+      }
+      if (model.id.startsWith('vivix/w1.2')) {
+        // 这里验证多模态输入，关键帧和混用拒绝有单独的参数化用例。
+        delete values.firstImageUrl;
+        delete values.lastImageUrl;
       }
       await expect(buildRunningHubModelRequest(connection, model, '测试模型输入的提示词足够长用于验证参数转换', values), model.id).resolves.toBeTypeOf('object');
     }
@@ -379,6 +540,45 @@ describe('RunningHub 标准媒体执行', () => {
     await vi.waitFor(() => expect(useAppStore.getState().messages[0].mediaStatus).toBe('succeeded'));
     expect(pending()).toEqual([]); expect(submitted()).toHaveLength(1); expect(useAppStore.getState().messages[0].mediaResult?.provider).toBe('runninghub');
   });
+  it('批次第一项终态失败，第二项仍回填原第二个节点，续查不补投', async () => {
+    useAppStore.setState((store) => ({ recordOutputHistory: vi.fn(), nodes: [
+      { ...store.nodes[0], data: { ...store.nodes[0].data, batchCount: 2, batchGroupId: 'batch' } },
+      { ...store.nodes[0], id: 'n2', data: { ...store.nodes[0].data, batchGroupId: 'batch' } },
+    ] }));
+    const original = mocks.fetch.getMockImplementation()!;
+    let offline = true;
+    mocks.fetch.mockImplementation(async (url, init) => {
+      if (String(url).endsWith('/query')) {
+        if (offline) throw new Error('offline');
+        if (JSON.parse(String(init.body)).taskId === taskId) return json({ taskId, status: 'FAILED' });
+      }
+      return original(url, init);
+    });
+    await expect(generate(2)).rejects.toThrow('模型连接中断，任务保留');
+    offline = false;
+    await resumeRunningHubNodeTask('n1');
+    expect(useAppStore.getState().nodes.map((node) => node.data.status)).toEqual(['error', 'success']);
+    expect(useAppStore.getState().nodes[1].data.imageUrl).toContain(String(BigInt(taskId) + 1n));
+    expect(pending()).toEqual([]);
+    expect(submitted()).toHaveLength(2);
+    expect(mocks.persist).toHaveBeenCalledOnce();
+  });
+
+  it('所有子任务都明确失败后才可结束该批次', async () => {
+    state = 'FAILED';
+    await expect(generate(3)).rejects.toThrow('失败');
+    expect(pending()).toHaveLength(0);
+    expect(submitted()).toHaveLength(3);
+    expect(mocks.persist).not.toHaveBeenCalled();
+  });
+
+  it('多次独立提交返回同一任务号时中止后续请求，保留原 ID 供核对', async () => {
+    mocks.fetch.mockImplementation(async () => json({ taskId, status: 'QUEUED' }));
+    await expect(generate(4)).rejects.toThrow('重复任务号');
+    expect(submitted()).toHaveLength(2);
+    expect(pending()[0]).toMatchObject({ taskIds: [taskId], runninghubSubmissionUncertain: true });
+  });
+
   it('查询兼容包装响应，批次失败不阻止其余成功任务保存', async () => {
     mocks.fetch.mockResolvedValueOnce(json({ data: { taskId, status: 'FAILED' }, code: 200 })).mockResolvedValueOnce(json({ code: 0, data: { taskId: '2', status: 'SUCCESS', results: [{ url: 'https://cdn.test/ok.png' }] } }));
     await expect(queryRunningHubModel(connection, [taskId, '2'], 'image')).resolves.toEqual([{ url: 'https://cdn.test/ok.png', kind: 'image' }]);
@@ -391,5 +591,85 @@ describe('RunningHub 标准媒体执行', () => {
     expect(pending()).toEqual([expect.objectContaining({ taskId })]);
     expect(mocks.persist).not.toHaveBeenCalled();
     expect(submitted()).toHaveLength(1);
+  });
+});
+
+describe('RunningHub 原作业交付', () => {
+  it('批次保存中断后复用已有文件，原计划的四个作业各提交一次', async () => {
+    const save = mocks.persist.getMockImplementation()!;
+    mocks.persist.mockImplementation(async (...args) => {
+      if (mocks.persist.mock.calls.length === 3) throw new Error('disk offline');
+      return save(...args);
+    });
+    await expect(generate(4)).rejects.toThrow();
+    const ids = pending()[0].taskIds!;
+    await resumeRunningHubNodeTask('n1');
+    expect(submitted()).toHaveLength(4);
+    expect(mocks.persist.mock.calls.map(([url]) => new URL(url).pathname))
+      .toEqual([ids[0], ids[1], ids[2], ids[2], ids[3]].map((id) => `/${id}.png`));
+    expect(pending()).toEqual([]);
+  });
+  it('旧回执与只指定节点的确认均不能清除新回执', async () => {
+    const original = await generate();
+    savePendingTask({ ...pending()[0], attemptId: 'another' });
+    completeRunningHubNodeTask('n1');
+    completeRunningHubNodeTask('n1', original.taskReceipt);
+    expect(pending()[0].attemptId).toBe('another');
+  });
+  it.each(['原结果', '已替换'])('画布回填后对话保存失败，%s断网时不再查询、提交或重复写历史', async (mode) => {
+    const context = { projectId: 'p1', conversationId: 'c1', messageId: 'm1', deliveryMode: 'both' as const };
+    useAppStore.setState({ messages: [{ id: 'm1', conversationId: 'c1', role: 'assistant', content: '', timestamp: 1, status: 'done' }] });
+    const history = vi.fn(async () => {});
+    useAppStore.setState({ recordOutputHistory: history });
+    const write = vi.spyOn(chatHistory, 'persistMessage').mockImplementation(async (current) => {
+      if (current.mediaStatus === 'succeeded') throw new Error('disk offline');
+    });
+    try {
+      await executeRunningHubModel({ provider: 'runninghub', model: ids.image, prompt: '测试模型内容', nodeId: 'n1',
+        runninghubTaskContext: context }, 'image', '测试模型内容', {});
+      const requests = mocks.fetch.mock.calls.length;
+      mocks.fetch.mockRejectedValue(new Error('offline'));
+      await resumeRunningHubNodeTask('n1');
+      expect(pending()[0].deliveredNodeStamp).toBeTruthy();
+      expect(useAppStore.getState().nodes[0].data.status).toBe('success');
+      expect(useAppStore.getState().messages[0].mediaStatus).toBe('paused');
+      expect(history).toHaveBeenCalledOnce();
+      write.mockResolvedValue(undefined);
+      if (mode === '已替换') useAppStore.getState().updateNodeDataTransient('n1', { imageUrl: 'asset://localhost/other' });
+      await resumeRunningHubNodeTask('n1');
+      expect(history).toHaveBeenCalledOnce();
+      expect(mocks.fetch).toHaveBeenCalledTimes(requests);
+      expect(mocks.persist).toHaveBeenCalledOnce();
+      expect(submitted()).toHaveLength(1);
+      if (mode === '已替换') {
+        expect(useAppStore.getState().nodes[0].data.imageUrl).toBe('asset://localhost/other');
+        expect(pending()).toHaveLength(1);
+      } else {
+        expect(pending()).toEqual([]);
+        expect(useAppStore.getState().messages[0].mediaStatus).toBe('succeeded');
+      }
+    } finally { write.mockRestore(); }
+  });
+
+  it('纯对话的消息写入失败后，只恢复消息，不重复提交或下载', async () => {
+    const context = { projectId: 'p1', conversationId: 'c1', messageId: 'm1', deliveryMode: 'chat' as const };
+    const message = { id: 'm1', conversationId: 'c1', role: 'assistant' as const, content: '', timestamp: 1, status: 'done' as const };
+    useAppStore.setState({ nodes: [], messages: [message] });
+    const write = vi.spyOn(chatHistory, 'persistMessage').mockImplementation(async (item) => {
+      if (item.mediaStatus === 'succeeded') throw new Error('disk offline');
+    });
+    try {
+      const original = await executeRunningHubModel({ provider: 'runninghub', model: ids.image, prompt: '测试模型内容',
+        runninghubTaskContext: context }, 'image', '测试模型内容', {});
+      const tracking = original.taskReceipt!.nodeId;
+      await expect(resumeMediaNodeTask(tracking, undefined, original.taskReceipt)).rejects.toThrow('保留');
+      expect(pending()[0].runninghubRecoveryState).toBe('save_pending');
+      expect(useAppStore.getState().messages[0].mediaStatus).not.toBe('succeeded');
+      write.mockResolvedValue(undefined);
+      await resumeMediaNodeTask(tracking, undefined, original.taskReceipt);
+      expect(pending()).toEqual([]);
+      expect(mocks.persist).toHaveBeenCalledOnce();
+      expect(submitted()).toHaveLength(1);
+    } finally { write.mockRestore(); }
   });
 });

@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { flushSync } from 'react-dom';
 import { useShallow } from 'zustand/react/shallow';
-import type { EpisodeCreativeInfo } from '../types';
+import type { AppConfig, EpisodeCreativeInfo } from '../types';
 import { useAppStore } from '../store/useAppStore';
 import { listEpisodes, seriesOwnerId } from '../store/store.utils';
 import { needsNativeEpisodeContent, type NativeProjectViewItem } from '../store/nativeProjectView';
@@ -32,7 +32,8 @@ import type { AgentMode } from '../types/agent';
 import type { AssistantExecutionSelection, TeamTemplateId } from '../types/agentTeam';
 import type { CreationProfileChoicePreview } from '../types/creationProfile';
 import { creationProfileOptions, captureCreationProfile, previewCreationProfileOption, resolveCreationTeamProfile } from '../services/creationProfiles/creationProfileService';
-import { getExternalAgentCatalog, readExternalAgentCatalog } from '../services/chat/externalAgents/externalAgentService';
+import { getAllExternalAgentCatalogs, getExternalAgentCatalogSnapshot, subscribeExternalAgentCatalog } from '../services/chat/externalAgents/externalAgentService';
+import { codexTextOption, isCodexTextRef } from '../services/ai/codexTextModel';
 import { editTeamGraph } from '../services/chat/teams/teamRuntime';
 import { resolveAgentDispatchOutcome } from '../services/chat/agentDurabilityService';
 import { configValuesEqual } from '../services/configPatch';
@@ -62,7 +63,7 @@ import { getSeriesSplitSkillOptions, getSeriesSplitSkillPrompt } from '../servic
 import type { ScriptWorkbenchAction, ScriptWorkbenchDispatch, ScriptWorkbenchRequest, ScriptWorkbenchSnapshot,
   WorkbenchCreativeDraft, WorkbenchDraft, WorkbenchEditorTab, WorkbenchPendingAction, WorkbenchSplitRequest } from '../types/scriptWorkbench';
 import { resolveAssistantModel } from '../services/ai/assistantStream';
-import { getAssistantTextModelCandidates } from '../services/projectSettingsService';
+import { getEffectiveAssistantModelId } from '../services/ai/assistantModelSelection';
 import { sanitizeDomainText } from '../services/chat/subAgentMaterials';
 import { needsEpisodeScriptFileSync } from '../utils/manuscriptFileReference';
 import ScriptWorkbenchView, { type WorkbenchPresentation } from './workbench/ScriptWorkbenchView';
@@ -147,6 +148,12 @@ function createDraft(episode: {
 function draftSignature(value: WorkbenchDraft): string {
   return JSON.stringify([value.outline, value.script,
     ...Object.keys(EMPTY_CREATIVE_DRAFT).map((field) => value.creative[field as keyof CreativeDraft])]);
+}
+
+/** 仅为菜单补齐通用文本模型的短标识，不改写选择或文章执行参数。 */
+function assistantMenuModelId(id: string | undefined, models: AppConfig['generalModels']) {
+  if (!id || id.startsWith('general/')) return id;
+  return models?.some((model) => model.category === 'text' && model.id === id) ? `general/${id}` : id;
 }
 
 export default function ScriptWorkbench({
@@ -296,9 +303,12 @@ export default function ScriptWorkbench({
   const startingTeamRef = useRef(false);
   const assistantConversation = conversations.find((conversation) => conversation.id === activeConversationId
     && conversation.projectId === seriesId && !conversation.deletedAt);
-  const executionSelection = normalizeExecutionSelection(assistantConversation?.executionSelection);
+  // 外部直聊（Codex / Antigravity）仅处理助手文字，工作台继续使用原来的智能调度或团队。
+  const selection = normalizeExecutionSelection(assistantConversation?.executionSelection);
+  const executionSelection = selection.kind === 'codex' || selection.kind === 'antigravity' ? { kind: 'single' as const } : selection;
   const setExecutionSelection = (value: AssistantExecutionSelection) => {
     const state = useAppStore.getState();
+    if (value.kind === 'codex' || value.kind === 'antigravity') return;
     if (!state.currentProjectId || !seriesId || state.projectLoadStatus !== 'ready'
       || seriesOwnerId(state.projects, state.currentProjectId) !== seriesId) throw new Error(t('画布已离开本剧集，请先回到原剧集处理工作台修改'));
     const conversation = state.conversations.find((entry) => entry.id === state.activeConversationId
@@ -307,7 +317,8 @@ export default function ScriptWorkbench({
     state.updateConversation(conversationId, { executionSelection: normalizeExecutionSelection(value) });
   };
   const assistantModelProject = projects.find((project) => project.id === (assistantConversation?.workbenchTarget?.episodeId ?? currentProjectId));
-  const assistantModelId = getAssistantTextModelCandidates(assistantModelProject?.settings, config.assistantModelId)[0];
+  const assistantModelId = getEffectiveAssistantModelId(config, assistantModelProject?.settings);
+  const assistantMenuSelection = assistantMenuModelId(assistantModelId, config.generalModels);
   const assistantTeamProfile = useMemo(() => {
     const selection = assistantConversation?.creationProfile;
     if (selection && !config.creationProfiles?.some((profile) => profile.id === selection.id && profile.version === selection.version)) {
@@ -365,7 +376,7 @@ export default function ScriptWorkbench({
     try { return resolveCreationTeamProfile(episodeProfile, episodeTeamOverride); }
     catch { return normalizeTeamProfile(config.agentTeamProfile); }
   }, [config.agentTeamProfile, config.creationProfiles, episodeProfile, episodeTeamOverride]);
-  const [externalCatalog, setExternalCatalog] = useState(() => readExternalAgentCatalog());
+  const externalCatalog = useSyncExternalStore(subscribeExternalAgentCatalog, getExternalAgentCatalogSnapshot, getExternalAgentCatalogSnapshot);
   const modelCatalog = useMemo(() => buildChatModelCatalog({ config, workflows }), [config, workflows]);
   const episodeTeamTasks = currentEpisodeId
     ? agentTasks.filter((task) => task.teamRun?.target?.episodeId === currentEpisodeId)
@@ -969,7 +980,8 @@ export default function ScriptWorkbench({
       .map((asset) => ({ name: asset.name, summary: asset.summary })),
     assetPanel: currentEpisode && activeAssetKind ? buildEpisodeAssetPanelSnapshot(assetSource, currentEpisode.id) : undefined,
     executionSelection, teamMode, teamProfile, modelGroups: modelCatalog.assistantModelGroups, episodeTeamTasks, episodeAgentTasks,
-    assistantConversationId: assistantConversation?.id, assistantModelId,
+    assistantConversationId: assistantConversation?.id,
+    assistantModelId: assistantMenuSelection,
     assistantModelDisabled: !!assistantConversation?.workbenchTarget, assistantTeamProfile, performanceMode: config.performanceMode === true,
     creationProfiles: creationProfileOptions(), externalAgents: externalCatalog,
     ...graphSnapshot,
@@ -1204,7 +1216,10 @@ export default function ScriptWorkbench({
         if (articleAssistant.isBusy() || assistantConversation?.workbenchTarget) throw new Error(t('请等待当前操作完成，并先处理文章的编辑错误。'));
         const state = useAppStore.getState();
         const project = state.projects.find((entry) => entry.id === state.currentProjectId);
-        if (!project || typeof action.modelId !== 'string' || !modelCatalog.assistantModelGroups.some((group) => group.models.some((model) => model.value === action.modelId))
+        const available = isCodexTextRef(action.modelId)
+          ? codexTextOption(getExternalAgentCatalogSnapshot()[0], action.modelId)
+          : modelCatalog.assistantModelGroups.some((group) => group.models.some((model) => model.value === action.modelId));
+        if (!project || typeof action.modelId !== 'string' || !available
           || !resolveAssistantModel(project.id, action.modelId)) throw new Error(t('请选择可用的文本模型'));
         if (!await state.updateProjectSettings({ ...project.settings,
           defaultModels: { ...project.settings?.defaultModels, text: action.modelId } })) throw new Error(t('项目设置保存失败'));
@@ -1268,7 +1283,7 @@ export default function ScriptWorkbench({
             setActiveTab(part);
           },
         });
-      case 'refresh_external_agents': { const catalog = await getExternalAgentCatalog(); setExternalCatalog(catalog); return catalog; }
+      case 'refresh_external_agents': return getAllExternalAgentCatalogs(action.force === true);
       case 'edit_team_graph': return editTeamGraph(action.taskId, action.graph, action.expected);
       case 'resolve_dispatch': {
         if (!['verified_completed', 'abandoned'].includes(action.decision)) throw new Error(t('请选择明确的调用核实结果'));

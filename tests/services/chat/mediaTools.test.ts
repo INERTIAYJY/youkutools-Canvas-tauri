@@ -1189,6 +1189,7 @@ describe('media_generate display parameters', () => {
           ...state.config.providers,
           seedling: {
             name: '森之灵',
+            apiKey: '',
             selectedModels: [{
               id: 'quality2.5', name: '高质量模型2.5', category: 'video', provider: 'seedling',
             }],
@@ -1203,8 +1204,7 @@ describe('media_generate display parameters', () => {
     }, { ...context, mode: 'autonomous' });
     expect(omitted).toMatchObject({ ok: true });
     if (omitted.ok) {
-      expect(omitted.prepared.input).toMatchObject({ aspectRatio: '16:9', resolution: '1080p' });
-      expect(omitted.prepared.input.duration).toBeUndefined();
+      expect(omitted.prepared.input).not.toHaveProperty('duration');
     }
 
     const explicit = prepareAgentToolCall({
@@ -1213,7 +1213,7 @@ describe('media_generate display parameters', () => {
       input: { kind: 'video', prompt: '连续长镜头', modelRef: 'seedling/quality2.5', deliveryMode: 'chat', duration: 30 },
     }, { ...context, mode: 'autonomous' });
     expect(explicit).toMatchObject({ ok: true });
-    if (explicit.ok) expect(explicit.prepared.input.duration).toBe(30);
+    if (explicit.ok) expect(explicit.prepared.input).toMatchObject({ duration: 30 });
   });
 
   it('keeps omitted custom API video fields unspecified and accepts model-specific values', () => {

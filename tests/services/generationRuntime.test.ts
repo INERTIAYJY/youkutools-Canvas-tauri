@@ -57,7 +57,7 @@ vi.mock('../../src/services/ai/modelCatalog', () => ({
   findMediaModelOption: (modelRef: string) => ({
     value: modelRef,
     label: modelRef,
-    mediaKind: modelRef.includes('video')
+    mediaKind: modelRef.includes('video') || modelRef.startsWith('seedling/')
       ? 'video'
       : modelRef.includes('audio')
         ? 'audio'

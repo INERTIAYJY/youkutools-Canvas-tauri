@@ -18,6 +18,33 @@ import {
   waitSeedlingTask,
 } from '../../src/services/seedlingService';
 
+function setSeedlingDurationCapabilities(options?: {
+  selectedMax?: number;
+  catalogMax?: number;
+}): void {
+  const model = (maxDuration: number) => ({
+    id: 'quality2.5',
+    name: '高质量模型 2.5',
+    category: 'video' as const,
+    provider: 'seedling',
+    videoCapability: { minDuration: 4, maxDuration, supportsAudio: true },
+  });
+  useAppStore.setState((state) => ({
+    config: {
+      ...state.config,
+      providers: {
+        ...state.config.providers,
+        seedling: {
+          name: '森之灵',
+          apiKey: '',
+          ...(options?.selectedMax === undefined ? {} : { selectedModels: [model(options.selectedMax)] }),
+          ...(options?.catalogMax === undefined ? {} : { catalogModels: [model(options.catalogMax)] }),
+        },
+      },
+    },
+  }));
+}
+
 beforeEach(() => {
   useAppStore.setState(useAppStore.getInitialState(), true);
   coreMocks.invoke.mockReset();
@@ -58,6 +85,80 @@ describe('createSeedlingVideoTask', () => {
         audio: true,
       },
     });
+  });
+
+  it('按所选模型目录能力放行 30 秒并原样提交', async () => {
+    setSeedlingDurationCapabilities({ selectedMax: 30, catalogMax: 30 });
+    coreMocks.invoke.mockResolvedValue({ taskId: 20002 });
+
+    await createSeedlingVideoTask({
+      prompt: '长镜头城市延时',
+      model: 'seedling/quality2.5',
+      duration: 30,
+      resolution: '720p',
+      ratio: '16:9',
+    });
+
+    expect(coreMocks.invoke).toHaveBeenCalledWith('seedling_task_create', {
+      params: expect.objectContaining({
+        model: 'seedling/quality2.5',
+        duration: 30,
+      }),
+    });
+  });
+
+  it('已选快照仍是 15 秒时，完整目录的 30 秒声明仍放行', async () => {
+    setSeedlingDurationCapabilities({ selectedMax: 15, catalogMax: 30 });
+    coreMocks.invoke.mockResolvedValue({ taskId: 20003 });
+
+    await createSeedlingVideoTask({
+      prompt: '长镜头城市延时',
+      model: 'quality2.5',
+      duration: 30,
+    });
+
+    expect(coreMocks.invoke).toHaveBeenCalledWith('seedling_task_create', {
+      params: expect.objectContaining({ duration: 30 }),
+    });
+  });
+
+  it('超过所选模型上限时在调用 CLI 前明确报错，不静默改成 15 秒', async () => {
+    setSeedlingDurationCapabilities({ selectedMax: 15, catalogMax: 15 });
+
+    await expect(createSeedlingVideoTask({
+      prompt: '长镜头城市延时',
+      model: 'quality2.5',
+      duration: 30,
+    })).rejects.toThrow('模型 quality2.5 视频时长需在 4~15 秒之间，当前请求 30 秒');
+    expect(coreMocks.invoke).not.toHaveBeenCalled();
+  });
+
+  it('目录未知该模型时只校验通用安全范围，长时长仍交给 CLI 校验', async () => {
+    coreMocks.invoke.mockResolvedValue({ taskId: 20004 });
+
+    await createSeedlingVideoTask({
+      prompt: '长镜头城市延时',
+      model: 'unknown-model',
+      duration: 30,
+    });
+
+    expect(coreMocks.invoke).toHaveBeenCalledWith('seedling_task_create', {
+      params: expect.objectContaining({ duration: 30 }),
+    });
+  });
+
+  it('超过应用安全上限或非整数时长时在提交前报错', async () => {
+    await expect(createSeedlingVideoTask({
+      prompt: '超长视频',
+      model: 'unknown-model',
+      duration: 3601,
+    })).rejects.toThrow('4~3600');
+    await expect(createSeedlingVideoTask({
+      prompt: '小数时长',
+      model: 'unknown-model',
+      duration: 20.5,
+    })).rejects.toThrow('整数秒');
+    expect(coreMocks.invoke).not.toHaveBeenCalled();
   });
 });
 

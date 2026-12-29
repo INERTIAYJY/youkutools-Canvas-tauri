@@ -18,6 +18,7 @@ export function buildMediaPrompt(mode: AgentMode = 'collaborative'): string {
     '- 普通聊天、画布查询、操作失败或模型配置存在都不能触发媒体工具',
     '- kind 必须与用户要求一致，不能用图片替代视频或反之',
     '- prompt 应保留用户语义并补全必要的画面、构图、光照或镜头细节',
+    '- 用户明确给出视频时长秒数（如 20 秒、30 秒）时，必须把该数值写入 media_generate 的 duration；不得省略后沿用项目默认时长，也不得用模型默认值替代',
     '- 图片 prompt 优先使用已入库素材的 @drama 引用（从资产工具取得），未入库时保留 @{nodeId:label}、用户提供的 @asset{path} 或附件 @image{文件名|标签}；运行时会解析为参考图输入，不要把附件替换为描述或猜测本地路径',
     '- 用户已经同时给出参考图片、图片模型和明确编辑要求时，直接调用 media_generate，不要先读取节点原 prompt，不要追问画面描述',
     '- 不得声称 media_generate 只能接受纯文本；只有真正缺少编辑目标时才询问一个必要问题',

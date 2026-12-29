@@ -274,7 +274,8 @@ function mediaParameters(intent: MediaGenerationIntent, model: ResolvedMediaMode
     || model.provider === 'workflow-api';
   const ratio = intent.aspectRatio ?? (directVideo ? undefined : settings?.videoAspectRatio);
   const resolution = intent.resolution ?? (directVideo ? undefined : settings?.videoResolution);
-  const duration = intent.duration ?? (directVideo ? undefined : settings?.videoDuration);
+  // 森之灵的时长上限由 CLI 模型目录决定，不能继承项目为内置模型保存的 15 秒默认值。
+  const duration = intent.duration ?? (directVideo || model.provider === 'seedling' ? undefined : settings?.videoDuration);
   const imageCapability = intent.kind === 'image' && !model.workflowId && model.provider !== 'runninghub'
     ? resolveImageParameterCapability(model.requestModel, model.provider, store.config) : undefined;
   const imageQuality = resolveConfiguredImageQuality(imageCapability, intent.imageQuality);

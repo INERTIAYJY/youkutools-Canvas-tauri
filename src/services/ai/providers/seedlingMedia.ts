@@ -15,6 +15,7 @@ import { extractModelName } from '../helpers';
 import { getMediaReferenceUrl } from '../connectedReferenceMedia';
 import { resolveMediaReferenceUrl, uploadToRemote } from '../../uploadService';
 import {
+  SEEDLING_MIN_VIDEO_DURATION,
   createSeedlingVideoTask,
   resolveSeedlingAudioDefault,
   toSeedlingDisplayUrl,
@@ -31,10 +32,6 @@ function assertSeedlingAuthorized(): void {
     throw new Error('森之灵 CLI 未登录：请在「设置 → 森之灵」完成浏览器授权登录');
   }
 }
-
-/** Seedling CLI 时长下限（秒）；项目通用下限为 2，需在提交前钳制。 */
-const SEEDLING_MIN_DURATION = 4;
-const SEEDLING_MAX_DURATION = 15;
 
 function isPublicHttpUrl(value: string): boolean {
   return /^https?:\/\//i.test(value.trim());
@@ -202,11 +199,9 @@ export const seedlingMediaProviderAdapter: MediaProviderAdapter = {
     const referenceInput = await resolveReferenceInput();
     const resources = await collectSeedlingResources(referenceInput);
 
-    const duration = Number.isFinite(params.seedanceDuration)
-      ? Math.min(
-        SEEDLING_MAX_DURATION,
-        Math.max(SEEDLING_MIN_DURATION, Math.round(Number(params.seedanceDuration))),
-      )
+    // 下限仍按 CLI 的 4 秒钳制以兼容短视频请求；上限不再钳制，由服务层按所选模型能力校验并原样提交。
+    const duration = typeof params.seedanceDuration === 'number' && Number.isFinite(params.seedanceDuration)
+      ? Math.max(SEEDLING_MIN_VIDEO_DURATION, Math.round(params.seedanceDuration))
       : undefined;
 
     const modelName = extractModelName(params.model, params.provider);

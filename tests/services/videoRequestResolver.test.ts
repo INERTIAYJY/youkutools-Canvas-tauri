@@ -52,6 +52,13 @@ describe('resolveVideoSubmissionControls', () => {
     })).toMatchObject({ seedanceDuration: duration, videoFrames: undefined });
   });
 
+  it.each([20, 30, 45, -1, undefined])('preserves Seedling duration %s for CLI model validation', (duration) => {
+    expect(resolveVideoSubmissionControls({
+      provider: 'seedling',
+      seedanceDuration: duration,
+    })).toMatchObject({ seedanceDuration: duration, videoFrames: undefined });
+  });
+
   it('preserves legacy frames only when no explicit official duration exists', () => {
     expect(resolveVideoSubmissionControls({ provider: 'volcengine', videoFrames: 721 }))
       .toMatchObject({ seedanceDuration: undefined, videoFrames: 721 });

@@ -15,6 +15,8 @@ import { useAppStore } from '../../../store/useAppStore';
 import type { AgentToolDisplaySnapshot } from '../../../types/agent';
 import { registerAgentTool } from '../toolRegistry';
 import {
+  SEEDLING_MAX_VIDEO_DURATION,
+  SEEDLING_MIN_VIDEO_DURATION,
   createSeedlingVideoTask,
   fetchSeedlingModels,
   fetchSeedlingTask,
@@ -66,7 +68,7 @@ export function registerSeedlingAgentTools(): Array<() => void> {
       id: 'seedling_list_models',
       title: '查看森之灵可用模型',
       description: [
-        '列出 Seedling（森之灵）当前可用的视频生成模型及其能力（分辨率、画面比例、配乐支持）。',
+        '列出 Seedling（森之灵）当前可用的视频生成模型及其能力（分辨率、时长范围、配乐支持）。',
         '生成视频前可先调用本工具选择合适模型。',
       ].join(''),
       inputSchema: {
@@ -89,8 +91,10 @@ export function registerSeedlingAgentTools(): Array<() => void> {
               ? model.supportedResolutions.join('/')
               : '默认分辨率';
             const audio = model.supportsAudio ? '，支持配乐' : '';
+            const maxDuration = model.maxDuration ?? 15;
+            const duration = `，时长 ${SEEDLING_MIN_VIDEO_DURATION}~${maxDuration} 秒`;
             const description = model.description ? ` — ${model.description}` : '';
-            return `- ${model.name}（${model.id}）：${resolutions}${audio}${description}`;
+            return `- ${model.name}（${model.id}）：${resolutions}${duration}${audio}${description}`;
           });
           const modelContent = lines.length > 0
             ? `森之灵可用视频模型：\n${lines.join('\n')}`
@@ -114,7 +118,8 @@ export function registerSeedlingAgentTools(): Array<() => void> {
       description: [
         '通过 Seedling（森之灵）CLI 生成视频并等待任务完成，返回结果视频地址。',
         'model 使用 seedling_list_models 返回的模型 ID（如 quality、fast、kling）；省略时使用默认模型。',
-        'duration 为 4~15 秒；resolution 支持 480p/720p/1080p；ratio 支持 16:9、9:16、1:1、4:3、3:4、21:9。',
+        'duration 为整数秒，从 4 秒起，且不能超过所选模型的上限（先调用 seedling_list_models 查看各模型时长范围）；用户明确要求 20 秒、30 秒等时长时必须传入该精确秒数，不能省略后使用默认时长。',
+        'resolution 支持 480p/720p/1080p；ratio 支持 16:9、9:16、1:1、4:3、3:4、21:9。',
         'audio 省略时按模型能力决定是否带 --audio（模型支持配乐即开启），显式 false 可关闭配乐。',
         'resources 为参考素材的 http(s) URL 列表（首尾帧按数组顺序）。',
         '属于付费媒体生成，Policy 将按当前模式决定是否需要确认。',
@@ -126,7 +131,12 @@ export function registerSeedlingAgentTools(): Array<() => void> {
         properties: {
           prompt: { type: 'string', minLength: 1, maxLength: 4000, description: '视频生成提示词' },
           model: { type: 'string', minLength: 1, maxLength: 100, description: '模型 ID' },
-          duration: { type: 'integer', minimum: 4, maximum: 15, description: '视频时长（秒）' },
+          duration: {
+            type: 'integer',
+            minimum: SEEDLING_MIN_VIDEO_DURATION,
+            maximum: SEEDLING_MAX_VIDEO_DURATION,
+            description: '视频时长（秒）；用户明确要求 20 秒、30 秒时必须传入该精确值，不能省略；不能超过所选模型的时长上限（见 seedling_list_models）',
+          },
           resolution: { type: 'string', enum: SEEDLING_RESOLUTIONS, description: '分辨率档位' },
           ratio: { type: 'string', enum: SEEDLING_RATIOS, description: '画面比例' },
           audio: { type: 'boolean', description: '是否开启 AI 配乐；省略时按模型能力决定（支持则开启）' },

@@ -85,9 +85,11 @@ export function resolveVideoSubmissionControls(
   }
 
   const videoFps = options.videoFps || DEFAULT_VIDEO_FPS;
-  // 火山直连在 generateVideo 中按具体模型归一化；这里不能提前套用 15 秒上限，
-  // 也不能把自动值 -1 或未指定时长转换为通用默认值。工作流仍保持旧规则。
-  const deferDurationResolution = options.provider === 'volcengine' && !options.workflowId;
+  // 火山直连和森之灵分别在 generateVideo / CLI 适配器中按具体模型校验时长；
+  // 这里不能提前套用 15 秒上限，也不能把自动值 -1 或未指定时长转换为通用默认值。
+  // 工作流仍保持旧规则。
+  const deferDurationResolution = (options.provider === 'volcengine' || options.provider === 'seedling')
+    && !options.workflowId;
   const seedanceDuration = deferDurationResolution ? options.seedanceDuration : resolveVideoDurationSeconds(
     options.seedanceDuration,
     options.videoFrames,

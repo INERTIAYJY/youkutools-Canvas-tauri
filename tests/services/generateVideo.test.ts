@@ -17,6 +17,7 @@ import { LIBAPI_MODEL_MANIFEST } from '../../src/services/ai/providers/libapiMod
 import { SORA2U_MODEL_MANIFEST } from '../../src/services/ai/providers/sora2uModelManifest';
 import { getPendingTasksForProject } from '../../src/services/pollManager';
 import type { ModelExecutionProfile, VideoModelCapability } from '../../src/types/aiTypes';
+import { mediaProviderRegistry, type VideoProviderRequest } from '../../src/services/ai/mediaProviderRegistry';
 import { setupVideoFixture } from './generateVideo/videoFixture';
 
 const comfyMocks = vi.hoisted(() => ({
@@ -689,6 +690,31 @@ describe('general video runtime safety', () => {
       model: 'vendor-video-model',
       duration: 30,
     });
+  });
+
+  it('passes an explicit 30 second Seedling duration to the registered adapter without legacy clamping', async () => {
+    const received: Array<number | undefined> = [];
+    const adapter = {
+      providerId: 'seedling',
+      capabilities: ['video'] as const,
+      generateVideo: vi.fn(async (request: VideoProviderRequest) => {
+        received.push(request.params.seedanceDuration);
+        return { url: 'https://cdn.example/seedling-30s.mp4' };
+      }),
+    };
+    const spy = vi.spyOn(mediaProviderRegistry, 'getVideoAdapter').mockReturnValue(adapter);
+    try {
+      await expect(generateVideo({
+        provider: 'seedling',
+        model: 'seedling/quality2.5',
+        prompt: '连续三十秒长镜头',
+        seedanceDuration: 30,
+        videoFps: 24,
+      })).resolves.toEqual({ url: 'https://cdn.example/seedling-30s.mp4' });
+      expect(received).toEqual([30]);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('runs the explicit Volcano Seedance quick template with typed content and automatic duration', async () => {

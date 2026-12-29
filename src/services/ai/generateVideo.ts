@@ -873,8 +873,10 @@ export async function generateVideo(
   const grsaiCapability = params.provider === 'grsai' ? getGrsaiVideoCapability(params.model, params.seedanceResolution) : undefined;
   const grsaiFrameFields = grsaiCapability?.supportsKeyframes === true;
   // 内置 Provider 与本地工作流暂时保持旧归一化；通用模型交给 capability-aware
-  // canonical resolver，避免在读到模型的 30 秒能力前先被全局 15 秒上限截断。
-  if (params.provider !== 'workflow-api' && (!['general', 'runninghub'].includes(params.provider) || params.workflowId)) {
+  // canonical resolver，森之灵交给 CLI 适配器按模型能力校验，避免在读到模型的
+  // 30 秒能力前先被全局 15 秒上限截断。
+  if (params.provider !== 'workflow-api'
+    && (!['general', 'runninghub', 'seedling'].includes(params.provider) || params.workflowId)) {
     const videoFps = normalizeVideoFps(params.videoFps);
     const volcengineCapability = params.provider === 'volcengine'
       ? getVolcengineSeedanceCapability(params.model)

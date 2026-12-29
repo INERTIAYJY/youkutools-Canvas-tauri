@@ -1504,7 +1504,7 @@ export function mapSeedlingModelCapability(model: SeedlingModelInfo): VideoModel
     defaultResolution: model.supportedResolutions?.[model.supportedResolutions.length - 1],
     ratios,
     defaultRatio: ratios.includes('16:9') ? '16:9' : ratios[0],
-    // CLI `task create` 的时长合同：4~15 秒，缺省 5 秒。
+    // 时长范围以目录 `maxDuration` 为准；仅缺省时保守回退到旧 CLI 的 4~15 秒、默认 5 秒。
     minDuration: 4,
     maxDuration: model.maxDuration ?? 15,
     defaultDuration: 5,

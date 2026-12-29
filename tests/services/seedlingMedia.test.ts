@@ -19,7 +19,10 @@ const uploadMocks = vi.hoisted(() => ({
   uploadToRemote: vi.fn(),
 }));
 
-vi.mock('../../src/services/seedlingService', () => seedlingMocks);
+vi.mock('../../src/services/seedlingService', () => ({
+  ...seedlingMocks,
+  SEEDLING_MIN_VIDEO_DURATION: 4,
+}));
 vi.mock('../../src/services/uploadService', () => uploadMocks);
 
 import { seedlingMediaProviderAdapter } from '../../src/services/ai/providers/seedlingMedia';
@@ -142,7 +145,7 @@ describe('seedlingMediaProviderAdapter.generateVideo', () => {
     );
   });
 
-  it('时长低于 4 秒时钳制到 4 秒（CLI 下限）', async () => {
+  it('时长低于 4 秒时保留原下限钳制，避免既有短视频请求失效', async () => {
     await seedlingMediaProviderAdapter.generateVideo!(
       buildRequest({ seedanceDuration: 2 }),
     );
@@ -151,13 +154,15 @@ describe('seedlingMediaProviderAdapter.generateVideo', () => {
     );
   });
 
-  it('时长高于 15 秒时钳制到 15 秒（CLI 上限）', async () => {
-    await seedlingMediaProviderAdapter.generateVideo!(
-      buildRequest({ seedanceDuration: 30 }),
-    );
-    expect(seedlingMocks.createSeedlingVideoTask).toHaveBeenCalledWith(
-      expect.objectContaining({ duration: 15 }),
-    );
+  it('20 / 30 秒长视频原样透传，不再静默钳制到 15 秒', async () => {
+    for (const duration of [20, 30]) {
+      await seedlingMediaProviderAdapter.generateVideo!(
+        buildRequest({ seedanceDuration: duration }),
+      );
+      expect(seedlingMocks.createSeedlingVideoTask).toHaveBeenCalledWith(
+        expect.objectContaining({ duration }),
+      );
+    }
   });
 
   it('显式首尾帧按 首帧 → 参考 → 尾帧 排序传入 resources', async () => {

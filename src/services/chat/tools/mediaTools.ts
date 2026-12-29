@@ -238,14 +238,16 @@ function resolveMediaToolInput(
     )
     : undefined;
   // 自定义 API 的缺省值由该模型 capability / 上游接口决定，不能套用项目里为内置模型
-  // 保存的 16:9、1080p、10 秒等偏好。用户本轮显式传入的值已经保留在 resolved 中。
+  // 保存的 16:9、1080p、10 秒等偏好；森之灵的时长由 CLI 模型能力决定，同样不能套用
+  // 项目的 15 秒默认值。用户本轮显式传入的值已经保留在 resolved 中。
   if (selectedModel?.provider === 'general' && !selectedModel.workflowId) return resolved;
   if (selectedModel && ['runninghubwf', 'runninghub', 'workflow-api'].includes(selectedModel.provider)) return resolved;
   const withProjectDefaults = {
     ...resolved,
     aspectRatio: input.aspectRatio ?? projectSettings?.generation?.videoAspectRatio,
     resolution: input.resolution ?? projectSettings?.generation?.videoResolution,
-    duration: input.duration ?? projectSettings?.generation?.videoDuration,
+    duration: input.duration
+      ?? (selectedModel?.provider === 'seedling' ? undefined : projectSettings?.generation?.videoDuration),
   };
   assertSafeMediaParameterStrings(withProjectDefaults);
   return withProjectDefaults;
@@ -582,9 +584,9 @@ export function registerMediaAgentTools(): Array<() => void> {
         '图片 prompt 可以原样包含用户提供的 @{nodeId:label} 或 @asset{path} 引用，',
         '运行时会自动解析为参考图输入；无需先读取节点原 prompt，也不要要求用户重新描述图片。',
         'MCP 直接生成人物设定图时，默认传 imagePreset="char-three-view-face"，工具会用人物描述和引用填充「人物三视图＋双面部特写」模板，并设置 4:5。要求其他构图时省略 imagePreset。',
-        '图片和视频可按模型能力传入 aspectRatio、resolution。图片省略时优先使用当前项目设置，其次使用模型支持的 2K、9:16。图片质量和背景另用 imageQuality、imageBackground（空字符串表示接口默认）。视频还可传 duration、videoFps、generateAudio。',
+        '图片和视频可按模型能力传入 aspectRatio、resolution。图片省略时优先使用当前项目设置，其次使用模型支持的 2K、9:16。图片质量和背景另用 imageQuality、imageBackground（空字符串表示接口默认）。视频还可传 duration、videoFps、generateAudio；用户明确给出时长秒数（如 20 秒、30 秒）时必须把该数值写入 duration，不能省略后沿用项目或模型默认值。',
         'RunningHub 图片模型和云工作流用 modelParameters 或 workflowInputs。已保存的 ComfyUI 图片工作流通过 media_workflow_parameters 读取可写宽高，再用 workflowInputs 指定。自动时长只允许模型声明的负数。',
-        '自定义 API 省略视频参数时由模型 capability / 接口默认值决定，内置模型与工作流才锁定项目默认值。',
+        '自定义 API 和森之灵省略视频参数时由模型 capability / 接口默认值决定，内置模型与工作流才锁定项目默认值；森之灵不继承项目的 15 秒默认时长。',
         '音频可显式传 audioVoice、audioFormat、audioSpeed，音乐可传 musicTitle 和 musicLyrics；音色使用所选模型公布的真实 ID，省略时沿用模型默认。RunningHub 与工作流仍使用各自参数。',
         '协作模式由 Policy 请求确认，自主模式直接执行。deliveryMode 控制结果显示在对话、画布或两者。',
         'MCP付费调用建议在 tools_call 信封同级传 operationKey（不要放 arguments）；started 仅表示进入本地生成调用，不证明服务商已受理。回执 partial/unknown 时只读核实并续取原媒体任务，不能换 key 重投。',
@@ -646,7 +648,7 @@ export function registerMediaAgentTools(): Array<() => void> {
           duration: {
             type: 'number',
             maximum: 3600,
-            description: '视频时长，单位秒；负数仅允许所选模型声明的自动时长值。',
+            description: '视频时长，单位秒；用户明确给出 20 秒、30 秒等数值时必须传入该值，不能省略；负数仅允许所选模型声明的自动时长值。',
           },
         },
       },

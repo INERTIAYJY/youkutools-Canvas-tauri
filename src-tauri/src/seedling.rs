@@ -29,6 +29,9 @@ const RUNTIME_EVENT: &str = "seedling-login-runtime";
 const ERROR_DETAIL_LIMIT: usize = 600;
 /// 单条提示词最大字符数。
 const PROMPT_MAX_CHARS: usize = 4000;
+/// 视频时长的应用侧安全下限与上限（秒）；各模型真实上限由 CLI/服务端按模型能力校验。
+const MIN_VIDEO_DURATION_SECONDS: u32 = 4;
+const MAX_VIDEO_DURATION_SECONDS: u32 = 3600;
 
 const ALLOWED_RESOLUTIONS: [&str; 3] = ["480p", "720p", "1080p"];
 const ALLOWED_RATIOS: [&str; 6] = ["16:9", "9:16", "1:1", "4:3", "3:4", "21:9"];
@@ -629,8 +632,10 @@ fn validate_task_create(params: &TaskCreateParams) -> Result<Vec<String>, String
     }
 
     if let Some(duration) = params.duration {
-        if !(4..=15).contains(&duration) {
-            return Err("视频时长必须在 4~15 秒之间".to_string());
+        if !(MIN_VIDEO_DURATION_SECONDS..=MAX_VIDEO_DURATION_SECONDS).contains(&duration) {
+            return Err(format!(
+                "视频时长必须在 {MIN_VIDEO_DURATION_SECONDS}~{MAX_VIDEO_DURATION_SECONDS} 秒之间"
+            ));
         }
         args.push("--duration".to_string());
         args.push(duration.to_string());
@@ -1173,6 +1178,22 @@ mod tests {
     }
 
     #[test]
+    fn accepts_long_video_duration_for_capable_models() {
+        let params = TaskCreateParams {
+            prompt: "测试提示词".to_string(),
+            model: "quality2.5".to_string(),
+            duration: Some(30),
+            resolution: String::new(),
+            ratio: String::new(),
+            audio: false,
+            resources: vec![],
+        };
+        let args = validate_task_create(&params).unwrap();
+        assert!(args.contains(&"--duration".to_string()));
+        assert!(args.contains(&"30".to_string()));
+    }
+
+    #[test]
     fn extracts_login_pair_prefers_complete_url() {
         // 与真实 CLI 输出一致的多行 JSON（键按字母序：expiresIn < userCode < verificationUri < verificationUriComplete）
         let value: serde_json::Value = serde_json::from_str(
@@ -1220,7 +1241,18 @@ mod tests {
         assert!(validate_task_create(&TaskCreateParams {
             prompt: "ok".to_string(),
             model: String::new(),
-            duration: Some(20),
+            duration: Some(3),
+            resolution: String::new(),
+            ratio: String::new(),
+            audio: false,
+            resources: vec![],
+        })
+        .is_err());
+
+        assert!(validate_task_create(&TaskCreateParams {
+            prompt: "ok".to_string(),
+            model: String::new(),
+            duration: Some(3601),
             resolution: String::new(),
             ratio: String::new(),
             audio: false,

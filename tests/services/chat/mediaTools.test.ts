@@ -1055,6 +1055,42 @@ describe('media_generate display parameters', () => {
     });
   });
 
+  it('does not inject the project 15 second default into a Seedling video request', () => {
+    useAppStore.setState((state) => ({
+      config: {
+        ...state.config,
+        seedlingAuth: { loggedIn: true },
+        providers: {
+          ...state.config.providers,
+          seedling: {
+            name: '森之灵',
+            selectedModels: [{
+              id: 'quality2.5', name: '高质量模型2.5', category: 'video', provider: 'seedling',
+            }],
+          },
+        },
+      },
+    }));
+    const omitted = prepareAgentToolCall({
+      callId: 'call-seedling-default',
+      toolId: 'media_generate',
+      input: { kind: 'video', prompt: '连续长镜头', modelRef: 'seedling/quality2.5', deliveryMode: 'chat' },
+    }, { ...context, mode: 'autonomous' });
+    expect(omitted).toMatchObject({ ok: true });
+    if (omitted.ok) {
+      expect(omitted.prepared.input).toMatchObject({ aspectRatio: '16:9', resolution: '1080p' });
+      expect(omitted.prepared.input.duration).toBeUndefined();
+    }
+
+    const explicit = prepareAgentToolCall({
+      callId: 'call-seedling-explicit',
+      toolId: 'media_generate',
+      input: { kind: 'video', prompt: '连续长镜头', modelRef: 'seedling/quality2.5', deliveryMode: 'chat', duration: 30 },
+    }, { ...context, mode: 'autonomous' });
+    expect(explicit).toMatchObject({ ok: true });
+    if (explicit.ok) expect(explicit.prepared.input.duration).toBe(30);
+  });
+
   it('keeps omitted custom API video fields unspecified and accepts model-specific values', () => {
     useAppStore.setState((state) => ({
       config: {

@@ -1424,6 +1424,13 @@ describe('森之灵模型能力解析', () => {
     });
   });
 
+  it('models list 声明的 30 / 45 秒上限原样映射，不固定为 15 秒', () => {
+    expect(mapSeedlingModelCapability({ id: 'quality2.5', name: '高质量模型 2.5', maxDuration: 30 }))
+      .toMatchObject({ minDuration: 4, maxDuration: 30 });
+    expect(mapSeedlingModelCapability({ id: 'kling', name: 'Kling', maxDuration: 45 }))
+      .toMatchObject({ minDuration: 4, maxDuration: 45 });
+  });
+
   it('按 Seedling 前缀或无前缀的模型 ID 解析目录能力', () => {
     const selectedModels: ProviderModelSelection[] = [{
       id: 'quality',

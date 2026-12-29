@@ -33,6 +33,7 @@ const mocks = vi.hoisted(() => ({
       providers: {
         openai: { name: 'OpenAI', apiKey: 'secret' },
       } as Record<string, ApiProviderConfig>,
+      seedlingAuth: { loggedIn: true },
     },
     currentProjectId: 'project-1',
     projects: [] as Array<Record<string, unknown>>,
@@ -60,7 +61,7 @@ vi.mock('../../src/services/ai/modelCatalog', () => ({
       : modelRef.includes('audio')
         ? 'audio'
         : 'image',
-    provider: modelRef.startsWith('runninghubwf/') ? 'runninghubwf' : modelRef.startsWith('runninghub/') ? 'runninghub' : modelRef.startsWith('general/') ? 'general' : 'openai',
+    provider: modelRef.startsWith('seedling/') ? 'seedling' : modelRef.startsWith('runninghubwf/') ? 'runninghubwf' : modelRef.startsWith('runninghub/') ? 'runninghub' : modelRef.startsWith('general/') ? 'general' : 'openai',
     ...(modelRef.startsWith('runninghubwf/') ? { workflowId: modelRef.slice('runninghubwf/'.length) } : {}),
   }),
 }));
@@ -427,6 +428,18 @@ describe('media generation project settings', () => {
     await runMediaGeneration({ kind: 'video', prompt: '镜头移动', modelRef: 'runninghub/minimax/h3-max-turbo/image-to-video', deliveryMode: 'both', runninghubModelParameters: { duration: '15', firstFrameUrl: 'https://input.test/ref.png' } }, 'project-1', undefined, 'n1', context);
     expect(mocks.generateVideo).toHaveBeenCalledWith(expect.objectContaining({ provider: 'runninghub', nodeId: 'n1', runninghubTaskContext: context, runninghubModelParameters: { duration: '15', firstFrameUrl: 'https://input.test/ref.png' }, seedanceDuration: undefined, seedanceResolution: undefined, seedanceRatio: undefined }), undefined);
     await expect(runMediaGeneration({ kind: 'video', prompt: '镜头移动', modelRef: 'runninghub/minimax/h3-max-turbo/image-to-video', deliveryMode: 'chat', duration: 5, runninghubModelParameters: { duration: '15' } }, 'project-1')).rejects.toThrow('冲突');
+  });
+  it('森之灵不继承项目视频默认时长，显式 30 秒原样传递给适配器', async () => {
+    mocks.storeState.projects = [{ id: 'project-1', settings: { generation: { videoAspectRatio: '16:9', videoResolution: '1080p', videoDuration: 10 } } }];
+    await runMediaGeneration({ kind: 'video', prompt: '连续长镜头', modelRef: 'seedling/quality2.5', deliveryMode: 'chat' }, 'project-1');
+    expect(mocks.generateVideo).toHaveBeenCalledWith(expect.objectContaining({
+      provider: 'seedling', seedanceDuration: undefined, seedanceResolution: '1080p', seedanceRatio: '16:9',
+    }), undefined);
+    mocks.generateVideo.mockClear();
+    await runMediaGeneration({ kind: 'video', prompt: '连续长镜头', modelRef: 'seedling/quality2.5', deliveryMode: 'chat', duration: 30 }, 'project-1');
+    expect(mocks.generateVideo).toHaveBeenCalledWith(expect.objectContaining({
+      provider: 'seedling', seedanceDuration: 30,
+    }), undefined);
   });
   it('applies image style, suffix, size, and aspect ratio without replacing the explicit model', async () => {
     mocks.storeState.projects = [{
